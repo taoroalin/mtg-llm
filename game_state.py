@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, Literal, Union, TypedDict, List
+from typing import Optional, Literal, Union, TypedDict, List, NotRequired
 import random
 from enum import Enum, auto
 import json
@@ -10,51 +10,51 @@ Card = str  # Type alias
 
 CardOrToken = Card
 
-class CardInfo(TypedDict, total=False):
+class Color(str, Enum):
+    WHITE = "WHITE"
+    BLUE = "BLUE"
+    BLACK = "BLACK"
+    RED = "RED"
+    GREEN = "GREEN"
+    
+class CardInfo(TypedDict):
     "All gameplay relevant information on a card."
     name: str
     manaCost: str 
     manaValue: int
     
-    colors: List[str]
+    colors: List[Color]
     types: List[str]
-    subtypes: List[str]
-    supertypes: List[str]
+    subtypes: NotRequired[List[str]]
+    supertypes: NotRequired[List[str]]
+    
     # power and toughness are sometimes strings
-    power: Optional[Union[int, str]]
-    toughness: Optional[Union[int, str]]
-    loyalty: Optional[Union[int, str]]
+    power: NotRequired[Union[int, str, None]]
+    toughness: NotRequired[Union[int, str, None]]
+    loyalty: NotRequired[Union[int, str, None]]
     
     text: str
     
-    isToken: bool
+    isToken: NotRequired[bool]
     
     # for deckbuilding only
-    colorIdentity: List[str]
-    number: str
-    legalities:Optional[list[str]] # list of lowercase format names
-    
-def card_fill_missing_fields(card_info:CardInfo):
-    if not card_info.get('manaValue'):
-        card_info['manaValue'] = 0
-    if not card_info.get('manaCost'):
-        card_info['manaCost'] = ""
-    if not card_info.get('text'):
-        card_info['text'] = ""
-    return card_info
-
-def get_card_info(name:str) -> CardInfo:
-    return card_fill_missing_fields(card_database['data'][name])
+    colorIdentity: NotRequired[List[str]]
+    number: NotRequired[str]
+    legalities:NotRequired[list[str]] # list of lowercase format names
 
 card_database: dict[str, CardInfo] = json.load(Path("assets/AtomicCardsGameplay.json").open())
 
-def register_token_card_info(name:str, types:List[str], subtypes:list[str], power:Optional[int]=None, toughness:Optional[int]=None, text:str='') -> Card:
+def get_card_info(name:str) -> CardInfo:
+    return card_database['data'][name]
+    
+def register_token_card_info(name:str, types:List[str], subtypes:list[str], colors:List[Color], power:Optional[int]=None, toughness:Optional[int]=None, text:str='') -> Card:
     """Token names don't contain 'Token', eg name is 'Goblin' not 'Goblin Token'"""
     assert name not in card_database['data'], f"Card {name} already exists"
     new_card_info: CardInfo = {
         "name": name,
         "manaCost": "",
         "manaValue": 0,
+        "colors":colors,
         "types": types,
         "subtypes": subtypes,
         "power": power,
@@ -99,7 +99,7 @@ class BattlefieldCard(BaseModel):
     marked_damage: int
     entered_battlefield_this_turn: bool = Field(default=True)
     judge_private_notes: str = Field(default="", description="Notes from the game judge to remember relating to this card that are not shown to players, such as what face down card something is attached to. The judge must keep this up to date manually.")
-    judge_public_notes: str = Field(default="", description="Public notes from the game judge relating to this card, such as cards it is linked to in some way, eg the Soulbond mechanic or Dauntless Bodyguard. The judge must keep this up to date manually.")
+    judge_public_notes: str = Field(default="", description="Public notes from the game judge relating to this card, such as the color chosen when Emeria enters the battlefield, or cards it is linked to in some way, eg the Soulbond mechanic or Dauntless Bodyguard. The judge must keep this up to date manually.")
     
     
     @classmethod
@@ -173,29 +173,12 @@ class PlayerBoard(BaseModel):
         self.hand.remove(card)
                     
     @classmethod
-    def init_from_decklist(cls, decklist: DeckList, arena_hand_smoothing:bool=False):
+    def init_from_decklist(cls, decklist: DeckList):
         initial_library = [card for card,count in decklist.mainboard.items() for _ in range(count)]
         random.shuffle(initial_library)
-        if arena_hand_smoothing:
-            initial_library, initial_hand = cls.arena_hand_smoothing(initial_library)
-        else:
-            initial_library, initial_hand = initial_library[7:], initial_library[:7]
+        initial_library, initial_hand = initial_library[7:], initial_library[:7]
         self = cls(library=initial_library, hand=initial_hand)
         return self
-        
-    @classmethod
-    def arena_hand_smoothing(cls, library:list[Card])->tuple[list[Card], list[Card]]:
-        """implement approximate MTG Arena augmented hand drawing algorithm:
-        resample any hands that have an unusual number of lands for the deck
-        This is not for competitive play, only for training and demonstration"""
-        land_count = sum(1 for card in library if "Land" in get_card_info(card)["types"])
-        expected_land_count = land_count / len(library) * 7
-        while True:
-            random.shuffle(library)
-            hand, remaining_library = library[:7], library[7:]
-            hand_land_count = sum(1 for card in hand if "Land" in get_card_info(card)["types"])
-            if abs(hand_land_count - expected_land_count) <=1:
-                return remaining_library, hand
         
     @property
     def battlefield_sorted(self) -> list[BattlefieldCard]:
@@ -237,14 +220,14 @@ class GameState(BaseModel):
                 self.player_boards[player_index].battlefield_to_graveyard([battlefield_id])
                     
     @classmethod
-    def init_from_decklists(cls, decklists: list[DeckList], arena_hand_smoothing:bool=False):
-        self = cls(player_decklists=decklists, player_boards=[PlayerBoard.init_from_decklist(decklist, arena_hand_smoothing) for decklist in decklists])
+    def init_from_decklists(cls, decklists: list[DeckList]):
+        self = cls(player_decklists=decklists, player_boards=[PlayerBoard.init_from_decklist(decklist) for decklist in decklists])
         return self
         
     @classmethod
     def init_mirror(cls, decklist: DeckList):
         "init with identical shuffles to reduce variance in initial game state"
-        randomized_player_board = PlayerBoard.init_from_decklist(decklist, arena_hand_smoothing=True)
+        randomized_player_board = PlayerBoard.init_from_decklist(decklist)
         player_boards = [copy.deepcopy(randomized_player_board) for _ in range(2)]
         
         self = cls(player_decklists=[decklist]*2, player_boards=player_boards)

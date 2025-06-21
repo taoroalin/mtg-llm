@@ -15,11 +15,10 @@ def extract_gameplay_info(card):
     legalities_to_keep = ['commander', 'modern', 'standard', 'pauper', 'pioneer']
     if card['legalities']:
         card['legalities'] = [key for key in legalities_to_keep if key in card['legalities'] and card['legalities'][key] == 'Legal']
-    return {key: card[key] for key in relevant_fields if key in card}
+    return {"manaValue":0, "manaCost":"", "text":"", **{key: card[key] for key in relevant_fields if key in card}}
 
 atomic_cards_file = Path("assets/AtomicCards.json")
 atomic_cards = json.load(atomic_cards_file.open())
-
 
 print(next(iter(atomic_cards['data'].values()))[0].keys())
 atomic_cards['data'] = {name: extract_gameplay_info(card[0]) for name,card in atomic_cards['data'].items() if not card[0].get('isFunny')}
