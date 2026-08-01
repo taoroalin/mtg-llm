@@ -92,6 +92,47 @@ evergreen keywords, and `build_deck` refuses unverified cards.
 environment's egress policy refuses `api.scryfall.com`. See
 `crates/mtg-cards/src/fin.rs` for the two commands that complete the set.
 
+## Measured results
+
+All numbers from this machine (4 cores), full 60-card decks, 20 life, per-matchup
+card tables.
+
+**How much can we actually solve?** `mtg frontier` searches the same opening
+position at increasing depth and reports what fraction of leaves were *proven*
+(the game ended there) versus *estimated* (a depth cutoff):
+
+```
+depth |      nodes |   proven | estimated | coverage | time
+   12 |       9584 |        0 |      4497 |     0.0% |   62ms
+   16 |     126542 |        0 |     57376 |     0.0% |  512ms
+   20 |    1221181 |        0 |    548434 |     0.0% | 4583ms
+   22 |    3329134 |        0 |   1421530 |     0.0% |12006ms
+```
+
+Coverage is **0% throughout**: from turn 1 with real decks, nothing is solved.
+Effective branching is ~1.8×/ply, and a real game needs roughly 50–90 decision
+points to reach a terminal state — about `1.8^60`, which is not happening. The
+honest boundary is that full-game solving works on *reduced* games (short
+libraries, low life, `mtg solve` proves one in 540 nodes) and on end-of-turn
+lethal, not on opening positions.
+
+Depth is counted in decision points, so it is **not comparable across matchups**:
+the burn deck's extra priority windows mean its depth 24 covers fewer game turns
+than the creature matchup's depth 22.
+
+**Win rates** (`mtg winrate`, alpha-beta depth 2, 100 games each, alternating who
+plays first, 95% Wald CI):
+
+| matchup | result | win rate |
+|---|---|---|
+| green-stompy vs red-beats | 42–58 | 42.0% [32.3–51.7] |
+| green-stompy vs red-burn  | 52–48 | 52.0% [42.2–61.8] |
+| red-beats vs red-burn     | 76–24 | 76.0% [67.6–84.4] |
+
+Only the third is significant at this sample size; the first two intervals
+straddle 50%. These are estimates *under a depth-2 policy* — a statement about
+what a weak agent achieves with these decks, not about the decks in expert hands.
+
 ## Starter decks and full-game solving
 
 Two mono-colour, low-choice decks (`mtg-cards/src/starter.rs`) exist to test the
@@ -114,7 +155,10 @@ meaningless if filled with half-remembered printings.
 ## Usage
 
 ```
-cargo run --release -p mtg-cli -- solve          # exhaustively solve a starter game
+cargo run --release -p mtg-cli -- solve          # exhaustively solve a reduced game
+cargo run --release -p mtg-cli -- frontier a b   # depth-by-depth solve coverage
+cargo run --release -p mtg-cli -- winrate a b 200 2   # match win rate with CI
+cargo run --release -p mtg-cli -- undo-bench     # undo journal vs state cloning
 cargo run --release -p mtg-cli -- starter        # starter decks and coverage
 cargo run --release -p mtg-cli -- profile        # branching + transposition rate
 cargo run --release -p mtg-cli -- lethal 7       # lethal solver
