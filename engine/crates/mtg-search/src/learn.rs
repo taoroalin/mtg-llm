@@ -244,6 +244,12 @@ pub struct Sample {
     pub features: Vec<f32>,
     /// 1.0 if the player the features are relative to went on to win.
     pub label: f32,
+    /// Which self-play game this came from.
+    ///
+    /// Needed because positions within a game share a label and differ by a card
+    /// or two, so they must never be split across train and test — doing so
+    /// leaks the answer and reports an accuracy that collapses on new games.
+    pub game: u32,
 }
 
 /// Generate labelled training positions by self-play.
@@ -264,6 +270,8 @@ pub fn generate_samples(
 ) -> Vec<Sample> {
     let mut out = Vec::new();
     let mut rng = crate::harness::Rng(seed | 1);
+    let mut wins = 0usize;
+    let mut losses = 0usize;
 
     for i in 0..games {
         let mut g = make_game(seed.wrapping_add(i as u64).wrapping_mul(0x9E37_79B9));
@@ -285,26 +293,84 @@ pub fn generate_samples(
             continue; // Unfinished: no label to give it.
         }
         let label = match g.winner() {
-            Some(PlayerId::P0) => 1.0,
-            Some(_) => 0.0,
+            Some(PlayerId::P0) => {
+                wins += 1;
+                1.0
+            }
+            Some(_) => {
+                losses += 1;
+                0.0
+            }
             None => continue, // Draw: skip rather than invent a target.
         };
         for features in positions {
-            out.push(Sample { features, label });
+            out.push(Sample {
+                features,
+                label,
+                game: i,
+            });
         }
     }
+    debug_assert!(
+        wins == 0 || losses == 0 || out.len() > 10,
+        "sample generation produced too little data to be useful"
+    );
+    let _ = (wins, losses);
     out
 }
 
-/// Split samples into train and test sets by *game*, not by position.
+/// Fraction of samples labelled as wins.
+///
+/// The first thing to look at after generating data. A value at 0 or 1 means
+/// every game had the same result, and any model fitted on it will report
+/// perfect accuracy while having learned nothing — it predicts the constant.
+pub fn label_balance(samples: &[Sample]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.iter().filter(|s| s.label >= 0.5).count() as f64 / samples.len() as f64
+}
+
+/// Whether a fitted model actually beat predicting the majority class.
+///
+/// Reported so a degenerate corpus cannot masquerade as a perfect model. This
+/// is exactly the trap a bare accuracy number sets: 100% accuracy against a
+/// 100% baseline is a constant predictor, not a good one.
+pub fn beats_baseline(m: &Metrics) -> bool {
+    m.accuracy > m.baseline + 0.01
+}
+
+/// Split samples into train and test sets by **game**, not by position.
 ///
 /// Positions from one game are highly correlated — consecutive turns differ by a
-/// card or two — so a random per-position split leaks the test set into
-/// training and reports an accuracy that will not survive contact with a new
-/// game. Splitting on a contiguous block approximates a per-game split.
+/// card or two, and every one carries the same label — so a per-position split
+/// puts near-duplicates on both sides and reports an accuracy that will not
+/// survive contact with a new game. Whole games go to one side or the other.
+///
+/// Games are assigned round-robin rather than by a contiguous cut, so both sides
+/// see the full spread of game lengths and deck orientations. A contiguous cut
+/// puts only the last few games in the test set, which for long games can mean a
+/// test set of two or three.
 pub fn split(samples: &[Sample], train_frac: f64) -> (Vec<Sample>, Vec<Sample>) {
-    let cut = ((samples.len() as f64) * train_frac) as usize;
-    (samples[..cut].to_vec(), samples[cut..].to_vec())
+    let period = (1.0 / (1.0 - train_frac.clamp(0.0, 0.99))).round().max(2.0) as u32;
+    let mut train = Vec::new();
+    let mut test = Vec::new();
+    for s in samples {
+        if s.game % period == 0 {
+            test.push(s.clone());
+        } else {
+            train.push(s.clone());
+        }
+    }
+    (train, test)
+}
+
+/// How many distinct games a sample set covers.
+pub fn game_count(samples: &[Sample]) -> usize {
+    let mut ids: Vec<u32> = samples.iter().map(|s| s.game).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
 }
 
 /// Fit by logistic regression with plain SGD.
@@ -448,6 +514,7 @@ mod tests {
             samples.push(Sample {
                 features: f,
                 label: if positive { 1.0 } else { 0.0 },
+                game: i as u32,
             });
         }
         let m = train_logistic(&samples, 30, 0.1, 1e-5, 7);

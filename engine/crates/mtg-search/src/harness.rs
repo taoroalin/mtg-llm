@@ -26,6 +26,14 @@ pub enum Policy {
     Greedy,
     /// Alpha-beta to a fixed depth.
     Search { depth: u8, tt_mb: usize },
+    /// Greedy, but taking a uniformly random action with probability
+    /// `epsilon/100`.
+    ///
+    /// Exists for generating training data. A deterministic policy in a
+    /// deterministic matchup produces one game per shuffle and, if one side
+    /// dominates, a corpus where every label is identical — from which nothing
+    /// can be learned.
+    EpsilonGreedy { epsilon: u32 },
 }
 
 impl Policy {
@@ -34,6 +42,7 @@ impl Policy {
             Policy::Random => "random".into(),
             Policy::Greedy => "greedy".into(),
             Policy::Search { depth, .. } => format!("search(d{depth})"),
+            Policy::EpsilonGreedy { epsilon } => format!("eps-greedy({epsilon}%)"),
         }
     }
 }
@@ -84,6 +93,13 @@ pub fn choose_action(
         Policy::Search { depth, tt_mb } => best_action(g, c, me, depth, tt_mb)
             .0
             .unwrap_or_else(|| actions[0].clone()),
+        Policy::EpsilonGreedy { epsilon } => {
+            if rng.below(100) < epsilon as usize {
+                actions[rng.below(actions.len())].clone()
+            } else {
+                choose_action(g, c, Policy::Greedy, me, rng)
+            }
+        }
     }
 }
 

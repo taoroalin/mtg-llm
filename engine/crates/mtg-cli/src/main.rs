@@ -355,25 +355,66 @@ fn main() {
             let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
             let c = ConstraintSet::new();
             println!("generating self-play data from {games} games...");
+            // Fixed deck orientation. Swapping which deck is P0 was an earlier
+            // attempt to balance labels, but it makes near-identical positions
+            // carry opposite labels depending on which deck happened to be P0 —
+            // irreducible noise that caps what any model over these features can
+            // learn. Label variance comes from exploration instead: epsilon-
+            // greedy makes each game diverge, which is the honest source of it.
+            let eps: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(35);
             let samples = mtg_search::learn::generate_samples(
                 |seed| matchup("green-stompy", "red-beats", seed, 60, 20, 7, seed % 2 == 0),
                 &c,
-                mtg_search::Policy::Greedy,
+                mtg_search::Policy::EpsilonGreedy { epsilon: eps },
                 games,
                 0xBEEF,
                 3000,
             );
-            println!("{} labelled positions", samples.len());
+            let balance = mtg_search::learn::label_balance(&samples);
+            println!(
+                "{} labelled positions, {:.1}% labelled win",
+                samples.len(),
+                balance * 100.0
+            );
             if samples.is_empty() {
                 println!("no usable samples (all games unfinished or drawn)");
                 return;
             }
+            if balance < 0.02 || balance > 0.98 {
+                println!(
+                    "WARNING: labels are almost entirely one class. Any model fitted on \
+                     this will report near-perfect accuracy by predicting the constant, \
+                     and will have learned nothing."
+                );
+            }
             let (train, test) = mtg_search::learn::split(&samples, 0.8);
-            let model = mtg_search::learn::train_logistic(&train, epochs, 0.05, 1e-4, 1234);
+            println!(
+                "split by game: {} train positions from {} games, {} test from {} games",
+                train.len(),
+                mtg_search::learn::game_count(&train),
+                test.len(),
+                mtg_search::learn::game_count(&test)
+            );
+            // Strong L2: with a few thousand correlated positions from a few
+            // dozen games, weak regularisation produced weights above 8 and a
+            // model that was anti-correlated on held-out games.
+            let l2: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.02);
+            let model = mtg_search::learn::train_logistic(&train, epochs, 0.02, l2, 1234);
             let tr = mtg_search::learn::evaluate_model(&model, &train);
             let te = mtg_search::learn::evaluate_model(&model, &test);
             println!("train: {}", tr.summary());
             println!("test : {}", te.summary());
+            if mtg_search::learn::beats_baseline(&te) {
+                println!(
+                    "-> beats the majority-class baseline by {:.1} points",
+                    (te.accuracy - te.baseline) * 100.0
+                );
+            } else {
+                println!(
+                    "-> does NOT beat the majority-class baseline: this model has not \
+                     learned anything useful, whatever its raw accuracy says"
+                );
+            }
             println!("\nlearned weights (largest magnitude first):");
             print!("{}", model.dump_weights());
         }
