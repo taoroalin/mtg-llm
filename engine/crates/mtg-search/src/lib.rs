@@ -21,6 +21,10 @@
 //! only works because `mtg-core` hashes unordered zones permutation-invariantly.
 
 pub mod harness;
+pub mod learn;
+pub mod exact;
+pub use exact::{solve_exact, Outcome};
+pub use learn::{LinearModel, Sample};
 pub use harness::{play_match, frontier_scan, render_frontier, MatchResult, Policy};
 
 use mtg_core::constraint::ConstraintSet;

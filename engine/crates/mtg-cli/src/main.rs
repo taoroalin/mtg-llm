@@ -307,6 +307,77 @@ fn main() {
             println!("journal entries for one action: {entries}");
         }
 
+        "exact" => {
+            // Brute force with no evaluation function at all.
+            let lib: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
+            let life: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let budget: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5_000_000);
+            let c = ConstraintSet::new();
+            let mut g = matchup("green-stompy", "red-beats", 42, lib, life, 2, true);
+            println!("{}", mtg_core::render::render_state(&g, PlayerId::P0));
+            let (outcome, stats) =
+                mtg_search::exact::solve_exact(&mut g, &c, PlayerId::P0, budget);
+            println!("outcome for P0: {}", outcome.name());
+            println!("{}", stats.summary());
+            if !outcome.is_proven() {
+                println!(
+                    "NOTE: unresolved. With no heuristic there is no fallback estimate — \
+                     the search either proves a result or reports that it could not."
+                );
+            }
+        }
+
+        "exact-scan" => {
+            // Where does heuristic-free brute force stop working?
+            let budget: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2_000_000);
+            let c = ConstraintSet::new();
+            println!("lib life |  outcome | nodes      | terminal   | states     | time");
+            println!("---------+----------+------------+------------+------------+------");
+            for (lib, life) in [
+                (4, 2), (4, 4), (6, 4), (6, 6), (8, 6), (8, 10), (10, 10), (12, 12), (16, 20),
+            ] {
+                let mut g = matchup("green-stompy", "red-beats", 42, lib, life, 2, true);
+                let (outcome, stats) =
+                    mtg_search::exact::solve_exact(&mut g, &c, PlayerId::P0, budget);
+                println!(
+                    "{lib:3} {life:4} | {:8} | {:10} | {:10} | {:10} | {:4}ms",
+                    outcome.name(),
+                    stats.nodes,
+                    stats.terminal,
+                    stats.distinct_states,
+                    stats.elapsed_ms
+                );
+            }
+        }
+
+        "train" => {
+            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300);
+            let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
+            let c = ConstraintSet::new();
+            println!("generating self-play data from {games} games...");
+            let samples = mtg_search::learn::generate_samples(
+                |seed| matchup("green-stompy", "red-beats", seed, 60, 20, 7, seed % 2 == 0),
+                &c,
+                mtg_search::Policy::Greedy,
+                games,
+                0xBEEF,
+                3000,
+            );
+            println!("{} labelled positions", samples.len());
+            if samples.is_empty() {
+                println!("no usable samples (all games unfinished or drawn)");
+                return;
+            }
+            let (train, test) = mtg_search::learn::split(&samples, 0.8);
+            let model = mtg_search::learn::train_logistic(&train, epochs, 0.05, 1e-4, 1234);
+            let tr = mtg_search::learn::evaluate_model(&model, &train);
+            let te = mtg_search::learn::evaluate_model(&model, &test);
+            println!("train: {}", tr.summary());
+            println!("test : {}", te.summary());
+            println!("\nlearned weights (largest magnitude first):");
+            print!("{}", model.dump_weights());
+        }
+
         "bench" => {
             let mut g = demo_position(20);
             let c = ConstraintSet::new();
@@ -336,6 +407,9 @@ fn main() {
             println!("  starter         show the starter decks and coverage");
             println!("  frontier [a] [b]     depth-by-depth solve coverage");
             println!("  winrate [a] [b] [n] [depth]  match win rate with CI");
+            println!("  exact [lib] [life] [budget]  heuristic-free exhaustive solve");
+            println!("  exact-scan [budget]  where brute force stops working");
+            println!("  train [games] [epochs]  fit a linear evaluator on self-play");
             println!("  undo-bench      undo journal vs state cloning");
             println!("  bench           make/unmake throughput");
         }

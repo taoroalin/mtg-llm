@@ -57,7 +57,15 @@ impl Rng {
     }
 }
 
-fn choose(g: &mut Game, c: &ConstraintSet, p: Policy, me: PlayerId, rng: &mut Rng) -> Action {
+/// Pick an action under a policy. Public so the training-data generator can
+/// drive games with the same code paths the match harness uses.
+pub fn choose_action(
+    g: &mut Game,
+    c: &ConstraintSet,
+    p: Policy,
+    me: PlayerId,
+    rng: &mut Rng,
+) -> Action {
     let actions = legal_actions(g, c);
     match p {
         Policy::Random => actions[rng.below(actions.len())].clone(),
@@ -159,7 +167,7 @@ pub fn play_game(
         }
         let me = g.priority;
         let policy = if me == PlayerId::P0 { policy_a } else { policy_b };
-        let action = choose(g, c, policy, me, rng);
+        let action = choose_action(g, c, policy, me, rng);
         apply_action(g, &action);
         g.commit_frame();
     }
