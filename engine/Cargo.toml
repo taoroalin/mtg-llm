@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mtg-core",
+    "crates/mtg-cards",
+    "crates/mtg-search",
+    "crates/mtg-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+
+[workspace.dependencies]
+mtg-core = { path = "crates/mtg-core" }
+mtg-cards = { path = "crates/mtg-cards" }
+mtg-search = { path = "crates/mtg-search" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The search hot loop is bounds-check and inline sensitive; these settings are
+# load-bearing, not cargo-cult. `panic = "abort"` keeps unwind tables out of the
+# make/unmake path, and codegen-units=1 lets LLVM inline across module lines.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# Property tests (apply/undo hash equality) need debug assertions AND speed:
+# running them at opt-level 0 makes the fuzz corpus too small to be meaningful.
+[profile.test]
+opt-level = 2
+debug-assertions = true

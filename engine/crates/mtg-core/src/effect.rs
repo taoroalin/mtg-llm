@@ -1,0 +1,446 @@
+//! The card behavior framework.
+//!
+//! Deliberately **not** a bytecode VM. Two mechanisms, and a card uses whichever
+//! fits:
+//!
+//! 1. [`Effect`] — a plain enum of the things cards commonly do, interpreted
+//!    directly. A card whose text is "deal 3 damage to any target" is one line
+//!    of data and needs no code at all. Most of any set lands here.
+//! 2. [`CardBehavior`] — a trait with a `resolve` method written in ordinary
+//!    Rust. Anything the enum does not express cleanly gets a hand-written impl
+//!    with the full engine available. No expressiveness ceiling, no interpreter
+//!    to extend, and the compiler type-checks it.
+//!
+//! The enum exists to keep the long tail of simple cards from being 300 nearly
+//! identical `impl` blocks — not to be a universal language. When a card starts
+//! to strain it, write the Rust.
+
+use crate::card::TypeSet;
+use crate::ids::{ObjId, PlayerId, ZoneKind};
+use crate::state::{Game, ObjFlags};
+
+/// What a spell or ability can point at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TargetKind {
+    AnyTarget,
+    Creature,
+    CreatureOrPlaneswalker,
+    Player,
+    Permanent,
+    Artifact,
+    Enchantment,
+    Land,
+    SpellOnStack,
+    CardInGraveyard,
+}
+
+/// One target requirement on a spell or ability. Multi-target spells list
+/// several; `optional` covers "up to one target".
+#[derive(Clone, Copy, Debug)]
+pub struct TargetRequirement {
+    pub kind: TargetKind,
+    pub optional: bool,
+    /// Restrict to permanents controlled by the opponent of the caster, which
+    /// covers the very common "target creature an opponent controls".
+    pub opponent_only: bool,
+}
+
+impl TargetRequirement {
+    pub fn new(kind: TargetKind) -> Self {
+        TargetRequirement {
+            kind,
+            optional: false,
+            opponent_only: false,
+        }
+    }
+    pub fn opponent(mut self) -> Self {
+        self.opponent_only = true;
+        self
+    }
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+}
+
+/// A chosen target: either an object or a player.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Object(ObjId),
+    Player(PlayerId),
+    None,
+}
+
+impl Target {
+    pub fn object(self) -> Option<ObjId> {
+        match self {
+            Target::Object(o) => Some(o),
+            _ => None,
+        }
+    }
+    pub fn player(self) -> Option<PlayerId> {
+        match self {
+            Target::Player(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// Which objects an effect applies to when it is not targeted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// The nth declared target of the spell.
+    Target(u8),
+    /// The permanent the ability is printed on.
+    SelfPermanent,
+    AllCreatures,
+    CreaturesYouControl,
+    CreaturesOpponentControls,
+    AllPermanents,
+    You,
+    Opponent,
+    EachPlayer,
+}
+
+/// The generic effect vocabulary.
+///
+/// New variants are added when several cards want the same thing. A one-off goes
+/// in a `CardBehavior` impl instead — that boundary keeps the enum from turning
+/// into an accidental programming language.
+#[derive(Clone, Debug)]
+pub enum Effect {
+    DealDamage { amount: i32, to: Scope },
+    GainLife { amount: i32, to: Scope },
+    LoseLife { amount: i32, to: Scope },
+    DrawCards { count: u32, who: Scope },
+    Destroy { what: Scope },
+    Exile { what: Scope },
+    Tap { what: Scope },
+    Untap { what: Scope },
+    /// Pump until end of turn. The duration is handled by the end-of-turn
+    /// cleanup rather than by a persistent effect list, which keeps the common
+    /// case off the layer machinery entirely.
+    PumpUntilEndOfTurn { power: i16, toughness: i16, what: Scope },
+    PutPlusCounters { count: i16, what: Scope },
+    ReturnToHand { what: Scope },
+    Mill { count: u32, who: Scope },
+    /// Create `count` copies of a token described by a card in the match table.
+    CreateToken { card_name: &'static str, count: u32, who: Scope },
+    /// Counter the targeted spell.
+    CounterSpell { target: u8 },
+    /// Sequence several effects. Present so a single `Effect` can be the unit of
+    /// composition without every card carrying a `Vec`.
+    Sequence(Vec<Effect>),
+}
+
+/// Everything an effect needs to know about why it is running.
+#[derive(Clone, Debug)]
+pub struct ResolveCtx {
+    /// The spell or ability object being resolved.
+    pub source: ObjId,
+    pub controller: PlayerId,
+    pub targets: Vec<Target>,
+    /// Value chosen for `X` at cast time, if any.
+    pub x: u32,
+}
+
+impl ResolveCtx {
+    pub fn target(&self, i: u8) -> Target {
+        self.targets.get(i as usize).copied().unwrap_or(Target::None)
+    }
+}
+
+/// Resolve a `Scope` to the concrete objects it covers.
+pub fn resolve_scope(g: &Game, ctx: &ResolveCtx, scope: Scope) -> Vec<ObjId> {
+    let you = ctx.controller;
+    match scope {
+        Scope::Target(i) => ctx.target(i).object().into_iter().collect(),
+        Scope::SelfPermanent => vec![ctx.source],
+        Scope::AllCreatures => g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|o| g.card(*o).types.has(TypeSet::CREATURE))
+            .collect(),
+        Scope::CreaturesYouControl => g.creatures_of(you).collect(),
+        Scope::CreaturesOpponentControls => g.creatures_of(you.opponent()).collect(),
+        Scope::AllPermanents => g.battlefield().to_vec(),
+        Scope::You | Scope::Opponent | Scope::EachPlayer => vec![],
+    }
+}
+
+/// Resolve a `Scope` to the players it covers.
+pub fn resolve_scope_players(ctx: &ResolveCtx, scope: Scope) -> Vec<PlayerId> {
+    let you = ctx.controller;
+    match scope {
+        Scope::You => vec![you],
+        Scope::Opponent => vec![you.opponent()],
+        Scope::EachPlayer => vec![you, you.opponent()],
+        Scope::Target(i) => ctx.target(i).player().into_iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// Interpret one generic effect.
+pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
+    match effect {
+        Effect::Sequence(list) => {
+            for e in list {
+                apply_effect(g, ctx, e);
+            }
+        }
+        Effect::DealDamage { amount, to } => {
+            for o in resolve_scope(g, ctx, *to) {
+                if g.on_battlefield(o) {
+                    g.add_damage(o, (*amount).max(0) as u16);
+                    if g.keywords(ctx.source).has(crate::card::Keywords::DEATHTOUCH) {
+                        g.add_flag(o, ObjFlags::DEALT_DEATHTOUCH);
+                    }
+                }
+            }
+            for p in resolve_scope_players(ctx, *to) {
+                g.lose_life(p, *amount);
+            }
+            // Lifelink applies to damage from any source with the keyword
+            // (CR 702.15), including non-combat damage, so it lives here rather
+            // than in the combat code.
+            if g.keywords(ctx.source).has(crate::card::Keywords::LIFELINK) {
+                g.gain_life(ctx.controller, *amount);
+            }
+        }
+        Effect::GainLife { amount, to } => {
+            for p in resolve_scope_players(ctx, *to) {
+                g.gain_life(p, *amount);
+            }
+        }
+        Effect::LoseLife { amount, to } => {
+            for p in resolve_scope_players(ctx, *to) {
+                g.lose_life(p, *amount);
+            }
+        }
+        Effect::DrawCards { count, who } => {
+            for p in resolve_scope_players(ctx, *who) {
+                for _ in 0..*count {
+                    crate::rules::draw_card(g, p);
+                }
+            }
+        }
+        Effect::Destroy { what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o)
+                    && !g.keywords(o).has(crate::card::Keywords::INDESTRUCTIBLE)
+                {
+                    crate::rules::destroy_permanent(g, o);
+                }
+            }
+        }
+        Effect::Exile { what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Exile, owner));
+            }
+        }
+        Effect::Tap { what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o) {
+                    g.add_flag(o, ObjFlags::TAPPED);
+                }
+            }
+        }
+        Effect::Untap { what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o) {
+                    g.clear_flag(o, ObjFlags::TAPPED);
+                }
+            }
+        }
+        Effect::PumpUntilEndOfTurn {
+            power,
+            toughness,
+            what,
+        } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o) {
+                    g.pump_until_eot(o, *power, *toughness);
+                }
+            }
+        }
+        Effect::PutPlusCounters { count, what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o) {
+                    g.add_plus_counters(o, *count);
+                }
+            }
+        }
+        Effect::ReturnToHand { what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                let owner = g.objects.owner[o.idx()];
+                if g.has_flag(o, ObjFlags::TOKEN) {
+                    // A token that leaves the battlefield ceases to exist
+                    // (CR 111.7); moving it to a hand would be wrong.
+                    g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                } else {
+                    g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                }
+            }
+        }
+        Effect::Mill { count, who } => {
+            for p in resolve_scope_players(ctx, *who) {
+                for _ in 0..*count {
+                    crate::rules::mill_card(g, p);
+                }
+            }
+        }
+        Effect::CreateToken {
+            card_name,
+            count,
+            who,
+        } => {
+            let Some(card) = g.db.find_by_name(card_name) else {
+                debug_assert!(false, "token '{card_name}' missing from match card table");
+                return;
+            };
+            for p in resolve_scope_players(ctx, *who) {
+                for _ in 0..*count {
+                    let t = g.create_object(
+                        card,
+                        p,
+                        crate::ids::ZoneKey::new(ZoneKind::Battlefield, p),
+                        true,
+                    );
+                    g.add_flag(t, ObjFlags::SUMMONING_SICK);
+                }
+            }
+        }
+        Effect::CounterSpell { target } => {
+            if let Some(o) = ctx.target(*target).object() {
+                if g.zone_of(o) == ZoneKind::Stack {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                }
+            }
+        }
+    }
+}
+
+/// A card whose entire behavior is "declare some targets, then run some
+/// effects". This covers the large majority of removal, burn, pump, and
+/// card-draw spells with no bespoke code.
+#[derive(Clone, Debug, Default)]
+pub struct SpellScript {
+    pub targets: Vec<TargetRequirement>,
+    pub effects: Vec<Effect>,
+}
+
+/// Hand-written behavior for a card the data cannot describe.
+///
+/// Every method has a default, so an impl only overrides the parts it needs.
+/// `&self` is shared across threads during parallel search, hence `Sync`.
+pub trait CardBehavior: Send + Sync {
+    /// Target requirements when cast or activated. Move generation uses this to
+    /// enumerate legal target sets.
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
+
+    /// Additional restriction on whether a specific target is legal, beyond the
+    /// `TargetKind` filter. Used for things like "target creature with power 3
+    /// or less".
+    fn target_legal(&self, _g: &Game, _source: ObjId, _idx: usize, _t: Target) -> bool {
+        true
+    }
+
+    /// Whether this spell/ability can legally be put on the stack at all.
+    fn castable(&self, _g: &Game, _source: ObjId) -> bool {
+        true
+    }
+
+    /// Resolve the spell or ability. The default runs `script()` if present.
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(s) = self.script() {
+            for e in &s.effects {
+                apply_effect(g, ctx, e);
+            }
+        }
+    }
+
+    /// Data-driven description, if this card is expressible that way.
+    fn script(&self) -> Option<&SpellScript> {
+        None
+    }
+
+    /// Called when this permanent enters the battlefield, for ETB triggers.
+    fn on_enter_battlefield(&self, _g: &mut Game, _self_obj: ObjId) {}
+
+    /// Called when this permanent dies, for death triggers.
+    fn on_dies(&self, _g: &mut Game, _self_obj: ObjId) {}
+
+    /// Called at the beginning of the controller's upkeep.
+    fn on_upkeep(&self, _g: &mut Game, _self_obj: ObjId) {}
+
+    /// Called when this creature attacks.
+    fn on_attack(&self, _g: &mut Game, _self_obj: ObjId) {}
+
+    /// Static power/toughness modification this permanent grants to others
+    /// (a lord effect). Returns the delta to apply to `other`.
+    fn static_pt_bonus(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> (i16, i16) {
+        (0, 0)
+    }
+
+    /// Static keywords this permanent grants to others.
+    fn static_keyword_grant(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _other: ObjId,
+    ) -> crate::card::Keywords {
+        crate::card::Keywords::EMPTY
+    }
+}
+
+/// Blanket behavior for a purely data-described card.
+pub struct ScriptedCard(pub SpellScript);
+
+impl CardBehavior for ScriptedCard {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        self.0.targets.clone()
+    }
+    fn script(&self) -> Option<&SpellScript> {
+        Some(&self.0)
+    }
+}
+
+/// Registry mapping `BehaviorId` to implementations.
+///
+/// Lives here rather than in `mtg-cards` so that `mtg-core` can resolve spells
+/// without depending on the card set — sets are plugged in, not baked in.
+#[derive(Default)]
+pub struct BehaviorRegistry {
+    behaviors: Vec<Box<dyn CardBehavior>>,
+}
+
+impl BehaviorRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, b: Box<dyn CardBehavior>) -> crate::card::BehaviorId {
+        self.behaviors.push(b);
+        crate::card::BehaviorId((self.behaviors.len() - 1) as u16)
+    }
+
+    pub fn get(&self, id: crate::card::BehaviorId) -> Option<&dyn CardBehavior> {
+        if id.is_none() {
+            None
+        } else {
+            self.behaviors.get(id.0 as usize).map(|b| b.as_ref())
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.behaviors.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.behaviors.is_empty()
+    }
+}

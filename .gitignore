@@ -6,3 +6,6 @@ logs
 database
 cache
 cache_images
+# Rust build artifacts
+target/
+**/target/

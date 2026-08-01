@@ -1,0 +1,642 @@
+//! Move generation.
+//!
+//! The governing principle: **actions are generated over equivalence classes of
+//! objects, not over objects.** Two untapped Grizzly Bears offer one attack
+//! decision between them, not two; five Plains offer one way to pay `{W}`, not
+//! five. Without this the branching factor for blocking alone is `(a+1)^b` and
+//! nothing else in the engine matters.
+//!
+//! Every generator here also consults the [`ConstraintSet`], and every branch a
+//! constraint suppresses is counted. A search that silently narrowed its own
+//! space is a search that lies about its result, so the pruning is always
+//! reportable.
+
+use crate::card::TypeSet;
+use crate::constraint::ConstraintSet;
+use crate::effect::{Target, TargetKind, TargetRequirement};
+use crate::ids::*;
+use crate::mana::{ManaOption, ManaSolver, Payment};
+use crate::rules;
+use crate::state::{Game, ObjFlags};
+
+/// A decision a player can make.
+///
+/// Attacks and blocks are declared as whole assignments rather than one creature
+/// at a time, matching the rules (they are simultaneous) and letting the
+/// generator canonicalize the entire assignment at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    PassPriority,
+    PlayLand(ObjId),
+    CastSpell {
+        card: ObjId,
+        payment: Payment,
+        targets: Vec<Target>,
+    },
+    /// Tap a permanent for mana. Only generated when mana could not simply be
+    /// folded into a cast (the search never taps lands "just because").
+    TapForMana(ObjId),
+    DeclareAttackers(Vec<ObjId>),
+    /// `(blocker, attacker)` pairs.
+    DeclareBlockers(Vec<(ObjId, ObjId)>),
+}
+
+/// An object's equivalence class for move-generation purposes.
+///
+/// Two objects with the same key are interchangeable: any line available through
+/// one is available through the other, and the resulting states are identical.
+/// The key deliberately includes everything that could make them behave
+/// differently and nothing that could not.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ClassKey {
+    card: CardId,
+    flags: u16,
+    damage: u16,
+    counters: i16,
+    eot_power: i16,
+    eot_toughness: i16,
+    attached: bool,
+}
+
+pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
+    let i = o.idx();
+    ClassKey {
+        card: g.objects.card[i],
+        // Flags that do not affect what this object can do are masked out so
+        // they cannot split a class spuriously.
+        flags: g.objects.flags[i].0 & !(ObjFlags::WAS_BLOCKED.0),
+        damage: g.objects.damage[i],
+        counters: g.objects.plus_counters[i],
+        eot_power: g.objects.eot_power[i],
+        eot_toughness: g.objects.eot_toughness[i],
+        attached: g.objects.attached_to[i].is_some(),
+    }
+}
+
+/// Group objects into equivalence classes, preserving a canonical representative
+/// order so generated actions are deterministic.
+fn group_by_class(g: &Game, objs: &[ObjId]) -> Vec<(ClassKey, Vec<ObjId>)> {
+    let mut groups: Vec<(ClassKey, Vec<ObjId>)> = Vec::new();
+    for &o in objs {
+        let k = class_key(g, o);
+        match groups.iter_mut().find(|(gk, _)| *gk == k) {
+            Some((_, v)) => v.push(o),
+            None => groups.push((k, vec![o])),
+        }
+    }
+    groups.sort_by_key(|(k, _)| *k);
+    groups
+}
+
+/// All mana a player could produce right now, as solver options.
+pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
+    let mut out = Vec::new();
+    for o in g.permanents_of(p) {
+        if g.has_flag(o, ObjFlags::TAPPED) {
+            continue;
+        }
+        let c = g.card(o);
+        if !c.is_mana_source() {
+            continue;
+        }
+        // A land that entered this turn can still tap for mana; summoning
+        // sickness only restricts abilities with the tap symbol on creatures
+        // (CR 302.6).
+        if c.types.has(TypeSet::CREATURE) && g.has_flag(o, ObjFlags::SUMMONING_SICK) {
+            continue;
+        }
+        out.push(ManaOption {
+            source: o,
+            produces: c.produces,
+            amount: c.produces_amount,
+            colorless: c.produces_colorless,
+        });
+    }
+    out
+}
+
+/// Legal targets for one requirement.
+fn legal_targets(g: &Game, req: &TargetRequirement, caster: PlayerId) -> Vec<Target> {
+    let mut out = Vec::new();
+    let want_controller = req.opponent_only.then(|| caster.opponent());
+
+    match req.kind {
+        TargetKind::Player => {
+            for p in [PlayerId::P0, PlayerId::P1] {
+                if want_controller.map_or(true, |w| w == p) {
+                    out.push(Target::Player(p));
+                }
+            }
+        }
+        TargetKind::AnyTarget | TargetKind::CreatureOrPlaneswalker => {
+            if req.kind == TargetKind::AnyTarget {
+                for p in [PlayerId::P0, PlayerId::P1] {
+                    if want_controller.map_or(true, |w| w == p) {
+                        out.push(Target::Player(p));
+                    }
+                }
+            }
+            push_permanent_targets(g, &mut out, want_controller, |g, o| {
+                let t = g.card(o).types;
+                t.has(TypeSet::CREATURE) || t.has(TypeSet::PLANESWALKER)
+            });
+        }
+        TargetKind::Creature => push_permanent_targets(g, &mut out, want_controller, |g, o| {
+            g.card(o).types.has(TypeSet::CREATURE)
+        }),
+        TargetKind::Permanent => push_permanent_targets(g, &mut out, want_controller, |_, _| true),
+        TargetKind::Artifact => push_permanent_targets(g, &mut out, want_controller, |g, o| {
+            g.card(o).types.has(TypeSet::ARTIFACT)
+        }),
+        TargetKind::Enchantment => push_permanent_targets(g, &mut out, want_controller, |g, o| {
+            g.card(o).types.has(TypeSet::ENCHANTMENT)
+        }),
+        TargetKind::Land => push_permanent_targets(g, &mut out, want_controller, |g, o| {
+            g.card(o).types.has(TypeSet::LAND)
+        }),
+        TargetKind::SpellOnStack => {
+            for &o in g.stack() {
+                out.push(Target::Object(o));
+            }
+        }
+        TargetKind::CardInGraveyard => {
+            for p in [PlayerId::P0, PlayerId::P1] {
+                if want_controller.map_or(true, |w| w == p) {
+                    for &o in g.zone(ZoneKind::Graveyard, p) {
+                        out.push(Target::Object(o));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn push_permanent_targets(
+    g: &Game,
+    out: &mut Vec<Target>,
+    want_controller: Option<PlayerId>,
+    pred: impl Fn(&Game, ObjId) -> bool,
+) {
+    // Hexproof and shroud are checked against the *caster*, which the caller
+    // encodes in `want_controller`; a permanent with shroud is never targetable
+    // by anyone (CR 702.18).
+    let mut candidates: Vec<ObjId> = Vec::new();
+    for &o in g.battlefield() {
+        if let Some(w) = want_controller {
+            if g.controller(o) != w {
+                continue;
+            }
+        }
+        if !pred(g, o) {
+            continue;
+        }
+        let k = rules::derived_keywords(g, o);
+        if k.has(crate::card::Keywords::SHROUD) {
+            continue;
+        }
+        if k.has(crate::card::Keywords::HEXPROOF) && want_controller.is_some() {
+            continue;
+        }
+        candidates.push(o);
+    }
+    // One target per equivalence class: targeting either of two identical
+    // untapped Bears produces the same successor state.
+    for (_, group) in group_by_class(g, &candidates) {
+        out.push(Target::Object(group[0]));
+    }
+}
+
+/// Cartesian product of per-requirement target choices, capped.
+fn target_combinations(
+    g: &Game,
+    reqs: &[TargetRequirement],
+    caster: PlayerId,
+    cap: usize,
+) -> Vec<Vec<Target>> {
+    if reqs.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut combos: Vec<Vec<Target>> = vec![Vec::new()];
+    for req in reqs {
+        let mut opts = legal_targets(g, req, caster);
+        if req.optional {
+            opts.push(Target::None);
+        }
+        if opts.is_empty() {
+            return Vec::new(); // A required target with no legal choice: uncastable.
+        }
+        let mut next = Vec::new();
+        for c in &combos {
+            for o in &opts {
+                if next.len() >= cap {
+                    break;
+                }
+                let mut v = c.clone();
+                v.push(*o);
+                next.push(v);
+            }
+        }
+        combos = next;
+    }
+    combos
+}
+
+/// Generate every legal action for the player with priority.
+///
+/// Element 0 is always `PassPriority`, so `len() == 1` means "no real choice"
+/// and the turn machine can auto-pass without creating a search node.
+pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
+    let mut out = vec![Action::PassPriority];
+    if g.is_game_over() {
+        return out;
+    }
+    let p = g.priority;
+
+    // Declaring attackers and blockers are special: they replace the normal
+    // priority action set for that step.
+    if g.step == Step::DeclareAttackers && p == g.active && !attackers_declared(g) {
+        gen_attacks(g, c, &mut out);
+        return out;
+    }
+    if g.step == Step::DeclareBlockers && p == g.active.opponent() && !blockers_declared(g) {
+        gen_blocks(g, c, &mut out);
+        return out;
+    }
+
+    let sorcery_speed = g.stack().is_empty() && p == g.active && g.step.is_main();
+
+    // Lands.
+    if sorcery_speed && g.players[p.idx()].lands_played < g.players[p.idx()].lands_per_turn {
+        let lands: Vec<ObjId> = g
+            .hand(p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .collect();
+        // One action per distinct land card: two Plains in hand are one choice.
+        for (_, group) in group_by_class(g, &lands) {
+            if c.allows_play_land(g, group[0]) {
+                out.push(Action::PlayLand(group[0]));
+            } else {
+                c.note_pruned(1);
+            }
+        }
+    }
+
+    // Spells.
+    let options = mana_options(g, p);
+    let pool = g.players[p.idx()].pool;
+    let hand: Vec<ObjId> = g.hand(p).to_vec();
+    for (_, group) in group_by_class(g, &hand) {
+        let o = group[0];
+        let card = g.card(o);
+        if card.types.has(TypeSet::LAND) {
+            continue;
+        }
+        let instant_speed =
+            card.types.has(TypeSet::INSTANT) || card.keywords.has(crate::card::Keywords::FLASH);
+        if !instant_speed && !sorcery_speed {
+            continue;
+        }
+        if !ManaSolver::can_pay(&options, &card.mana_cost, &pool) {
+            continue;
+        }
+        if !c.allows_cast(g, o) {
+            c.note_pruned(1);
+            continue;
+        }
+
+        let behavior = card.behavior;
+        let reqs = match g.behaviors.get(behavior) {
+            Some(b) => {
+                if !b.castable(g, o) {
+                    continue;
+                }
+                b.targets(g, o)
+            }
+            None => Vec::new(),
+        };
+
+        let payments = ManaSolver::payments(&options, &card.mana_cost, c.max_payments);
+        let combos = target_combinations(g, &reqs, p, c.max_target_combos);
+        if combos.is_empty() {
+            continue;
+        }
+        for payment in payments {
+            for targets in &combos {
+                out.push(Action::CastSpell {
+                    card: o,
+                    payment: payment.clone(),
+                    targets: targets.clone(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+fn attackers_declared(g: &Game) -> bool {
+    // The step is "done" once priority has passed at least once within it; the
+    // declaration itself sets the pass counter.
+    g.consecutive_passes > 0 || g.battlefield().iter().any(|&o| g.has_flag(o, ObjFlags::ATTACKING))
+}
+
+fn blockers_declared(g: &Game) -> bool {
+    g.consecutive_passes > 0 || g.battlefield().iter().any(|&o| g.has_flag(o, ObjFlags::BLOCKING))
+}
+
+/// Generate attack declarations over equivalence classes.
+///
+/// With `n` creatures in `k` classes of sizes `s_1..s_k`, this produces
+/// `prod(s_i + 1)` assignments instead of `2^n`. Eight identical tokens go from
+/// 256 options to 9.
+fn gen_attacks(g: &Game, c: &ConstraintSet, out: &mut Vec<Action>) {
+    if c.never_attack {
+        c.note_pruned(1);
+        return;
+    }
+    let eligible: Vec<ObjId> = g
+        .creatures_of(g.active)
+        .filter(|&o| rules::can_attack(g, o))
+        .filter(|&o| c.allows_attack(g, o))
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+
+    let groups = group_by_class(g, &eligible);
+    // Counts per class, enumerated as a mixed-radix odometer.
+    let mut counts = vec![0usize; groups.len()];
+    let mut generated = 0usize;
+    loop {
+        let mut atk = Vec::new();
+        for (i, (_, members)) in groups.iter().enumerate() {
+            atk.extend_from_slice(&members[..counts[i]]);
+        }
+        if !atk.is_empty() {
+            out.push(Action::DeclareAttackers(atk));
+            generated += 1;
+            if generated >= c.max_attack_assignments {
+                c.note_pruned(1);
+                return;
+            }
+        }
+        // Increment the odometer.
+        let mut i = 0;
+        loop {
+            if i == groups.len() {
+                return;
+            }
+            if counts[i] < groups[i].1.len() {
+                counts[i] += 1;
+                break;
+            }
+            counts[i] = 0;
+            i += 1;
+        }
+    }
+}
+
+/// Generate block assignments over equivalence classes.
+///
+/// This is the worst offender in Magic for branching factor, so it is both
+/// class-canonicalized and hard-capped. When the cap bites, the omission is
+/// recorded rather than silently swallowed.
+fn gen_blocks(g: &Game, c: &ConstraintSet, out: &mut Vec<Action>) {
+    if c.never_block {
+        c.note_pruned(1);
+        return;
+    }
+    let defender = g.active.opponent();
+    let attackers: Vec<ObjId> = g
+        .battlefield()
+        .iter()
+        .copied()
+        .filter(|&o| g.has_flag(o, ObjFlags::ATTACKING))
+        .collect();
+    if attackers.is_empty() {
+        return;
+    }
+    let blockers: Vec<ObjId> = g
+        .creatures_of(defender)
+        .filter(|&o| !g.has_flag(o, ObjFlags::TAPPED))
+        .filter(|&o| c.allows_block(g, o))
+        .collect();
+    if blockers.is_empty() {
+        return;
+    }
+
+    // Canonicalize both sides: one representative per class on each side, then
+    // enumerate assignments of blocker-classes to attacker-classes.
+    let bgroups = group_by_class(g, &blockers);
+    let agroups = group_by_class(g, &attackers);
+
+    let mut assignment: Vec<(ObjId, ObjId)> = Vec::new();
+    let mut used: Vec<usize> = vec![0; bgroups.len()];
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    // Depth-first over blocker classes: each class member either does not block,
+    // or blocks the representative of some attacker class it legally can.
+    fn rec(
+        g: &Game,
+        bi: usize,
+        bgroups: &[(ClassKey, Vec<ObjId>)],
+        agroups: &[(ClassKey, Vec<ObjId>)],
+        used: &mut Vec<usize>,
+        assignment: &mut Vec<(ObjId, ObjId)>,
+        out: &mut Vec<Action>,
+        count: &mut usize,
+        truncated: &mut bool,
+        cap: usize,
+    ) {
+        if *count >= cap {
+            *truncated = true;
+            return;
+        }
+        if bi == bgroups.len() {
+            if !assignment.is_empty() && legal_block_assignment(g, assignment) {
+                out.push(Action::DeclareBlockers(assignment.clone()));
+                *count += 1;
+            }
+            return;
+        }
+        let members = &bgroups[bi].1;
+        // How many of this class block, and what they block. Members are
+        // interchangeable, so we only choose "how many go to attacker class j".
+        fn distribute(
+            g: &Game,
+            bi: usize,
+            mi: usize,
+            bgroups: &[(ClassKey, Vec<ObjId>)],
+            agroups: &[(ClassKey, Vec<ObjId>)],
+            used: &mut Vec<usize>,
+            assignment: &mut Vec<(ObjId, ObjId)>,
+            out: &mut Vec<Action>,
+            count: &mut usize,
+            truncated: &mut bool,
+            cap: usize,
+        ) {
+            let members = &bgroups[bi].1;
+            if mi == members.len() {
+                rec(
+                    g, bi + 1, bgroups, agroups, used, assignment, out, count, truncated, cap,
+                );
+                return;
+            }
+            let b = members[mi];
+            // Option: this creature does not block.
+            distribute(
+                g, bi, mi + 1, bgroups, agroups, used, assignment, out, count, truncated, cap,
+            );
+            if *count >= cap {
+                *truncated = true;
+                return;
+            }
+            // Option: block the representative of each attacker class.
+            for (_, amembers) in agroups {
+                let a = amembers[0];
+                if !rules::can_block(g, b, a) {
+                    continue;
+                }
+                assignment.push((b, a));
+                distribute(
+                    g, bi, mi + 1, bgroups, agroups, used, assignment, out, count, truncated, cap,
+                );
+                assignment.pop();
+                if *count >= cap {
+                    *truncated = true;
+                    return;
+                }
+            }
+        }
+        let _ = members;
+        distribute(
+            g, bi, 0, bgroups, agroups, used, assignment, out, count, truncated, cap,
+        );
+    }
+
+    rec(
+        g,
+        0,
+        &bgroups,
+        &agroups,
+        &mut used,
+        &mut assignment,
+        out,
+        &mut count,
+        &mut truncated,
+        c.max_block_assignments,
+    );
+    if truncated {
+        c.note_pruned(1);
+    }
+}
+
+/// Menace and similar restrictions apply to the assignment as a whole, so they
+/// are checked once a complete candidate exists (CR 509.1c).
+fn legal_block_assignment(g: &Game, assignment: &[(ObjId, ObjId)]) -> bool {
+    let mut attackers: Vec<ObjId> = assignment.iter().map(|(_, a)| *a).collect();
+    attackers.sort();
+    attackers.dedup();
+    for a in attackers {
+        let n = assignment.iter().filter(|(_, x)| *x == a).count();
+        if n < rules::min_blockers(g, a) {
+            return false;
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ applying
+
+/// Apply an action, opening an undo frame.
+///
+/// Always paired with [`undo_action`] in search; call `Game::commit_frame`
+/// instead to keep it.
+pub fn apply_action(g: &mut Game, a: &Action) {
+    g.push_frame();
+    let p = g.priority;
+
+    match a {
+        Action::PassPriority => {
+            g.set_passes(g.consecutive_passes + 1);
+            g.set_priority(p.opponent());
+        }
+        Action::PlayLand(o) => {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(*o, ZoneKey::new(ZoneKind::Battlefield, owner));
+            let n = g.players[p.idx()].lands_played;
+            g.set_lands_played(p, n + 1);
+            let ts = g.next_timestamp();
+            g.set_obj_timestamp(*o, ts);
+            // Playing a land does not use the stack and does not pass priority.
+            g.set_passes(0);
+        }
+        Action::CastSpell {
+            card,
+            payment,
+            targets,
+        } => {
+            for (src, _) in &payment.taps {
+                g.add_flag(*src, ObjFlags::TAPPED);
+            }
+            g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
+            g.set_controller(*card, p);
+            g.set_stack_targets(*card, targets);
+            g.set_passes(0);
+            g.set_priority(p);
+        }
+        Action::TapForMana(o) => {
+            g.add_flag(*o, ObjFlags::TAPPED);
+            let c = g.card(*o);
+            let (produces, amount, colorless) =
+                (c.produces, c.produces_amount, c.produces_colorless);
+            let mut pool = g.players[p.idx()].pool;
+            if colorless {
+                pool.add_colorless(amount);
+            } else if let Some(col) = crate::mana::COLORS.iter().find(|c| produces.has(**c)) {
+                pool.add(*col, amount);
+            }
+            g.set_pool(p, pool);
+        }
+        Action::DeclareAttackers(atk) => {
+            for &o in atk {
+                g.add_flag(o, ObjFlags::ATTACKING);
+                g.add_flag(o, ObjFlags::ATTACKED_THIS_TURN);
+                if !rules::derived_keywords(g, o).has(crate::card::Keywords::VIGILANCE) {
+                    g.add_flag(o, ObjFlags::TAPPED);
+                }
+                let b = g.card(o).behavior;
+                if let Some(beh) = g.behaviors.clone().get(b) {
+                    beh.on_attack(g, o);
+                }
+            }
+            // Declaring attackers is not a priority action; the active player
+            // then receives priority in the same step.
+            g.set_passes(0);
+            g.set_priority(g.active);
+        }
+        Action::DeclareBlockers(pairs) => {
+            for (b, a) in pairs {
+                g.add_flag(*b, ObjFlags::BLOCKING);
+                // `attached_to` doubles as "what this creature is blocking";
+                // combat clears it at end of combat.
+                g.set_attached_to(*b, *a);
+                g.add_flag(*a, ObjFlags::WAS_BLOCKED);
+            }
+            g.set_passes(0);
+            g.set_priority(g.active);
+        }
+    }
+
+    rules::state_based_actions(g);
+}
+
+/// Reverse the most recent [`apply_action`].
+#[inline]
+pub fn undo_action(g: &mut Game) {
+    g.undo_frame();
+}

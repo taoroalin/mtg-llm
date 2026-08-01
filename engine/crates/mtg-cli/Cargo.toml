@@ -1,0 +1,13 @@
+[package]
+name = "mtg-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mtg"
+path = "src/main.rs"
+
+[dependencies]
+mtg-core = { workspace = true }
+mtg-cards = { path = "../mtg-cards" }
+mtg-search = { path = "../mtg-search" }

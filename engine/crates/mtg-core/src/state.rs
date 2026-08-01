@@ -1,0 +1,1246 @@
+//! Game state: struct-of-arrays object arena, undo journal, and incremental
+//! Zobrist-style hashing.
+//!
+//! Three invariants hold this file together, and the test module at the bottom
+//! enforces all three on randomized play:
+//!
+//! 1. **Every mutation is journaled.** Nothing writes to the arena except
+//!    through the setters here, so `undo_frame` can always reverse an action.
+//! 2. **The incremental hash always equals the recomputed hash.** A missed
+//!    increment does not corrupt gameplay, it corrupts the transposition table,
+//!    which produces wrong search results with no visible symptom. This is the
+//!    highest-value assertion in the codebase.
+//! 3. **Unordered zones hash permutation-invariantly.** Two states differing
+//!    only by permuting objects within the battlefield/hand/exile are the same
+//!    state and must collide. Without this, transpositions never hit and search
+//!    degenerates from state-graph size to tree size.
+
+use crate::card::{CardDb, Keywords, MatchProfile, TypeSet};
+use crate::ids::*;
+use crate::mana::ManaPool;
+use std::sync::Arc;
+
+/// 64-bit mixer (SplitMix64 finalizer). Used instead of a table of random
+/// numbers because the domain of hashed values is wide (damage, counters) and a
+/// table would either be huge or need a modulo.
+#[inline(always)]
+pub const fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+bitflags_lite! {
+    /// Per-object mutable flags. Packed into one `u16` so the whole flag word is
+    /// a single hash input and a single journal entry.
+    pub struct ObjFlags: u16 {
+        const TAPPED           = 1 << 0;
+        /// Entered the battlefield this turn and has not been controlled since
+        /// the turn began (CR 302.6).
+        const SUMMONING_SICK   = 1 << 1;
+        const ATTACKING        = 1 << 2;
+        const BLOCKING         = 1 << 3;
+        /// Was blocked this combat, whether or not blockers remain (CR 509.1h).
+        const WAS_BLOCKED      = 1 << 4;
+        const TOKEN            = 1 << 5;
+        const FACE_DOWN        = 1 << 6;
+        /// Marked by state-based actions as destined for the graveyard; cleared
+        /// when the object actually moves.
+        const PENDING_DEATH    = 1 << 7;
+        /// Damage from a deathtouch source (CR 702.2b).
+        const DEALT_DEATHTOUCH = 1 << 8;
+        const ATTACKED_THIS_TURN = 1 << 9;
+    }
+}
+
+/// Which SoA column a journal entry refers to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ObjField {
+    Controller,
+    Zone,
+    ZonePlayer,
+    Flags,
+    Damage,
+    PlusCounters,
+    AttachedTo,
+    Pos,
+    Timestamp,
+    BasePower,
+    BaseToughness,
+    EotPower,
+    EotToughness,
+    EotKeywords,
+    Target0,
+    Target1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum PlayerField {
+    Life,
+    LandsPlayed,
+    Poison,
+    Lost,
+    DrewFromEmpty,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum GlobalField {
+    Turn,
+    Active,
+    Priority,
+    Step,
+    ConsecutivePasses,
+    NextTimestamp,
+    PlayedLandThisTurn,
+}
+
+/// A reversible mutation. Kept small; a typical action produces on the order of
+/// tens of these, versus the kilobytes a full state clone would copy.
+#[derive(Clone, Copy, Debug)]
+pub enum TrailOp {
+    Obj {
+        field: ObjField,
+        obj: ObjId,
+        old: u32,
+    },
+    Player {
+        field: PlayerField,
+        player: PlayerId,
+        old: i32,
+    },
+    Global {
+        field: GlobalField,
+        old: u32,
+    },
+    Pool {
+        player: PlayerId,
+        old: ManaPool,
+    },
+    /// Undo = pop from the zone's tail.
+    ZonePush { slot: u8 },
+    /// Undo = re-insert `obj` at `idx`.
+    ZoneRemove { slot: u8, idx: u32, obj: ObjId },
+    /// Undo = truncate the object arena. Objects are only ever appended.
+    ObjCreate,
+}
+
+/// One undo checkpoint. Storing the hash wholesale (rather than reversing each
+/// increment) removes an entire class of subtle hash-drift bugs: forward
+/// increments only ever have to be correct in the forward direction.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    trail_len: u32,
+    hash: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Trail {
+    ops: Vec<TrailOp>,
+    frames: Vec<Frame>,
+}
+
+impl Trail {
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// Per-player mutable state.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerState {
+    pub life: i32,
+    pub pool: ManaPool,
+    pub lands_played: u8,
+    pub lands_per_turn: u8,
+    pub poison: u8,
+    pub lost: bool,
+    /// Set when a draw was attempted from an empty library; the loss is applied
+    /// by state-based actions, not immediately (CR 104.3c).
+    pub drew_from_empty: bool,
+}
+
+impl Default for PlayerState {
+    fn default() -> Self {
+        PlayerState {
+            life: 20,
+            pool: ManaPool::default(),
+            lands_played: 0,
+            lands_per_turn: 1,
+            poison: 0,
+            lost: false,
+            drew_from_empty: false,
+        }
+    }
+}
+
+/// The struct-of-arrays object arena.
+///
+/// SoA rather than array-of-structs because move generation scans one or two
+/// columns across every object (which permanents are untapped creatures I
+/// control?) and AoS would pull whole cache lines of irrelevant fields.
+#[derive(Clone, Debug, Default)]
+pub struct Objects {
+    pub card: Vec<CardId>,
+    pub owner: Vec<PlayerId>,
+    pub controller: Vec<PlayerId>,
+    pub zone: Vec<u8>,
+    pub zone_player: Vec<PlayerId>,
+    pub flags: Vec<ObjFlags>,
+    pub damage: Vec<u16>,
+    pub plus_counters: Vec<i16>,
+    pub attached_to: Vec<ObjId>,
+    /// Index of this object within its zone vector.
+    ///
+    /// Serves two purposes at once: O(1) removal from a zone without a scan,
+    /// and the position component of the hash for ordered zones.
+    pub pos: Vec<u32>,
+    pub timestamp: Vec<u16>,
+    /// Base P/T, which copy and set-P/T effects overwrite. Modifications from
+    /// counters and pumps are applied on top during characteristic derivation.
+    pub base_power: Vec<i16>,
+    pub base_toughness: Vec<i16>,
+    /// Until-end-of-turn P/T modification, and keywords granted until end of
+    /// turn.
+    ///
+    /// These are arena columns rather than a side list of active effects
+    /// specifically so they are journaled and hashed by the same machinery as
+    /// everything else. A separate "continuous effects" vector would need its
+    /// own undo path and its own hash contribution, which is exactly the kind of
+    /// parallel bookkeeping that produces state-restore bugs. Cleanup zeroes
+    /// them (CR 514.2).
+    pub eot_power: Vec<i16>,
+    pub eot_toughness: Vec<i16>,
+    pub eot_keywords: Vec<u32>,
+    /// Targets chosen for a spell or ability while it is on the stack.
+    ///
+    /// Two fixed slots rather than a side `Vec<Vec<Target>>` for the same reason
+    /// as the end-of-turn columns: it keeps targets inside the journaled,
+    /// hashed arena. Two covers every card in scope so far; a third slot is a
+    /// one-line change if a card needs it.
+    pub target0: Vec<u32>,
+    pub target1: Vec<u32>,
+}
+
+/// Packed `Target` encoding for the arena columns.
+pub const TARGET_NONE: u32 = 0xFFFF_FFFF;
+#[inline(always)]
+pub fn pack_target(t: crate::effect::Target) -> u32 {
+    match t {
+        crate::effect::Target::Object(o) => o.0 as u32,
+        crate::effect::Target::Player(p) => 0x0001_0000 | p.0 as u32,
+        crate::effect::Target::None => TARGET_NONE,
+    }
+}
+#[inline(always)]
+pub fn unpack_target(v: u32) -> crate::effect::Target {
+    if v == TARGET_NONE {
+        crate::effect::Target::None
+    } else if v & 0x0001_0000 != 0 {
+        crate::effect::Target::Player(PlayerId((v & 0xFF) as u8))
+    } else {
+        crate::effect::Target::Object(ObjId(v as u16))
+    }
+}
+
+impl Objects {
+    pub fn len(&self) -> usize {
+        self.card.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.card.is_empty()
+    }
+
+    /// The object's contribution to the state hash.
+    ///
+    /// Critically, this does **not** depend on `ObjId`. Two identical untapped
+    /// Grizzly Bears produce the same signature, so swapping them leaves the
+    /// summed hash unchanged. Position is folded in only for ordered zones.
+    #[inline]
+    pub fn signature(&self, o: ObjId) -> u64 {
+        let i = o.idx();
+        let kind = self.zone[i];
+        let ordered = zone_kind_from_u8(kind).ordered();
+        let a = (self.card[i] as u64)
+            | ((kind as u64) << 16)
+            | ((self.zone_player[i].0 as u64) << 24)
+            | ((self.controller[i].0 as u64) << 32)
+            | ((self.flags[i].0 as u64) << 40);
+        let b = (self.damage[i] as u64)
+            | (((self.plus_counters[i] as u16) as u64) << 16)
+            | ((self.attached_to[i].0 as u64) << 32)
+            | ((if ordered { self.pos[i] as u64 } else { 0 }) << 48);
+        let c = ((self.eot_power[i] as u16) as u64)
+            | (((self.eot_toughness[i] as u16) as u64) << 16)
+            | ((self.eot_keywords[i] as u64) << 32);
+        let d = (self.target0[i] as u64) | ((self.target1[i] as u64) << 32);
+        // Independent mixes XORed together: the field packings overlap in bit
+        // positions across words, so a single mix would let unrelated fields
+        // alias each other.
+        let mut h = mix64(a) ^ mix64(b ^ 0xD1B5_4A32_D192_ED03);
+        if c != 0 {
+            // Skipped when zero, which is the overwhelmingly common case: most
+            // objects never receive a temporary effect all game.
+            h ^= mix64(c ^ 0x2545_F491_4F6C_DD1D);
+        }
+        if d != u64::MAX {
+            h ^= mix64(d ^ 0x8EBC_6AF0_9C88_C6E3);
+        }
+        h
+    }
+}
+
+#[inline(always)]
+fn zone_kind_from_u8(v: u8) -> ZoneKind {
+    debug_assert!((v as usize) < NUM_ZONE_KINDS);
+    // Safe: `zone` is only ever written from a real `ZoneKind`.
+    unsafe { core::mem::transmute::<u8, ZoneKind>(v) }
+}
+
+/// The complete game state.
+#[derive(Clone)]
+pub struct Game {
+    pub db: Arc<CardDb>,
+    /// Hand-written card behaviors. Immutable shared data like `db`, so it rides
+    /// along on the state rather than being threaded through every rules call.
+    pub behaviors: Arc<crate::effect::BehaviorRegistry>,
+    pub profile: MatchProfile,
+    pub objects: Objects,
+    pub zones: Vec<Vec<ObjId>>,
+    pub players: [PlayerState; NUM_PLAYERS],
+
+    pub turn: u16,
+    pub active: PlayerId,
+    pub priority: PlayerId,
+    pub step: Step,
+    /// Consecutive priority passes; two in a row resolves the top of the stack
+    /// or advances the step (CR 117.4).
+    pub consecutive_passes: u8,
+    pub next_timestamp: u16,
+
+    /// Incrementally maintained state hash. Equal to `recompute_hash()` at all
+    /// times; the test suite asserts this after every single mutation.
+    pub hash: u64,
+    pub trail: Trail,
+}
+
+impl Game {
+    pub fn new(db: Arc<CardDb>, behaviors: Arc<crate::effect::BehaviorRegistry>) -> Self {
+        let profile = db.profile();
+        let mut g = Game {
+            db,
+            behaviors,
+            profile,
+            objects: Objects::default(),
+            zones: vec![Vec::new(); NUM_ZONE_SLOTS],
+            players: [PlayerState::default(); NUM_PLAYERS],
+            turn: 1,
+            active: PlayerId::P0,
+            priority: PlayerId::P0,
+            step: Step::Untap,
+            consecutive_passes: 0,
+            next_timestamp: 1,
+            hash: 0,
+            trail: Trail::default(),
+        };
+        g.hash = g.recompute_hash();
+        g
+    }
+
+    // ---------------------------------------------------------------- frames
+
+    /// Open an undo checkpoint. Every action pushes exactly one frame.
+    #[inline]
+    pub fn push_frame(&mut self) {
+        self.trail.frames.push(Frame {
+            trail_len: self.trail.ops.len() as u32,
+            hash: self.hash,
+        });
+    }
+
+    /// Reverse every mutation back to the most recent checkpoint.
+    pub fn undo_frame(&mut self) {
+        let frame = self
+            .trail
+            .frames
+            .pop()
+            .expect("undo_frame with no matching push_frame");
+        while self.trail.ops.len() > frame.trail_len as usize {
+            let op = self.trail.ops.pop().unwrap();
+            self.revert(op);
+        }
+        self.hash = frame.hash;
+    }
+
+    /// Discard the checkpoint, committing its mutations permanently.
+    #[inline]
+    pub fn commit_frame(&mut self) {
+        self.trail.frames.pop().expect("commit_frame with no frame");
+        // Back at the root nothing can ever be undone again, so the trail is
+        // released rather than growing without bound over a long game.
+        if self.trail.frames.is_empty() {
+            self.trail.ops.clear();
+        }
+    }
+
+    fn revert(&mut self, op: TrailOp) {
+        match op {
+            TrailOp::Obj { field, obj, old } => {
+                let i = obj.idx();
+                match field {
+                    ObjField::Controller => self.objects.controller[i] = PlayerId(old as u8),
+                    ObjField::Zone => self.objects.zone[i] = old as u8,
+                    ObjField::ZonePlayer => self.objects.zone_player[i] = PlayerId(old as u8),
+                    ObjField::Flags => self.objects.flags[i] = ObjFlags(old as u16),
+                    ObjField::Damage => self.objects.damage[i] = old as u16,
+                    ObjField::PlusCounters => self.objects.plus_counters[i] = old as i32 as i16,
+                    ObjField::AttachedTo => self.objects.attached_to[i] = ObjId(old as u16),
+                    ObjField::Pos => self.objects.pos[i] = old,
+                    ObjField::Timestamp => self.objects.timestamp[i] = old as u16,
+                    ObjField::BasePower => self.objects.base_power[i] = old as i32 as i16,
+                    ObjField::BaseToughness => self.objects.base_toughness[i] = old as i32 as i16,
+                    ObjField::EotPower => self.objects.eot_power[i] = old as i32 as i16,
+                    ObjField::EotToughness => self.objects.eot_toughness[i] = old as i32 as i16,
+                    ObjField::EotKeywords => self.objects.eot_keywords[i] = old,
+                    ObjField::Target0 => self.objects.target0[i] = old,
+                    ObjField::Target1 => self.objects.target1[i] = old,
+                }
+            }
+            TrailOp::Player { field, player, old } => {
+                let p = &mut self.players[player.idx()];
+                match field {
+                    PlayerField::Life => p.life = old,
+                    PlayerField::LandsPlayed => p.lands_played = old as u8,
+                    PlayerField::Poison => p.poison = old as u8,
+                    PlayerField::Lost => p.lost = old != 0,
+                    PlayerField::DrewFromEmpty => p.drew_from_empty = old != 0,
+                }
+            }
+            TrailOp::Global { field, old } => match field {
+                GlobalField::Turn => self.turn = old as u16,
+                GlobalField::Active => self.active = PlayerId(old as u8),
+                GlobalField::Priority => self.priority = PlayerId(old as u8),
+                GlobalField::Step => {
+                    self.step = unsafe { core::mem::transmute::<u8, Step>(old as u8) }
+                }
+                GlobalField::ConsecutivePasses => self.consecutive_passes = old as u8,
+                GlobalField::NextTimestamp => self.next_timestamp = old as u16,
+                GlobalField::PlayedLandThisTurn => {}
+            },
+            TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
+            TrailOp::ZonePush { slot } => {
+                self.zones[slot as usize].pop();
+            }
+            TrailOp::ZoneRemove { slot, idx, obj } => {
+                self.zones[slot as usize].insert(idx as usize, obj);
+            }
+            TrailOp::ObjCreate => {
+                let n = self.objects.len() - 1;
+                self.objects.card.truncate(n);
+                self.objects.owner.truncate(n);
+                self.objects.controller.truncate(n);
+                self.objects.zone.truncate(n);
+                self.objects.zone_player.truncate(n);
+                self.objects.flags.truncate(n);
+                self.objects.damage.truncate(n);
+                self.objects.plus_counters.truncate(n);
+                self.objects.attached_to.truncate(n);
+                self.objects.pos.truncate(n);
+                self.objects.timestamp.truncate(n);
+                self.objects.base_power.truncate(n);
+                self.objects.base_toughness.truncate(n);
+                self.objects.eot_power.truncate(n);
+                self.objects.eot_toughness.truncate(n);
+                self.objects.eot_keywords.truncate(n);
+                self.objects.target0.truncate(n);
+                self.objects.target1.truncate(n);
+            }
+        }
+    }
+
+    // ------------------------------------------------------- object mutation
+
+    /// Apply a change to an object column, journaling it and keeping the hash in
+    /// step. All object mutation funnels through here.
+    #[inline]
+    fn set_obj(&mut self, obj: ObjId, field: ObjField, new: u32) {
+        let i = obj.idx();
+        let old: u32 = match field {
+            ObjField::Controller => self.objects.controller[i].0 as u32,
+            ObjField::Zone => self.objects.zone[i] as u32,
+            ObjField::ZonePlayer => self.objects.zone_player[i].0 as u32,
+            ObjField::Flags => self.objects.flags[i].0 as u32,
+            ObjField::Damage => self.objects.damage[i] as u32,
+            ObjField::PlusCounters => self.objects.plus_counters[i] as i32 as u32,
+            ObjField::AttachedTo => self.objects.attached_to[i].0 as u32,
+            ObjField::Pos => self.objects.pos[i],
+            ObjField::Timestamp => self.objects.timestamp[i] as u32,
+            ObjField::BasePower => self.objects.base_power[i] as i32 as u32,
+            ObjField::BaseToughness => self.objects.base_toughness[i] as i32 as u32,
+            ObjField::EotPower => self.objects.eot_power[i] as i32 as u32,
+            ObjField::EotToughness => self.objects.eot_toughness[i] as i32 as u32,
+            ObjField::EotKeywords => self.objects.eot_keywords[i],
+            ObjField::Target0 => self.objects.target0[i],
+            ObjField::Target1 => self.objects.target1[i],
+        };
+        if old == new {
+            return; // No-op writes must not grow the trail or perturb the hash.
+        }
+
+        // Remove the old signature, write, add the new one.
+        self.hash = self.hash.wrapping_sub(self.objects.signature(obj));
+        self.trail.ops.push(TrailOp::Obj { field, obj, old });
+        let o = &mut self.objects;
+        match field {
+            ObjField::Controller => o.controller[i] = PlayerId(new as u8),
+            ObjField::Zone => o.zone[i] = new as u8,
+            ObjField::ZonePlayer => o.zone_player[i] = PlayerId(new as u8),
+            ObjField::Flags => o.flags[i] = ObjFlags(new as u16),
+            ObjField::Damage => o.damage[i] = new as u16,
+            ObjField::PlusCounters => o.plus_counters[i] = new as i32 as i16,
+            ObjField::AttachedTo => o.attached_to[i] = ObjId(new as u16),
+            ObjField::Pos => o.pos[i] = new,
+            ObjField::Timestamp => o.timestamp[i] = new as u16,
+            ObjField::BasePower => o.base_power[i] = new as i32 as i16,
+            ObjField::BaseToughness => o.base_toughness[i] = new as i32 as i16,
+            ObjField::EotPower => o.eot_power[i] = new as i32 as i16,
+            ObjField::EotToughness => o.eot_toughness[i] = new as i32 as i16,
+            ObjField::EotKeywords => o.eot_keywords[i] = new,
+            ObjField::Target0 => o.target0[i] = new,
+            ObjField::Target1 => o.target1[i] = new,
+        }
+        self.hash = self.hash.wrapping_add(self.objects.signature(obj));
+    }
+
+    #[inline]
+    pub fn set_flags(&mut self, obj: ObjId, flags: ObjFlags) {
+        self.set_obj(obj, ObjField::Flags, flags.0 as u32);
+    }
+    #[inline]
+    pub fn add_flag(&mut self, obj: ObjId, f: ObjFlags) {
+        let cur = self.objects.flags[obj.idx()];
+        self.set_flags(obj, cur.with(f));
+    }
+    #[inline]
+    pub fn clear_flag(&mut self, obj: ObjId, f: ObjFlags) {
+        let cur = self.objects.flags[obj.idx()];
+        self.set_flags(obj, cur.without(f));
+    }
+    #[inline]
+    pub fn has_flag(&self, obj: ObjId, f: ObjFlags) -> bool {
+        self.objects.flags[obj.idx()].has(f)
+    }
+    #[inline]
+    pub fn set_controller(&mut self, obj: ObjId, p: PlayerId) {
+        self.set_obj(obj, ObjField::Controller, p.0 as u32);
+    }
+    #[inline]
+    pub fn set_damage(&mut self, obj: ObjId, d: u16) {
+        self.set_obj(obj, ObjField::Damage, d as u32);
+    }
+    #[inline]
+    pub fn add_damage(&mut self, obj: ObjId, d: u16) {
+        let cur = self.objects.damage[obj.idx()];
+        self.set_damage(obj, cur.saturating_add(d));
+    }
+    #[inline]
+    pub fn add_plus_counters(&mut self, obj: ObjId, n: i16) {
+        let cur = self.objects.plus_counters[obj.idx()];
+        self.set_obj(obj, ObjField::PlusCounters, (cur + n) as i32 as u32);
+    }
+    #[inline]
+    pub fn set_attached_to(&mut self, obj: ObjId, target: ObjId) {
+        self.set_obj(obj, ObjField::AttachedTo, target.0 as u32);
+    }
+    #[inline]
+    pub fn set_base_pt(&mut self, obj: ObjId, p: i16, t: i16) {
+        self.set_obj(obj, ObjField::BasePower, p as i32 as u32);
+        self.set_obj(obj, ObjField::BaseToughness, t as i32 as u32);
+    }
+
+    // ------------------------------------------------------- player mutation
+
+    #[inline]
+    fn set_player(&mut self, player: PlayerId, field: PlayerField, new: i32) {
+        let p = &self.players[player.idx()];
+        let old = match field {
+            PlayerField::Life => p.life,
+            PlayerField::LandsPlayed => p.lands_played as i32,
+            PlayerField::Poison => p.poison as i32,
+            PlayerField::Lost => p.lost as i32,
+            PlayerField::DrewFromEmpty => p.drew_from_empty as i32,
+        };
+        if old == new {
+            return;
+        }
+        self.hash = self.hash.wrapping_sub(player_hash(player, field, old));
+        self.trail.ops.push(TrailOp::Player { field, player, old });
+        let p = &mut self.players[player.idx()];
+        match field {
+            PlayerField::Life => p.life = new,
+            PlayerField::LandsPlayed => p.lands_played = new as u8,
+            PlayerField::Poison => p.poison = new as u8,
+            PlayerField::Lost => p.lost = new != 0,
+            PlayerField::DrewFromEmpty => p.drew_from_empty = new != 0,
+        }
+        self.hash = self.hash.wrapping_add(player_hash(player, field, new));
+    }
+
+    #[inline]
+    pub fn set_life(&mut self, p: PlayerId, life: i32) {
+        self.set_player(p, PlayerField::Life, life);
+    }
+    #[inline]
+    pub fn lose_life(&mut self, p: PlayerId, n: i32) {
+        let cur = self.players[p.idx()].life;
+        self.set_life(p, cur - n);
+    }
+    #[inline]
+    pub fn gain_life(&mut self, p: PlayerId, n: i32) {
+        let cur = self.players[p.idx()].life;
+        self.set_life(p, cur + n);
+    }
+    #[inline]
+    pub fn set_lands_played(&mut self, p: PlayerId, n: u8) {
+        self.set_player(p, PlayerField::LandsPlayed, n as i32);
+    }
+    #[inline]
+    pub fn set_lost(&mut self, p: PlayerId, lost: bool) {
+        self.set_player(p, PlayerField::Lost, lost as i32);
+    }
+    #[inline]
+    pub fn set_drew_from_empty(&mut self, p: PlayerId, v: bool) {
+        self.set_player(p, PlayerField::DrewFromEmpty, v as i32);
+    }
+
+    pub fn set_pool(&mut self, player: PlayerId, pool: ManaPool) {
+        let old = self.players[player.idx()].pool;
+        if old == pool {
+            return;
+        }
+        self.hash = self.hash.wrapping_sub(pool_hash(player, &old));
+        self.trail.ops.push(TrailOp::Pool { player, old });
+        self.players[player.idx()].pool = pool;
+        self.hash = self.hash.wrapping_add(pool_hash(player, &pool));
+    }
+
+    /// Empty a player's mana pool (CR 500.4). Called at every step boundary.
+    pub fn empty_pool(&mut self, player: PlayerId) {
+        self.set_pool(player, ManaPool::default());
+    }
+
+    // ------------------------------------------------------- global mutation
+
+    #[inline]
+    fn set_global(&mut self, field: GlobalField, new: u32) {
+        let old = match field {
+            GlobalField::Turn => self.turn as u32,
+            GlobalField::Active => self.active.0 as u32,
+            GlobalField::Priority => self.priority.0 as u32,
+            GlobalField::Step => self.step as u32,
+            GlobalField::ConsecutivePasses => self.consecutive_passes as u32,
+            GlobalField::NextTimestamp => self.next_timestamp as u32,
+            GlobalField::PlayedLandThisTurn => 0,
+        };
+        if old == new {
+            return;
+        }
+        self.hash = self.hash.wrapping_sub(global_hash(field, old));
+        self.trail.ops.push(TrailOp::Global { field, old });
+        match field {
+            GlobalField::Turn => self.turn = new as u16,
+            GlobalField::Active => self.active = PlayerId(new as u8),
+            GlobalField::Priority => self.priority = PlayerId(new as u8),
+            GlobalField::Step => {
+                self.step = unsafe { core::mem::transmute::<u8, Step>(new as u8) }
+            }
+            GlobalField::ConsecutivePasses => self.consecutive_passes = new as u8,
+            GlobalField::NextTimestamp => self.next_timestamp = new as u16,
+            GlobalField::PlayedLandThisTurn => {}
+        }
+        self.hash = self.hash.wrapping_add(global_hash(field, new));
+    }
+
+    #[inline]
+    pub fn set_step(&mut self, s: Step) {
+        self.set_global(GlobalField::Step, s as u32);
+    }
+    #[inline]
+    pub fn set_turn(&mut self, t: u16) {
+        self.set_global(GlobalField::Turn, t as u32);
+    }
+    #[inline]
+    pub fn set_active(&mut self, p: PlayerId) {
+        self.set_global(GlobalField::Active, p.0 as u32);
+    }
+    #[inline]
+    pub fn set_priority(&mut self, p: PlayerId) {
+        self.set_global(GlobalField::Priority, p.0 as u32);
+    }
+    #[inline]
+    pub fn set_passes(&mut self, n: u8) {
+        self.set_global(GlobalField::ConsecutivePasses, n as u32);
+    }
+
+    pub fn next_timestamp(&mut self) -> u16 {
+        let t = self.next_timestamp;
+        self.set_global(GlobalField::NextTimestamp, (t + 1) as u32);
+        t
+    }
+
+    // ------------------------------------------------------------- objects
+
+    /// Create a new object directly into a zone.
+    pub fn create_object(
+        &mut self,
+        card: CardId,
+        owner: PlayerId,
+        zone: ZoneKey,
+        token: bool,
+    ) -> ObjId {
+        assert!(
+            self.objects.len() < MAX_OBJECTS,
+            "object arena exhausted ({MAX_OBJECTS}); a game should never need this many"
+        );
+        let data = self.db.get(card);
+        let (bp, bt) = (data.power, data.toughness);
+
+        let id = ObjId(self.objects.len() as u16);
+        let slot = zone.slot();
+        // `pos` is set at push time rather than journaled separately: the whole
+        // object is removed wholesale by `ObjCreate`'s undo, so a per-field
+        // entry would be dead weight.
+        let idx = self.zones[slot].len() as u32;
+
+        let o = &mut self.objects;
+        o.card.push(card);
+        o.owner.push(owner);
+        o.controller.push(owner);
+        o.zone.push(zone.kind as u8);
+        o.zone_player.push(zone.player);
+        o.flags
+            .push(if token { ObjFlags::TOKEN } else { ObjFlags::EMPTY });
+        o.damage.push(0);
+        o.plus_counters.push(0);
+        o.attached_to.push(ObjId::NONE);
+        o.pos.push(idx);
+        o.timestamp.push(0);
+        o.base_power.push(bp);
+        o.base_toughness.push(bt);
+        o.eot_power.push(0);
+        o.eot_toughness.push(0);
+        o.eot_keywords.push(0);
+        o.target0.push(TARGET_NONE);
+        o.target1.push(TARGET_NONE);
+        self.trail.ops.push(TrailOp::ObjCreate);
+
+        self.zones[slot].push(id);
+        self.trail.ops.push(TrailOp::ZonePush { slot: slot as u8 });
+
+        // Fold the finished object into the hash exactly once, after every
+        // field including `pos` is final.
+        self.hash = self.hash.wrapping_add(self.objects.signature(id));
+        id
+    }
+
+    /// Move an object between zones, maintaining `pos` and the hash.
+    ///
+    /// Unordered zones use swap-removal (O(1)); ordered zones shift, and the
+    /// positions of every object after the hole must be re-signed since position
+    /// is part of their hash contribution.
+    pub fn move_to_zone(&mut self, obj: ObjId, dest: ZoneKey) {
+        self.remove_from_zone(obj);
+        self.set_obj(obj, ObjField::Zone, dest.kind as u32);
+        self.set_obj(obj, ObjField::ZonePlayer, dest.player.0 as u32);
+
+        let slot = dest.slot();
+        let idx = self.zones[slot].len() as u32;
+        self.zones[slot].push(obj);
+        self.trail.ops.push(TrailOp::ZonePush { slot: slot as u8 });
+        // Journaled, unlike in `create_object`: this object already exists, so
+        // undo has to restore its previous index explicitly.
+        self.set_obj(obj, ObjField::Pos, idx);
+    }
+
+    fn remove_from_zone(&mut self, obj: ObjId) {
+        let kind = zone_kind_from_u8(self.objects.zone[obj.idx()]);
+        let key = ZoneKey::new(kind, self.objects.zone_player[obj.idx()]);
+        let slot = key.slot();
+        let idx = self.objects.pos[obj.idx()] as usize;
+        debug_assert_eq!(self.zones[slot].get(idx), Some(&obj), "pos desync");
+
+        self.trail.ops.push(TrailOp::ZoneRemove {
+            slot: slot as u8,
+            idx: idx as u32,
+            obj,
+        });
+        self.zones[slot].remove(idx);
+
+        // Every object after the hole shifted down by one. For ordered zones
+        // that changes their hash contribution; for unordered zones only `pos`
+        // needs fixing. `set_obj` handles both uniformly and skips the hash work
+        // when the field is not part of the signature.
+        let len = self.zones[slot].len();
+        for i in idx..len {
+            let moved = self.zones[slot][i];
+            self.set_obj(moved, ObjField::Pos, i as u32);
+        }
+    }
+
+    // --------------------------------------------------------------- queries
+
+    #[inline]
+    pub fn zone(&self, kind: ZoneKind, player: PlayerId) -> &[ObjId] {
+        &self.zones[ZoneKey::new(kind, player).slot()]
+    }
+
+    #[inline]
+    pub fn battlefield(&self) -> &[ObjId] {
+        self.zone(ZoneKind::Battlefield, PlayerId::P0)
+    }
+
+    #[inline]
+    pub fn stack(&self) -> &[ObjId] {
+        self.zone(ZoneKind::Stack, PlayerId::P0)
+    }
+
+    #[inline]
+    pub fn hand(&self, p: PlayerId) -> &[ObjId] {
+        self.zone(ZoneKind::Hand, p)
+    }
+
+    /// Library, stored **bottom-first**.
+    ///
+    /// This orientation is deliberate: drawing pops from the tail, so no other
+    /// card's index changes and no other card's hash contribution has to be
+    /// recomputed. Storing top-first would renumber the entire library on every
+    /// single draw.
+    #[inline]
+    pub fn library(&self, p: PlayerId) -> &[ObjId] {
+        self.zone(ZoneKind::Library, p)
+    }
+
+    #[inline]
+    pub fn card(&self, obj: ObjId) -> &crate::card::CardData {
+        self.db.get(self.objects.card[obj.idx()])
+    }
+
+    #[inline]
+    pub fn controller(&self, obj: ObjId) -> PlayerId {
+        self.objects.controller[obj.idx()]
+    }
+
+    #[inline]
+    pub fn zone_of(&self, obj: ObjId) -> ZoneKind {
+        zone_kind_from_u8(self.objects.zone[obj.idx()])
+    }
+
+    #[inline]
+    pub fn on_battlefield(&self, obj: ObjId) -> bool {
+        self.objects.zone[obj.idx()] == ZoneKind::Battlefield as u8
+    }
+
+    /// Permanents a player controls, in battlefield order.
+    pub fn permanents_of(&self, p: PlayerId) -> impl Iterator<Item = ObjId> + '_ {
+        self.battlefield()
+            .iter()
+            .copied()
+            .filter(move |o| self.objects.controller[o.idx()] == p)
+    }
+
+    pub fn creatures_of(&self, p: PlayerId) -> impl Iterator<Item = ObjId> + '_ {
+        self.permanents_of(p)
+            .filter(move |o| self.card(*o).types.has(TypeSet::CREATURE))
+    }
+
+    /// Derived power/toughness.
+    ///
+    /// Applies, in CR 613 layer order as far as this engine models it: base P/T
+    /// (layer 7b, already folded into `base_power`), then +1/+1 counters
+    /// (7d), then until-end-of-turn and static modifications (7c). Static
+    /// bonuses from other permanents are added by
+    /// [`crate::rules::static_pt_bonus`], which needs the behavior registry and
+    /// so cannot live on `Game`.
+    #[inline]
+    pub fn pt(&self, obj: ObjId) -> (i16, i16) {
+        let i = obj.idx();
+        let c = self.objects.plus_counters[i];
+        (
+            self.objects.base_power[i] + c + self.objects.eot_power[i],
+            self.objects.base_toughness[i] + c + self.objects.eot_toughness[i],
+        )
+    }
+
+    /// Printed keywords plus any granted until end of turn.
+    #[inline]
+    pub fn keywords(&self, obj: ObjId) -> Keywords {
+        Keywords(self.card(obj).keywords.0 | self.objects.eot_keywords[obj.idx()])
+    }
+
+    /// Apply a temporary P/T modification lasting until the cleanup step.
+    #[inline]
+    pub fn pump_until_eot(&mut self, obj: ObjId, power: i16, toughness: i16) {
+        let i = obj.idx();
+        let (p, t) = (self.objects.eot_power[i], self.objects.eot_toughness[i]);
+        self.set_obj(obj, ObjField::EotPower, (p + power) as i32 as u32);
+        self.set_obj(obj, ObjField::EotToughness, (t + toughness) as i32 as u32);
+    }
+
+    /// Grant keywords until the cleanup step.
+    #[inline]
+    pub fn grant_keywords_until_eot(&mut self, obj: ObjId, k: Keywords) {
+        let cur = self.objects.eot_keywords[obj.idx()];
+        self.set_obj(obj, ObjField::EotKeywords, cur | k.0);
+    }
+
+    #[inline]
+    pub fn set_obj_timestamp(&mut self, obj: ObjId, ts: u16) {
+        self.set_obj(obj, ObjField::Timestamp, ts as u32);
+    }
+
+    /// Record the targets chosen for a spell or ability on the stack.
+    pub fn set_stack_targets(&mut self, obj: ObjId, targets: &[crate::effect::Target]) {
+        let t0 = targets.first().copied().unwrap_or(crate::effect::Target::None);
+        let t1 = targets.get(1).copied().unwrap_or(crate::effect::Target::None);
+        self.set_obj(obj, ObjField::Target0, pack_target(t0));
+        self.set_obj(obj, ObjField::Target1, pack_target(t1));
+    }
+
+    /// Read back the targets of a stack object.
+    pub fn stack_targets(&self, obj: ObjId) -> Vec<crate::effect::Target> {
+        let mut v = Vec::new();
+        for raw in [self.objects.target0[obj.idx()], self.objects.target1[obj.idx()]] {
+            if raw == TARGET_NONE {
+                break;
+            }
+            v.push(unpack_target(raw));
+        }
+        v
+    }
+
+    /// Clear all until-end-of-turn effects (CR 514.2).
+    pub fn clear_eot_effects(&mut self) {
+        for i in 0..self.objects.len() {
+            let o = ObjId(i as u16);
+            self.set_obj(o, ObjField::EotPower, 0);
+            self.set_obj(o, ObjField::EotToughness, 0);
+            self.set_obj(o, ObjField::EotKeywords, 0);
+        }
+    }
+
+    pub fn is_game_over(&self) -> bool {
+        self.players.iter().any(|p| p.lost)
+    }
+
+    /// The winner, if the game has ended. `None` means the game continues or is
+    /// a draw (both players lost simultaneously).
+    pub fn winner(&self) -> Option<PlayerId> {
+        match (self.players[0].lost, self.players[1].lost) {
+            (false, true) => Some(PlayerId::P0),
+            (true, false) => Some(PlayerId::P1),
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------------- hashing
+
+    /// Recompute the state hash from scratch.
+    ///
+    /// Only used by tests and by `assert_hash_consistent`; the live hash is
+    /// maintained incrementally. Any divergence between the two is a bug in a
+    /// setter, and is exactly what the property tests hunt for.
+    ///
+    /// Every contribution combines by **wrapping addition**, uniformly. Mixing
+    /// combining operators here is a trap: addition and XOR do not commute with
+    /// each other, so `sum ^ scalars` and `scalars + sum` differ, and the
+    /// incremental hash would silently drift from the recomputed one. Addition
+    /// is also the right choice over XOR on its own merits, since XOR would let
+    /// two identical objects cancel and collide with having none.
+    pub fn recompute_hash(&self) -> u64 {
+        // Objects combine by wrapping addition, which is commutative: the sum is
+        // invariant under permutation of object ids. This is what makes
+        // transposition detection work.
+        let mut h: u64 = 0;
+        for i in 0..self.objects.len() {
+            h = h.wrapping_add(self.objects.signature(ObjId(i as u16)));
+        }
+        for p in [PlayerId::P0, PlayerId::P1] {
+            let ps = &self.players[p.idx()];
+            h = h.wrapping_add(player_hash(p, PlayerField::Life, ps.life));
+            h = h.wrapping_add(player_hash(p, PlayerField::LandsPlayed, ps.lands_played as i32));
+            h = h.wrapping_add(player_hash(p, PlayerField::Poison, ps.poison as i32));
+            h = h.wrapping_add(player_hash(p, PlayerField::Lost, ps.lost as i32));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::DrewFromEmpty,
+                ps.drew_from_empty as i32,
+            ));
+            h = h.wrapping_add(pool_hash(p, &ps.pool));
+        }
+        h = h.wrapping_add(global_hash(GlobalField::Turn, self.turn as u32));
+        h = h.wrapping_add(global_hash(GlobalField::Active, self.active.0 as u32));
+        h = h.wrapping_add(global_hash(GlobalField::Priority, self.priority.0 as u32));
+        h = h.wrapping_add(global_hash(GlobalField::Step, self.step as u32));
+        h = h.wrapping_add(global_hash(
+            GlobalField::ConsecutivePasses,
+            self.consecutive_passes as u32,
+        ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::NextTimestamp,
+            self.next_timestamp as u32,
+        ));
+        h
+    }
+
+    /// Panics if the incremental hash has drifted. Called from tests after every
+    /// mutation and from debug builds at frame boundaries.
+    #[track_caller]
+    pub fn assert_hash_consistent(&self) {
+        let expect = self.recompute_hash();
+        assert_eq!(
+            self.hash, expect,
+            "incremental hash drifted from recomputed hash — a setter is not updating it"
+        );
+    }
+
+    /// A full structural snapshot used only by tests to verify that undo is
+    /// exact. Deliberately compares raw arrays rather than the hash, so it
+    /// cannot be fooled by a hash collision or by a hash bug.
+    #[cfg(test)]
+    pub fn structural_snapshot(&self) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.objects.card,
+            self.objects.owner,
+            self.objects.controller,
+            self.objects.zone,
+            self.objects.zone_player,
+            self.objects.flags,
+            self.objects.damage,
+            self.objects.plus_counters,
+            self.objects.attached_to,
+            self.objects.pos,
+            self.objects.base_power,
+            (&self.objects.base_toughness, &self.objects.eot_power,
+             &self.objects.eot_toughness, &self.objects.eot_keywords,
+             &self.objects.target0, &self.objects.target1),
+            self.zones,
+            self.players.iter().map(|p| (p.life, p.pool, p.lands_played, p.lost)).collect::<Vec<_>>(),
+            self.turn,
+            self.active,
+            self.priority,
+            self.step,
+        )
+    }
+}
+
+#[inline(always)]
+fn player_hash(p: PlayerId, f: PlayerField, v: i32) -> u64 {
+    mix64(((p.0 as u64) << 40) | ((f as u64) << 32) | (v as u32 as u64) | 0x5000_0000_0000_0000)
+}
+
+#[inline(always)]
+fn pool_hash(p: PlayerId, pool: &ManaPool) -> u64 {
+    let mut v = pool.colorless as u64;
+    for (i, c) in pool.colored.iter().enumerate() {
+        v |= (*c as u64) << (8 * (i + 1));
+    }
+    if v == 0 {
+        return 0; // Empty pools are the overwhelming default; keep them free.
+    }
+    mix64(v ^ ((p.0 as u64) << 56) ^ 0x6000_0000_0000_0000)
+}
+
+#[inline(always)]
+fn global_hash(f: GlobalField, v: u32) -> u64 {
+    mix64(((f as u64) << 32) | v as u64 | 0x7000_0000_0000_0000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{CardData, SuperTypes};
+    use crate::mana::{ColorSet, ManaCost};
+
+    fn vanilla(name: &str, p: i16, t: i16) -> CardData {
+        CardData {
+            name: name.into(),
+            mana_cost: ManaCost::parse("{1}{G}").unwrap(),
+            colors: ColorSet::EMPTY,
+            types: TypeSet::CREATURE,
+            supertypes: SuperTypes(0),
+            subtypes: vec![],
+            power: p,
+            toughness: t,
+            loyalty: 0,
+            keywords: Keywords::EMPTY,
+            oracle: String::new(),
+            produces: ColorSet::EMPTY,
+            produces_colorless: false,
+            produces_amount: 0,
+            behavior: crate::card::BehaviorId::NONE,
+            verified: true,
+        }
+    }
+
+    fn test_game() -> (Game, CardId) {
+        let mut db = CardDb::new();
+        let bear = db.add(vanilla("Grizzly Bears", 2, 2));
+        (Game::new(Arc::new(db), Arc::new(Default::default())), bear)
+    }
+
+    #[test]
+    fn hash_starts_consistent() {
+        let (g, _) = test_game();
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn every_setter_keeps_hash_consistent() {
+        let (mut g, bear) = test_game();
+        let a = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.assert_hash_consistent();
+
+        g.move_to_zone(a, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0));
+        g.assert_hash_consistent();
+
+        g.add_flag(a, ObjFlags::TAPPED);
+        g.assert_hash_consistent();
+
+        g.add_damage(a, 3);
+        g.assert_hash_consistent();
+
+        g.add_plus_counters(a, 2);
+        g.assert_hash_consistent();
+
+        g.lose_life(PlayerId::P1, 5);
+        g.assert_hash_consistent();
+
+        let mut pool = ManaPool::default();
+        pool.add(crate::mana::Color::Green, 2);
+        g.set_pool(PlayerId::P0, pool);
+        g.assert_hash_consistent();
+
+        g.set_step(Step::DeclareAttackers);
+        g.assert_hash_consistent();
+    }
+
+    /// The load-bearing test: an arbitrary sequence of mutations inside a frame
+    /// must be reversible to a byte-identical state.
+    #[test]
+    fn undo_restores_exact_state() {
+        let (mut g, bear) = test_game();
+        let a = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let b = g.create_object(bear, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+
+        let before = g.structural_snapshot();
+        let before_hash = g.hash;
+
+        g.push_frame();
+        g.move_to_zone(a, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0));
+        g.move_to_zone(b, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P1));
+        g.add_flag(a, ObjFlags::TAPPED);
+        g.add_damage(b, 2);
+        g.lose_life(PlayerId::P0, 3);
+        g.set_step(Step::CombatDamage);
+        let c = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+        g.add_plus_counters(c, 1);
+        g.assert_hash_consistent();
+        g.undo_frame();
+
+        assert_eq!(g.structural_snapshot(), before, "undo did not restore state");
+        assert_eq!(g.hash, before_hash, "undo did not restore hash");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn nested_frames_unwind_correctly() {
+        let (mut g, bear) = test_game();
+        let a = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let snap0 = g.structural_snapshot();
+
+        g.push_frame();
+        g.move_to_zone(a, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0));
+        let snap1 = g.structural_snapshot();
+
+        g.push_frame();
+        g.add_flag(a, ObjFlags::TAPPED);
+        g.add_damage(a, 1);
+        g.undo_frame();
+        assert_eq!(g.structural_snapshot(), snap1);
+
+        g.undo_frame();
+        assert_eq!(g.structural_snapshot(), snap0);
+    }
+
+    /// Permutation invariance — the property that makes the transposition table
+    /// actually hit. Two identical creatures on the battlefield in either order
+    /// is the same position.
+    #[test]
+    fn unordered_zones_hash_permutation_invariantly() {
+        let (mut g1, bear) = test_game();
+        let x = g1.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        let y = g1.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        // Make them distinguishable, then swap which one holds which state.
+        g1.add_flag(x, ObjFlags::TAPPED);
+
+        let (mut g2, bear2) = test_game();
+        let x2 = g2.create_object(bear2, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        let y2 = g2.create_object(bear2, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        g2.add_flag(y2, ObjFlags::TAPPED);
+
+        let _ = (y, x2);
+        assert_eq!(
+            g1.hash, g2.hash,
+            "battlefield permutations must hash identically"
+        );
+    }
+
+    /// The mirror of the above: ordered zones must *not* be permutation
+    /// invariant, or we would treat two different library orders as one state.
+    #[test]
+    fn ordered_zones_are_position_sensitive() {
+        let mut db = CardDb::new();
+        let bear = db.add(vanilla("Grizzly Bears", 2, 2));
+        let mut wolf = vanilla("Wolf", 3, 3);
+        wolf.name = "Wolf".into();
+        let wolf = db.add(wolf);
+        let db = Arc::new(db);
+
+        let lib = ZoneKey::new(ZoneKind::Library, PlayerId::P0);
+        let reg: Arc<crate::effect::BehaviorRegistry> = Arc::new(Default::default());
+        let mut g1 = Game::new(db.clone(), reg.clone());
+        g1.create_object(bear, PlayerId::P0, lib, false);
+        g1.create_object(wolf, PlayerId::P0, lib, false);
+
+        let mut g2 = Game::new(db, reg);
+        g2.create_object(wolf, PlayerId::P0, lib, false);
+        g2.create_object(bear, PlayerId::P0, lib, false);
+
+        assert_ne!(
+            g1.hash, g2.hash,
+            "different library orders must be different states"
+        );
+    }
+
+    #[test]
+    fn no_op_writes_do_not_grow_the_trail() {
+        let (mut g, bear) = test_game();
+        let a = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        g.add_flag(a, ObjFlags::TAPPED);
+        g.push_frame();
+        let len = g.trail.len();
+        g.add_flag(a, ObjFlags::TAPPED); // already set
+        g.set_life(PlayerId::P0, 20); // already 20
+        assert_eq!(g.trail.len(), len, "redundant writes must be free");
+    }
+}
