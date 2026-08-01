@@ -19,6 +19,55 @@ use crate::card::TypeSet;
 use crate::ids::{ObjId, PlayerId, ZoneKind};
 use crate::state::{Game, ObjFlags};
 
+/// The events that can trigger an ability.
+///
+/// A card declares which of these it cares about via
+/// [`CardBehavior::triggers_on`]; the rules engine then creates a real ability
+/// object and puts it on the stack (CR 603.3), rather than running the effect
+/// inline at the moment of the event. That distinction is observable whenever a
+/// player could respond to the trigger, so it is not a detail worth cutting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum TriggerKind {
+    EntersBattlefield = 1,
+    Dies = 2,
+    Upkeep = 3,
+    Attacks = 4,
+    EndStep = 5,
+}
+
+impl TriggerKind {
+    pub const ALL: [TriggerKind; 5] = [
+        TriggerKind::EntersBattlefield,
+        TriggerKind::Dies,
+        TriggerKind::Upkeep,
+        TriggerKind::Attacks,
+        TriggerKind::EndStep,
+    ];
+
+    #[inline(always)]
+    pub fn from_u8(v: u8) -> Option<TriggerKind> {
+        match v {
+            1 => Some(TriggerKind::EntersBattlefield),
+            2 => Some(TriggerKind::Dies),
+            3 => Some(TriggerKind::Upkeep),
+            4 => Some(TriggerKind::Attacks),
+            5 => Some(TriggerKind::EndStep),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TriggerKind::EntersBattlefield => "enters the battlefield",
+            TriggerKind::Dies => "dies",
+            TriggerKind::Upkeep => "at upkeep",
+            TriggerKind::Attacks => "attacks",
+            TriggerKind::EndStep => "at end step",
+        }
+    }
+}
+
 /// What a spell or ability can point at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TargetKind {
@@ -369,17 +418,40 @@ pub trait CardBehavior: Send + Sync {
         None
     }
 
-    /// Called when this permanent enters the battlefield, for ETB triggers.
-    fn on_enter_battlefield(&self, _g: &mut Game, _self_obj: ObjId) {}
+    /// Whether this card has a triggered ability for `kind`.
+    ///
+    /// Consulted at the moment the event happens, to decide whether to create a
+    /// trigger object. Kept separate from [`Self::resolve_trigger`] because the
+    /// two happen at different times: the condition is checked when the event
+    /// occurs, but the effect runs later, when the ability resolves off the
+    /// stack, by which point the source may be gone and the board changed.
+    fn triggers_on(&self, _kind: TriggerKind) -> bool {
+        false
+    }
 
-    /// Called when this permanent dies, for death triggers.
-    fn on_dies(&self, _g: &mut Game, _self_obj: ObjId) {}
+    /// Targets a triggered ability chooses as it goes on the stack (CR 603.3d).
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
 
-    /// Called at the beginning of the controller's upkeep.
-    fn on_upkeep(&self, _g: &mut Game, _self_obj: ObjId) {}
-
-    /// Called when this creature attacks.
-    fn on_attack(&self, _g: &mut Game, _self_obj: ObjId) {}
+    /// Resolve a triggered ability this card put on the stack.
+    ///
+    /// `ctx.source` is the ability object; `source` is the permanent it came
+    /// from, which may already have left the battlefield — a death trigger
+    /// always resolves after its source is in the graveyard.
+    fn resolve_trigger(
+        &self,
+        _g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        _ctx: &ResolveCtx,
+    ) {
+    }
 
     /// Static power/toughness modification this permanent grants to others
     /// (a lord effect). Returns the delta to apply to `other`.

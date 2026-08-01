@@ -86,9 +86,18 @@ pub enum ZoneKind {
     Exile = 4,
     Stack = 5,
     Command = 6,
+    /// Triggered abilities that have triggered but not yet been put on the
+    /// stack (CR 603.3).
+    ///
+    /// Not a real zone in the rules — a triggered ability is nowhere until it
+    /// goes on the stack. Modelling it as one means the waiting abilities are
+    /// journaled, hashed, and undone by exactly the same machinery as
+    /// everything else, instead of needing a parallel queue with its own undo
+    /// path. Ordered, per-player, so APNAP ordering falls out directly.
+    PendingTrigger = 7,
 }
 
-pub const NUM_ZONE_KINDS: usize = 7;
+pub const NUM_ZONE_KINDS: usize = 8;
 
 impl ZoneKind {
     /// Whether the position of an object within the zone is part of game state.
@@ -102,7 +111,13 @@ impl ZoneKind {
     /// identically or search will re-explore transpositions forever.
     #[inline(always)]
     pub const fn ordered(self) -> bool {
-        matches!(self, ZoneKind::Library | ZoneKind::Stack | ZoneKind::Graveyard)
+        matches!(
+            self,
+            ZoneKind::Library
+                | ZoneKind::Stack
+                | ZoneKind::Graveyard
+                | ZoneKind::PendingTrigger
+        )
     }
 
     /// Whether objects in this zone are publicly visible to both players.
@@ -163,14 +178,18 @@ pub enum Step {
     BeginCombat = 4,
     DeclareAttackers = 5,
     DeclareBlockers = 6,
-    CombatDamage = 7,
-    EndCombat = 8,
-    PostCombatMain = 9,
-    EndStep = 10,
-    Cleanup = 11,
+    /// The first-strike combat damage step (CR 510.4). Only exists when a
+    /// creature in combat has first or double strike; otherwise skipped, and
+    /// players receive priority between the two damage steps.
+    FirstStrikeDamage = 7,
+    CombatDamage = 8,
+    EndCombat = 9,
+    PostCombatMain = 10,
+    EndStep = 11,
+    Cleanup = 12,
 }
 
-pub const NUM_STEPS: usize = 12;
+pub const NUM_STEPS: usize = 13;
 
 impl Step {
     /// Steps where no player receives priority unless something is waiting
@@ -193,6 +212,7 @@ impl Step {
             Step::BeginCombat
                 | Step::DeclareAttackers
                 | Step::DeclareBlockers
+                | Step::FirstStrikeDamage
                 | Step::CombatDamage
                 | Step::EndCombat
         )
@@ -205,7 +225,7 @@ impl Step {
             None
         } else {
             // Safe: every discriminant below Cleanup has a successor, and the
-            // enum is a contiguous 0..=11 range.
+            // enum is a contiguous 0..=12 range.
             Some(unsafe { core::mem::transmute::<u8, Step>(self as u8 + 1) })
         }
     }
@@ -219,6 +239,7 @@ impl Step {
             Step::BeginCombat => "begin_combat",
             Step::DeclareAttackers => "declare_attackers",
             Step::DeclareBlockers => "declare_blockers",
+            Step::FirstStrikeDamage => "first_strike_damage",
             Step::CombatDamage => "combat_damage",
             Step::EndCombat => "end_combat",
             Step::PostCombatMain => "main2",

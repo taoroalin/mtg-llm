@@ -45,6 +45,7 @@ impl StepMask {
             Step::BeginCombat,
             Step::DeclareAttackers,
             Step::DeclareBlockers,
+            Step::FirstStrikeDamage,
             Step::CombatDamage,
             Step::EndCombat,
         ])
@@ -78,6 +79,8 @@ pub struct ConstraintSet {
     pub max_attack_assignments: usize,
     pub max_block_assignments: usize,
     pub max_payments: usize,
+    /// Cap on distinct damage-assignment orderings generated per attacker.
+    pub max_block_orderings: usize,
     pub max_target_combos: usize,
 
     /// Count of branches suppressed. Atomic so parallel searches sharing one
@@ -96,6 +99,7 @@ impl Clone for ConstraintSet {
             max_attack_assignments: self.max_attack_assignments,
             max_block_assignments: self.max_block_assignments,
             max_payments: self.max_payments,
+            max_block_orderings: self.max_block_orderings,
             max_target_combos: self.max_target_combos,
             pruned: AtomicU64::new(self.pruned.load(Ordering::Relaxed)),
         }
@@ -116,6 +120,7 @@ impl Default for ConstraintSet {
             max_attack_assignments: 4096,
             max_block_assignments: 4096,
             max_payments: 8,
+            max_block_orderings: 24,
             max_target_combos: 64,
             pruned: AtomicU64::new(0),
         }

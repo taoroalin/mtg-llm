@@ -20,6 +20,7 @@
 
 pub mod import;
 pub mod fin;
+pub mod starter;
 
 use mtg_core::card::CardDb;
 use mtg_core::effect::BehaviorRegistry;

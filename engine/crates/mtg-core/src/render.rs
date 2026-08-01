@@ -109,6 +109,19 @@ pub fn render_action(g: &Game, a: &Action) -> String {
             let names: Vec<String> = v.iter().map(|&o| g.card(o).name.clone()).collect();
             format!("attack with {}", names.join(", "))
         }
+        Action::Discard(o) => format!("discard {}", g.card(*o).name),
+        Action::OrderTriggers(order) => {
+            let names: Vec<String> = order.iter().map(|&o| g.card(o).name.clone()).collect();
+            format!("order triggers: {}", names.join(", "))
+        }
+        Action::OrderBlockers { attacker, order } => {
+            let names: Vec<String> = order.iter().map(|&o| g.card(o).name.clone()).collect();
+            format!(
+                "order blockers of {}: {}",
+                g.card(*attacker).name,
+                names.join(", ")
+            )
+        }
         Action::DeclareBlockers(v) => {
             let pairs: Vec<String> = v
                 .iter()

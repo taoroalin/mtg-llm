@@ -51,6 +51,10 @@ bitflags_lite! {
         /// Damage from a deathtouch source (CR 702.2b).
         const DEALT_DEATHTOUCH = 1 << 8;
         const ATTACKED_THIS_TURN = 1 << 9;
+        /// This object is a triggered ability on the stack, not a card
+        /// (CR 113.7). Its `ability_source` names the permanent that produced
+        /// it, which may already have left the battlefield.
+        const IS_ABILITY       = 1 << 10;
     }
 }
 
@@ -74,6 +78,10 @@ pub enum ObjField {
     EotKeywords,
     Target0,
     Target1,
+    AbilityKind,
+    AbilitySource,
+    XValue,
+    CombatOrder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,7 +103,14 @@ pub enum GlobalField {
     Step,
     ConsecutivePasses,
     NextTimestamp,
-    PlayedLandThisTurn,
+    /// Whether attackers / blockers have been declared this combat.
+    ///
+    /// Explicit state rather than inferring it from the priority pass count.
+    /// The pass-count inference was wrong in both directions: it treated
+    /// "declared nothing" and "not yet asked" as the same, and any effect that
+    /// reset the counter silently re-opened the declaration.
+    AttackersDeclared,
+    BlockersDeclared,
 }
 
 /// A reversible mutation. Kept small; a typical action produces on the order of
@@ -229,6 +244,14 @@ pub struct Objects {
     /// one-line change if a card needs it.
     pub target0: Vec<u32>,
     pub target1: Vec<u32>,
+    /// For ability objects: which trigger produced this, and the permanent it
+    /// came from.
+    pub ability_kind: Vec<u8>,
+    pub ability_source: Vec<ObjId>,
+    /// Value chosen for X when the spell was cast (CR 107.3).
+    pub x_value: Vec<u16>,
+    /// Damage assignment order among the blockers of one attacker (CR 509.2).
+    pub combat_order: Vec<u8>,
 }
 
 /// Packed `Target` encoding for the arena columns.
@@ -283,6 +306,10 @@ impl Objects {
             | (((self.eot_toughness[i] as u16) as u64) << 16)
             | ((self.eot_keywords[i] as u64) << 32);
         let d = (self.target0[i] as u64) | ((self.target1[i] as u64) << 32);
+        let e = (self.ability_kind[i] as u64)
+            | ((self.ability_source[i].0 as u64) << 8)
+            | ((self.x_value[i] as u64) << 24)
+            | ((self.combat_order[i] as u64) << 40);
         // Independent mixes XORed together: the field packings overlap in bit
         // positions across words, so a single mix would let unrelated fields
         // alias each other.
@@ -294,6 +321,9 @@ impl Objects {
         }
         if d != u64::MAX {
             h ^= mix64(d ^ 0x8EBC_6AF0_9C88_C6E3);
+        }
+        if e != (ObjId::NONE.0 as u64) << 8 {
+            h ^= mix64(e ^ 0x1D8E_4E27_C47D_124F);
         }
         h
     }
@@ -326,6 +356,8 @@ pub struct Game {
     /// or advances the step (CR 117.4).
     pub consecutive_passes: u8,
     pub next_timestamp: u16,
+    pub attackers_declared: bool,
+    pub blockers_declared: bool,
 
     /// Incrementally maintained state hash. Equal to `recompute_hash()` at all
     /// times; the test suite asserts this after every single mutation.
@@ -349,6 +381,8 @@ impl Game {
             step: Step::Untap,
             consecutive_passes: 0,
             next_timestamp: 1,
+            attackers_declared: false,
+            blockers_declared: false,
             hash: 0,
             trail: Trail::default(),
         };
@@ -413,6 +447,10 @@ impl Game {
                     ObjField::EotKeywords => self.objects.eot_keywords[i] = old,
                     ObjField::Target0 => self.objects.target0[i] = old,
                     ObjField::Target1 => self.objects.target1[i] = old,
+                    ObjField::AbilityKind => self.objects.ability_kind[i] = old as u8,
+                    ObjField::AbilitySource => self.objects.ability_source[i] = ObjId(old as u16),
+                    ObjField::XValue => self.objects.x_value[i] = old as u16,
+                    ObjField::CombatOrder => self.objects.combat_order[i] = old as u8,
                 }
             }
             TrailOp::Player { field, player, old } => {
@@ -434,7 +472,8 @@ impl Game {
                 }
                 GlobalField::ConsecutivePasses => self.consecutive_passes = old as u8,
                 GlobalField::NextTimestamp => self.next_timestamp = old as u16,
-                GlobalField::PlayedLandThisTurn => {}
+                GlobalField::AttackersDeclared => self.attackers_declared = old != 0,
+                GlobalField::BlockersDeclared => self.blockers_declared = old != 0,
             },
             TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
             TrailOp::ZonePush { slot } => {
@@ -463,6 +502,10 @@ impl Game {
                 self.objects.eot_keywords.truncate(n);
                 self.objects.target0.truncate(n);
                 self.objects.target1.truncate(n);
+                self.objects.ability_kind.truncate(n);
+                self.objects.ability_source.truncate(n);
+                self.objects.x_value.truncate(n);
+                self.objects.combat_order.truncate(n);
             }
         }
     }
@@ -491,6 +534,10 @@ impl Game {
             ObjField::EotKeywords => self.objects.eot_keywords[i],
             ObjField::Target0 => self.objects.target0[i],
             ObjField::Target1 => self.objects.target1[i],
+            ObjField::AbilityKind => self.objects.ability_kind[i] as u32,
+            ObjField::AbilitySource => self.objects.ability_source[i].0 as u32,
+            ObjField::XValue => self.objects.x_value[i] as u32,
+            ObjField::CombatOrder => self.objects.combat_order[i] as u32,
         };
         if old == new {
             return; // No-op writes must not grow the trail or perturb the hash.
@@ -517,6 +564,10 @@ impl Game {
             ObjField::EotKeywords => o.eot_keywords[i] = new,
             ObjField::Target0 => o.target0[i] = new,
             ObjField::Target1 => o.target1[i] = new,
+            ObjField::AbilityKind => o.ability_kind[i] = new as u8,
+            ObjField::AbilitySource => o.ability_source[i] = ObjId(new as u16),
+            ObjField::XValue => o.x_value[i] = new as u16,
+            ObjField::CombatOrder => o.combat_order[i] = new as u8,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
     }
@@ -649,7 +700,8 @@ impl Game {
             GlobalField::Step => self.step as u32,
             GlobalField::ConsecutivePasses => self.consecutive_passes as u32,
             GlobalField::NextTimestamp => self.next_timestamp as u32,
-            GlobalField::PlayedLandThisTurn => 0,
+            GlobalField::AttackersDeclared => self.attackers_declared as u32,
+            GlobalField::BlockersDeclared => self.blockers_declared as u32,
         };
         if old == new {
             return;
@@ -665,7 +717,8 @@ impl Game {
             }
             GlobalField::ConsecutivePasses => self.consecutive_passes = new as u8,
             GlobalField::NextTimestamp => self.next_timestamp = new as u16,
-            GlobalField::PlayedLandThisTurn => {}
+            GlobalField::AttackersDeclared => self.attackers_declared = new != 0,
+            GlobalField::BlockersDeclared => self.blockers_declared = new != 0,
         }
         self.hash = self.hash.wrapping_add(global_hash(field, new));
     }
@@ -685,6 +738,30 @@ impl Game {
     #[inline]
     pub fn set_priority(&mut self, p: PlayerId) {
         self.set_global(GlobalField::Priority, p.0 as u32);
+    }
+    #[inline]
+    pub fn set_attackers_declared(&mut self, v: bool) {
+        self.set_global(GlobalField::AttackersDeclared, v as u32);
+    }
+    #[inline]
+    pub fn set_blockers_declared(&mut self, v: bool) {
+        self.set_global(GlobalField::BlockersDeclared, v as u32);
+    }
+    #[inline]
+    pub fn set_ability_kind(&mut self, obj: ObjId, k: u8) {
+        self.set_obj(obj, ObjField::AbilityKind, k as u32);
+    }
+    #[inline]
+    pub fn set_ability_source(&mut self, obj: ObjId, src: ObjId) {
+        self.set_obj(obj, ObjField::AbilitySource, src.0 as u32);
+    }
+    #[inline]
+    pub fn set_combat_order(&mut self, obj: ObjId, n: u8) {
+        self.set_obj(obj, ObjField::CombatOrder, n as u32);
+    }
+    #[inline]
+    pub fn set_x_value(&mut self, obj: ObjId, x: u16) {
+        self.set_obj(obj, ObjField::XValue, x as u32);
     }
     #[inline]
     pub fn set_passes(&mut self, n: u8) {
@@ -741,6 +818,10 @@ impl Game {
         o.eot_keywords.push(0);
         o.target0.push(TARGET_NONE);
         o.target1.push(TARGET_NONE);
+        o.ability_kind.push(0);
+        o.ability_source.push(ObjId::NONE);
+        o.x_value.push(0);
+        o.combat_order.push(0);
         self.trail.ops.push(TrailOp::ObjCreate);
 
         self.zones[slot].push(id);
@@ -998,6 +1079,14 @@ impl Game {
             GlobalField::NextTimestamp,
             self.next_timestamp as u32,
         ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::AttackersDeclared,
+            self.attackers_declared as u32,
+        ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::BlockersDeclared,
+            self.blockers_declared as u32,
+        ));
         h
     }
 
@@ -1032,13 +1121,15 @@ impl Game {
             self.objects.base_power,
             (&self.objects.base_toughness, &self.objects.eot_power,
              &self.objects.eot_toughness, &self.objects.eot_keywords,
-             &self.objects.target0, &self.objects.target1),
+             &self.objects.target0, &self.objects.target1,
+             &self.objects.ability_kind, &self.objects.ability_source,
+             &self.objects.x_value, &self.objects.combat_order),
             self.zones,
             self.players.iter().map(|p| (p.life, p.pool, p.lands_played, p.lost)).collect::<Vec<_>>(),
             self.turn,
             self.active,
             self.priority,
-            self.step,
+            (self.step, self.attackers_declared, self.blockers_declared),
         )
     }
 }

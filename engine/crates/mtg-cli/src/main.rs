@@ -64,6 +64,38 @@ fn demo_position(opp_life: i32) -> Game {
     g
 }
 
+/// Two starter decks, deterministically shuffled, for the `solve` command.
+fn starter_game(library: usize, life: i32, hand: usize) -> Game {
+    let set = mtg_cards::starter::set();
+    let mut g = Game::new(set.db.clone(), set.behaviors.clone());
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for (p, list) in [
+        (PlayerId::P0, mtg_cards::starter::GREEN_STOMPY),
+        (PlayerId::P1, mtg_cards::starter::RED_AGGRO),
+    ] {
+        let mut deck = mtg_cards::starter::deck(&set.db, list).expect("starter deck is legal");
+        for i in (1..deck.len()).rev() {
+            let j = (next() % (i as u64 + 1)) as usize;
+            deck.swap(i, j);
+        }
+        deck.truncate(library);
+        for c in deck {
+            g.create_object(c, p, ZoneKey::new(ZoneKind::Library, p), false);
+        }
+        for _ in 0..hand {
+            mtg_core::rules::draw_card(&mut g, p);
+        }
+        g.set_life(p, life);
+    }
+    g
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
@@ -120,6 +152,45 @@ fn main() {
             println!("{}", r.describe(&g));
         }
 
+        "solve" => {
+            // A complete starter-deck game, small enough to search exhaustively.
+            let lib: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(6);
+            let life: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let mut g = starter_game(lib, life, 2);
+            let c = ConstraintSet::new();
+            println!("{}", mtg_core::render::render_state(&g, PlayerId::P0));
+            let (action, score, stats) =
+                mtg_search::best_action(&mut g, &c, PlayerId::P0, 40, 64);
+            let verdict = if score >= mtg_search::WIN {
+                "P0 wins with perfect play"
+            } else if score <= mtg_search::LOSS {
+                "P0 loses against perfect play"
+            } else {
+                "not resolved within the search"
+            };
+            println!(
+                "{verdict}\nbest: {}\n{}",
+                action
+                    .as_ref()
+                    .map(|a| mtg_core::render::render_action(&g, a))
+                    .unwrap_or_else(|| "(none)".into()),
+                stats.summary()
+            );
+        }
+
+        "starter" => {
+            let set = mtg_cards::starter::set();
+            println!("{} ({})", set.name, set.code);
+            println!("{}", mtg_cards::SetCoverage::of(&set.db).summary());
+            for (label, list) in [
+                ("green stompy", mtg_cards::starter::GREEN_STOMPY),
+                ("red aggro", mtg_cards::starter::RED_AGGRO),
+            ] {
+                let n: usize = list.iter().map(|(_, c)| c).sum();
+                println!("  {label}: {n} cards");
+            }
+        }
+
         "bench" => {
             let mut g = demo_position(20);
             let c = ConstraintSet::new();
@@ -145,6 +216,8 @@ fn main() {
             println!("  import <file>   import a card file, report coverage");
             println!("  profile         measure branching and transposition rate");
             println!("  lethal [life]   solve for lethal on a demo position");
+            println!("  solve [lib] [life]  exhaustively solve a starter-deck game");
+            println!("  starter         show the starter decks and coverage");
             println!("  bench           make/unmake throughput");
         }
     }

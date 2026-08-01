@@ -29,6 +29,7 @@ dependencies = [
 name = "mtg-search"
 version = "0.1.0"
 dependencies = [
+ "mtg-cards",
  "mtg-core",
 ]
 

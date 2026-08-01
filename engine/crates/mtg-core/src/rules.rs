@@ -5,9 +5,31 @@
 //! game forward through everything automatic and stops only when a player faces
 //! a real choice. Search nodes exist only at those points; every skipped
 //! priority window is a node that never gets allocated.
+//!
+//! # Known gaps
+//!
+//! Kept here, in one place, rather than scattered as inline apologies. Each is a
+//! genuine incompleteness, not an approximation pretending to be a rule:
+//!
+//! - **X in mana costs** (CR 107.3). Costs parse `X` as zero, so no spell can be
+//!   cast for a variable amount.
+//! - **The layer system** (CR 613). Characteristics are derived as base plus
+//!   counters plus until-end-of-turn plus static bonuses, in that fixed order.
+//!   That is correct for everything the current card pool can express, but it is
+//!   not the real seven-layer pipeline: there are no timestamps ordering
+//!   competing effects and no dependency resolution. Type-changing,
+//!   ability-removing, and copy effects would need it.
+//! - **Replacement effects** (CR 614). Nothing intercepts events.
+//! - **Two target slots per spell.** Enough for everything so far; a third is a
+//!   one-line change to the arena.
+//! - **Mulligans** (CR 103.4). Games start from a dealt opening hand.
+//! - **The legend rule's choice** (CR 704.5j). When a player's duplicate legends
+//!   are interchangeable the rule is exact, since no choice exists. When they
+//!   genuinely differ — different counters, different auras — one is kept rather
+//!   than the controller being offered the decision.
 
 use crate::card::{Keywords, TypeSet};
-use crate::effect::ResolveCtx;
+use crate::effect::{ResolveCtx, TriggerKind};
 use crate::ids::*;
 use crate::state::{Game, ObjFlags};
 
@@ -45,13 +67,124 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Graveyard, owner));
     }
 
-    // Simplification, recorded deliberately: death triggers resolve immediately
-    // rather than using the stack. Correct for the overwhelming majority of
-    // triggers; wrong when a death trigger must be responded to. Revisit when
-    // the card pool contains triggers worth responding to.
-    if let Some(b) = g.behaviors.clone().get(behavior) {
-        b.on_dies(g, o);
+    let _ = behavior;
+    queue_trigger(g, o, TriggerKind::Dies);
+}
+
+// ------------------------------------------------------- triggered abilities
+
+/// Create a triggered ability object if `source` has a trigger for `kind`.
+///
+/// The ability waits in the pending zone and is put on the stack the next time a
+/// player would receive priority (CR 603.3). It does **not** run here: between
+/// the event and the ability resolving, players get priority and the board can
+/// change, which is exactly what makes running triggers inline wrong.
+pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) {
+    let card = g.objects.card[source.idx()];
+    let behavior = g.db.get(card).behavior;
+    let registry = g.behaviors.clone();
+    let Some(b) = registry.get(behavior) else {
+        return;
+    };
+    if !b.triggers_on(kind) {
+        return;
     }
+
+    let controller = g.objects.controller[source.idx()];
+    let ability = g.create_object(
+        card,
+        controller,
+        ZoneKey::new(ZoneKind::PendingTrigger, controller),
+        true,
+    );
+    g.add_flag(ability, ObjFlags::IS_ABILITY);
+    g.set_ability_kind(ability, kind as u8);
+    g.set_ability_source(ability, source);
+
+    // Targets are chosen as the ability goes on the stack (CR 603.3d). Only the
+    // single-target case is auto-chosen here; anything with a real choice
+    // surfaces through move generation instead.
+    let reqs = b.trigger_targets(g, kind, source);
+    if reqs.len() == 1 {
+        let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
+        if opts.len() == 1 {
+            g.set_stack_targets(ability, &opts);
+        }
+    }
+}
+
+/// A player who must choose the order of their own simultaneous triggers
+/// (CR 603.3b), or `None` if no such choice exists.
+///
+/// Only a player with two or more *distinguishable* waiting triggers has a real
+/// choice. Identical triggers resolve identically in any order, so forcing a
+/// decision there would multiply the branching factor for nothing.
+pub fn player_ordering_triggers(g: &Game) -> Option<PlayerId> {
+    for p in [g.active, g.active.opponent()] {
+        let pending = g.zone(ZoneKind::PendingTrigger, p);
+        if pending.len() < 2 {
+            continue;
+        }
+        let first = crate::movegen::class_key(g, pending[0]);
+        if pending
+            .iter()
+            .any(|&o| crate::movegen::class_key(g, o) != first)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Move every waiting trigger onto the stack in APNAP order (CR 603.3b).
+///
+/// Returns true if anything moved. The active player's triggers go on the stack
+/// first, which means they resolve *last* — the stack is last-in-first-out.
+///
+/// Only called once any ordering choice has been made; see
+/// [`player_ordering_triggers`].
+pub fn put_triggers_on_stack(g: &mut Game) -> bool {
+    let mut moved = false;
+    for p in [g.active, g.active.opponent()] {
+        loop {
+            let Some(&first) = g.zone(ZoneKind::PendingTrigger, p).first() else {
+                break;
+            };
+            g.move_to_zone(first, ZoneKey::new(ZoneKind::Stack, p));
+            moved = true;
+        }
+    }
+    if moved {
+        // New objects on the stack: everyone gets priority again.
+        g.set_passes(0);
+        g.set_priority(g.active);
+    }
+    moved
+}
+
+/// Resolve a triggered ability object off the top of the stack.
+fn resolve_ability(g: &mut Game, ability: ObjId) {
+    let kind = TriggerKind::from_u8(g.objects.ability_kind[ability.idx()]);
+    let source = g.objects.ability_source[ability.idx()];
+    let controller = g.controller(ability);
+    let card = g.objects.card[ability.idx()];
+    let behavior = g.db.get(card).behavior;
+    let targets = g.stack_targets(ability);
+
+    let ctx = ResolveCtx {
+        source: ability,
+        controller,
+        targets,
+        x: g.objects.x_value[ability.idx()] as u32,
+    };
+    if let (Some(kind), Some(b)) = (kind, g.behaviors.clone().get(behavior)) {
+        b.resolve_trigger(g, kind, source, &ctx);
+    }
+
+    // An ability is not a card; when it finishes resolving it simply ceases to
+    // exist (CR 608.2m).
+    let owner = g.objects.owner[ability.idx()];
+    g.move_to_zone(ability, ZoneKey::new(ZoneKind::Exile, owner));
 }
 
 pub fn destroy_permanent(g: &mut Game, o: ObjId) {
@@ -147,6 +280,34 @@ pub fn state_based_actions(g: &mut Game) -> bool {
         for o in dying {
             move_to_graveyard(g, o);
             changed = true;
+        }
+
+        // Legend rule (CR 704.5j): a player controlling two or more legendary
+        // permanents with the same name keeps one and the rest go to the
+        // graveyard.
+        //
+        // Which one to keep is the controller's choice. When the duplicates are
+        // interchangeable — same card, same counters, damage, and attachments —
+        // there is no choice to make and keeping any of them is exactly correct.
+        // When they genuinely differ, this keeps the most recently seen one; see
+        // the module docs for why that case is not yet a search branch.
+        for p in [PlayerId::P0, PlayerId::P1] {
+            let legends: Vec<ObjId> = g
+                .permanents_of(p)
+                .filter(|&o| g.card(o).supertypes.has(crate::card::SuperTypes::LEGENDARY))
+                .collect();
+            let mut doomed: Vec<ObjId> = Vec::new();
+            for (i, &a) in legends.iter().enumerate() {
+                for &b in &legends[i + 1..] {
+                    if g.card(a).name == g.card(b).name && !doomed.contains(&a) {
+                        doomed.push(a);
+                    }
+                }
+            }
+            for o in doomed {
+                move_to_graveyard(g, o);
+                changed = true;
+            }
         }
 
         // Auras and Equipment attached to something that is gone.
@@ -267,7 +428,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
             continue;
         }
         let controller = g.controller(a);
-        let blockers: Vec<ObjId> = g
+        let mut blockers: Vec<ObjId> = g
             .battlefield()
             .iter()
             .copied()
@@ -275,6 +436,10 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 g.has_flag(b, ObjFlags::BLOCKING) && g.objects.attached_to[b.idx()] == a
             })
             .collect();
+        // Damage is assigned in the order the attacking player chose
+        // (CR 509.2). `combat_order` is 1-based; 0 means no order was needed
+        // because the blockers are interchangeable.
+        blockers.sort_by_key(|&b| g.objects.combat_order[b.idx()]);
 
         if blockers.is_empty() {
             if g.has_flag(a, ObjFlags::WAS_BLOCKED) {
@@ -410,6 +575,13 @@ pub fn resolve_top(g: &mut Game) {
     let Some(&top) = g.stack().last() else {
         return;
     };
+    if g.has_flag(top, ObjFlags::IS_ABILITY) {
+        resolve_ability(g, top);
+        g.set_passes(0);
+        g.set_priority(g.active);
+        state_based_actions(g);
+        return;
+    }
     let controller = g.controller(top);
     let card = g.card(top);
     let is_permanent = card.types.is_permanent();
@@ -435,9 +607,7 @@ pub fn resolve_top(g: &mut Game) {
         }
         let ts = g.next_timestamp();
         g.set_obj_timestamp(top, ts);
-        if let Some(b) = registry.get(behavior) {
-            b.on_enter_battlefield(g, top);
-        }
+        queue_trigger(g, top, TriggerKind::EntersBattlefield);
     } else {
         if let Some(b) = registry.get(behavior) {
             b.resolve(g, &ctx);
@@ -452,11 +622,24 @@ pub fn resolve_top(g: &mut Game) {
     state_based_actions(g);
 }
 
+/// Maximum hand size (CR 402.2). A card that changes it would override this per
+/// player; nothing in scope does yet.
+pub const MAX_HAND_SIZE: usize = 7;
+
+/// Whether the active player must still discard during cleanup (CR 514.1).
+pub fn must_discard(g: &Game) -> bool {
+    g.step == Step::Cleanup && g.hand(g.active).len() > MAX_HAND_SIZE
+}
+
 // ------------------------------------------------------------ turn structure
 
 /// Perform the automatic parts of entering a step.
 fn begin_step(g: &mut Game) {
     match g.step {
+        Step::BeginCombat => {
+            g.set_attackers_declared(false);
+            g.set_blockers_declared(false);
+        }
         Step::Untap => {
             let ap = g.active;
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
@@ -468,13 +651,12 @@ fn begin_step(g: &mut Game) {
             g.set_lands_played(ap, 0);
         }
         Step::Upkeep => {
+            // Every permanent on the battlefield can have an upkeep trigger, not
+            // just the active player's; the trigger condition is "at the
+            // beginning of your upkeep", which each controller checks.
             let objs: Vec<ObjId> = g.permanents_of(g.active).collect();
-            let registry = g.behaviors.clone();
             for o in objs {
-                let b = g.card(o).behavior;
-                if let Some(b) = registry.get(b) {
-                    b.on_upkeep(g, o);
-                }
+                queue_trigger(g, o, TriggerKind::Upkeep);
             }
         }
         Step::Draw => {
@@ -484,17 +666,30 @@ fn begin_step(g: &mut Game) {
                 draw_card(g, ap);
             }
         }
+        Step::FirstStrikeDamage => {
+            // Only a real step when something in combat has first or double
+            // strike (CR 510.4). Players receive priority afterwards, before the
+            // regular damage step, which is why this cannot be folded into one
+            // pass.
+            combat_damage(g, true);
+            state_based_actions(g);
+        }
         Step::CombatDamage => {
-            if !g.profile.single_damage_step() {
-                combat_damage(g, true);
-                state_based_actions(g);
-            }
             combat_damage(g, false);
             state_based_actions(g);
         }
         Step::EndCombat => end_combat(g),
+        Step::EndStep => {
+            let objs: Vec<ObjId> = g.battlefield().to_vec();
+            for o in objs {
+                queue_trigger(g, o, TriggerKind::EndStep);
+            }
+        }
         Step::Cleanup => {
             // Damage wears off and until-end-of-turn effects end (CR 514.2).
+            // Discarding to hand size happens first (CR 514.1) and is a real
+            // choice, so it is generated as an action rather than done here; by
+            // the time cleanup's automatic part runs, the hand is already legal.
             let objs: Vec<ObjId> = g.battlefield().to_vec();
             for o in objs {
                 g.set_damage(o, 0);
@@ -522,10 +717,69 @@ fn begin_step(g: &mut Game) {
     g.set_priority(first_to_act);
 }
 
+/// Attackers whose blockers still need a damage assignment order (CR 509.2).
+///
+/// Only attackers with two or more blockers that are *not* interchangeable need
+/// one: if every blocker is in the same equivalence class, every order produces
+/// the same result and forcing a choice would just multiply the branching factor
+/// for nothing.
+pub fn attackers_needing_block_order(g: &Game) -> Vec<ObjId> {
+    let mut out = Vec::new();
+    for &a in g.battlefield() {
+        if !g.has_flag(a, ObjFlags::ATTACKING) {
+            continue;
+        }
+        let blockers: Vec<ObjId> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&b| g.has_flag(b, ObjFlags::BLOCKING) && g.objects.attached_to[b.idx()] == a)
+            .collect();
+        if blockers.len() < 2 {
+            continue;
+        }
+        if blockers.iter().any(|&b| g.objects.combat_order[b.idx()] != 0) {
+            continue; // Already ordered.
+        }
+        let first = crate::movegen::class_key(g, blockers[0]);
+        if blockers
+            .iter()
+            .any(|&b| crate::movegen::class_key(g, b) != first)
+        {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// Blockers assigned to one attacker.
+pub fn blockers_of(g: &Game, attacker: ObjId) -> Vec<ObjId> {
+    g.battlefield()
+        .iter()
+        .copied()
+        .filter(|&b| g.has_flag(b, ObjFlags::BLOCKING) && g.objects.attached_to[b.idx()] == attacker)
+        .collect()
+}
+
+/// Whether any creature in combat has first or double strike (CR 510.4).
+pub fn has_first_strikers(g: &Game) -> bool {
+    g.battlefield().iter().any(|&o| {
+        (g.has_flag(o, ObjFlags::ATTACKING) || g.has_flag(o, ObjFlags::BLOCKING)) && {
+            let k = derived_keywords(g, o);
+            k.has(Keywords::FIRST_STRIKE) || k.has(Keywords::DOUBLE_STRIKE)
+        }
+    })
+}
+
 /// Advance to the next step, or to the next turn after cleanup.
 fn advance_step(g: &mut Game) {
     match g.step.next() {
-        Some(next) => {
+        Some(mut next) => {
+            // The first-strike damage step only exists if a creature in combat
+            // has first or double strike; otherwise it is skipped entirely.
+            if next == Step::FirstStrikeDamage && !has_first_strikers(g) {
+                next = Step::CombatDamage;
+            }
             g.set_step(next);
             begin_step(g);
         }
@@ -562,6 +816,25 @@ pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintS
             return false;
         }
 
+        // A player with several distinguishable triggers waiting chooses the
+        // order they go on the stack (CR 603.3b) before anything moves.
+        if player_ordering_triggers(g).is_some() {
+            return true;
+        }
+
+        // Triggered abilities go on the stack immediately before a player would
+        // receive priority (CR 603.3). Re-loop afterwards so state-based actions
+        // run again and any trigger that triggered off *those* is caught too.
+        if put_triggers_on_stack(g) {
+            continue;
+        }
+
+        // Cleanup normally skips priority, but a required discard is a genuine
+        // choice and has to be offered (CR 514.1).
+        if must_discard(g) {
+            return true;
+        }
+
         if g.step.skips_priority() {
             advance_step(g);
             continue;
@@ -582,13 +855,14 @@ pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintS
         // This is the single largest node reduction in the engine: most priority
         // windows in a real game have exactly one sensible action.
         let actions = crate::movegen::legal_actions(g, filter);
-        if actions.len() <= 1 {
-            // Only "pass" is available.
+        if actions.len() == 1 && actions[0] == crate::movegen::Action::PassPriority {
+            // No real choice: pass without spending a search node.
             let p = g.priority;
             g.set_passes(g.consecutive_passes + 1);
             g.set_priority(p.opponent());
             continue;
         }
+        assert!(!actions.is_empty(), "no legal action at a decision point");
         return true;
     }
 }

@@ -120,7 +120,16 @@ fn play_random_game(seed: u64, constraints: &ConstraintSet) -> (u32, u32) {
             !actions.is_empty(),
             "no actions at a decision point (seed {seed})"
         );
-        assert_eq!(actions[0], Action::PassPriority, "pass must be action 0");
+        // Passing is offered exactly when it is legal. Mandatory choices — a
+        // cleanup discard, ordering an attacker's blockers — replace the whole
+        // action set, so `pass` is deliberately absent there.
+        let mandatory = actions
+            .iter()
+            .all(|a| matches!(a, Action::Discard(_) | Action::OrderBlockers { .. }));
+        assert!(
+            mandatory || actions[0] == Action::PassPriority,
+            "pass must be offered unless the choice is mandatory: {actions:?}"
+        );
 
         // Invariant 2, checked against every available action, not just the one
         // we take: apply then undo must restore the state exactly. This is where
@@ -143,6 +152,15 @@ fn play_random_game(seed: u64, constraints: &ConstraintSet) -> (u32, u32) {
     }
 
     assert!(g.is_game_over(), "loop exited without the game ending");
+    // Hand size is enforced: no player may end a turn holding more than seven.
+    for p in [PlayerId::P0, PlayerId::P1] {
+        assert!(
+            g.hand(p).len() <= mtg_core::rules::MAX_HAND_SIZE,
+            "P{} ended with {} cards in hand (seed {seed})",
+            p.0,
+            g.hand(p).len()
+        );
+    }
     (nodes, actions_taken)
 }
 

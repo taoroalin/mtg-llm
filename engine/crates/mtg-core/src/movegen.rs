@@ -39,6 +39,13 @@ pub enum Action {
     DeclareAttackers(Vec<ObjId>),
     /// `(blocker, attacker)` pairs.
     DeclareBlockers(Vec<(ObjId, ObjId)>),
+    /// Discard during cleanup to reach the maximum hand size (CR 514.1).
+    Discard(ObjId),
+    /// Order the blockers of one attacker for damage assignment (CR 509.2).
+    OrderBlockers { attacker: ObjId, order: Vec<ObjId> },
+    /// Order simultaneous triggered abilities before they go on the stack
+    /// (CR 603.3b).
+    OrderTriggers(Vec<ObjId>),
 }
 
 /// An object's equivalence class for move-generation purposes.
@@ -116,7 +123,7 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
 }
 
 /// Legal targets for one requirement.
-fn legal_targets(g: &Game, req: &TargetRequirement, caster: PlayerId) -> Vec<Target> {
+pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) -> Vec<Target> {
     let mut out = Vec::new();
     let want_controller = req.opponent_only.then(|| caster.opponent());
 
@@ -219,7 +226,7 @@ fn target_combinations(
     }
     let mut combos: Vec<Vec<Target>> = vec![Vec::new()];
     for req in reqs {
-        let mut opts = legal_targets(g, req, caster);
+        let mut opts = legal_targets_for(g, req, caster);
         if req.optional {
             opts.push(Target::None);
         }
@@ -253,13 +260,51 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     }
     let p = g.priority;
 
+    // A required cleanup discard replaces every other action: it is mandatory,
+    // so passing is not among the choices (CR 514.1).
+    if rules::must_discard(g) {
+        let hand: Vec<ObjId> = g.hand(g.active).to_vec();
+        out.clear();
+        for (_, group) in group_by_class(g, &hand) {
+            out.push(Action::Discard(group[0]));
+        }
+        debug_assert!(!out.is_empty(), "discard required but hand is empty");
+        return out;
+    }
+
+    // Simultaneous triggers are ordered by their controller before they reach
+    // the stack, and that choice precedes every other action.
+    if let Some(owner) = rules::player_ordering_triggers(g) {
+        let pending = g.zone(ZoneKind::PendingTrigger, owner).to_vec();
+        out.clear();
+        for order in distinct_orderings(g, &pending, c.max_block_orderings) {
+            out.push(Action::OrderTriggers(order));
+        }
+        debug_assert!(!out.is_empty(), "trigger ordering required but none generated");
+        return out;
+    }
+
+    // Once blockers are declared, the attacking player orders each attacker's
+    // blockers for damage assignment before anyone gets priority (CR 509.2).
+    if p == g.active {
+        if let Some(&attacker) = rules::attackers_needing_block_order(g).first() {
+            out.clear();
+            let blockers = rules::blockers_of(g, attacker);
+            for order in distinct_orderings(g, &blockers, c.max_block_orderings) {
+                out.push(Action::OrderBlockers { attacker, order });
+            }
+            debug_assert!(!out.is_empty(), "blockers need ordering but none generated");
+            return out;
+        }
+    }
+
     // Declaring attackers and blockers are special: they replace the normal
     // priority action set for that step.
-    if g.step == Step::DeclareAttackers && p == g.active && !attackers_declared(g) {
+    if g.step == Step::DeclareAttackers && p == g.active && !g.attackers_declared {
         gen_attacks(g, c, &mut out);
         return out;
     }
-    if g.step == Step::DeclareBlockers && p == g.active.opponent() && !blockers_declared(g) {
+    if g.step == Step::DeclareBlockers && p == g.active.opponent() && !g.blockers_declared {
         gen_blocks(g, c, &mut out);
         return out;
     }
@@ -337,15 +382,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     out
 }
 
-fn attackers_declared(g: &Game) -> bool {
-    // The step is "done" once priority has passed at least once within it; the
-    // declaration itself sets the pass counter.
-    g.consecutive_passes > 0 || g.battlefield().iter().any(|&o| g.has_flag(o, ObjFlags::ATTACKING))
-}
-
-fn blockers_declared(g: &Game) -> bool {
-    g.consecutive_passes > 0 || g.battlefield().iter().any(|&o| g.has_flag(o, ObjFlags::BLOCKING))
-}
+// Declaration state is now explicit on `Game`; see `GlobalField::AttackersDeclared`.
 
 /// Generate attack declarations over equivalence classes.
 ///
@@ -535,6 +572,52 @@ fn gen_blocks(g: &Game, c: &ConstraintSet, out: &mut Vec<Action>) {
     }
 }
 
+/// Permutations of `objs` that are actually distinct.
+///
+/// Two orderings that only swap interchangeable creatures produce identical
+/// damage assignment, so only one representative of each is generated. For the
+/// common case of several identical blockers this collapses `n!` to 1.
+fn distinct_orderings(g: &Game, objs: &[ObjId], cap: usize) -> Vec<Vec<ObjId>> {
+    let mut out: Vec<Vec<ObjId>> = Vec::new();
+    let mut seen: Vec<Vec<ClassKey>> = Vec::new();
+    let mut cur: Vec<ObjId> = Vec::new();
+    let mut used = vec![false; objs.len()];
+
+    fn rec(
+        g: &Game,
+        objs: &[ObjId],
+        used: &mut Vec<bool>,
+        cur: &mut Vec<ObjId>,
+        out: &mut Vec<Vec<ObjId>>,
+        seen: &mut Vec<Vec<ClassKey>>,
+        cap: usize,
+    ) {
+        if out.len() >= cap {
+            return;
+        }
+        if cur.len() == objs.len() {
+            let sig: Vec<ClassKey> = cur.iter().map(|&o| class_key(g, o)).collect();
+            if !seen.contains(&sig) {
+                seen.push(sig);
+                out.push(cur.clone());
+            }
+            return;
+        }
+        for i in 0..objs.len() {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            cur.push(objs[i]);
+            rec(g, objs, used, cur, out, seen, cap);
+            cur.pop();
+            used[i] = false;
+        }
+    }
+    rec(g, objs, &mut used, &mut cur, &mut out, &mut seen, cap);
+    out
+}
+
 /// Menace and similar restrictions apply to the assignment as a whole, so they
 /// are checked once a complete candidate exists (CR 509.1c).
 fn legal_block_assignment(g: &Game, assignment: &[(ObjId, ObjId)]) -> bool {
@@ -580,9 +663,25 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             payment,
             targets,
         } => {
-            for (src, _) in &payment.taps {
+            // Mana abilities resolve first, putting mana into the pool; the
+            // cost is then paid from the pool (CR 601.2g-h). Routing through the
+            // pool rather than cancelling taps against the cost directly is what
+            // makes leftover mana float for the rest of the step.
+            let mut pool = g.players[p.idx()].pool;
+            for (src, color) in &payment.taps {
                 g.add_flag(*src, ObjFlags::TAPPED);
+                let cd = g.card(*src);
+                let amount = cd.produces_amount;
+                match color {
+                    Some(c) => pool.add(*c, amount),
+                    None => pool.add_colorless(amount),
+                }
             }
+            let cost = g.card(*card).mana_cost;
+            let paid = pool.try_spend(&cost);
+            debug_assert!(paid, "move generator produced an unpayable payment");
+            g.set_pool(p, pool);
+
             g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);
@@ -609,15 +708,33 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 if !rules::derived_keywords(g, o).has(crate::card::Keywords::VIGILANCE) {
                     g.add_flag(o, ObjFlags::TAPPED);
                 }
-                let b = g.card(o).behavior;
-                if let Some(beh) = g.behaviors.clone().get(b) {
-                    beh.on_attack(g, o);
-                }
+                rules::queue_trigger(g, o, crate::effect::TriggerKind::Attacks);
             }
             // Declaring attackers is not a priority action; the active player
             // then receives priority in the same step.
+            g.set_attackers_declared(true);
             g.set_passes(0);
             g.set_priority(g.active);
+        }
+        Action::OrderTriggers(order) => {
+            // Re-seat them in the chosen order by moving each to the tail of the
+            // pending zone in turn; the zone is ordered, so this fixes the
+            // sequence they will be put on the stack in.
+            for &t in order {
+                let owner = g.objects.controller[t.idx()];
+                g.move_to_zone(t, ZoneKey::new(ZoneKind::PendingTrigger, owner));
+            }
+        }
+        Action::Discard(o) => {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(*o, ZoneKey::new(ZoneKind::Graveyard, owner));
+        }
+        Action::OrderBlockers { attacker, order } => {
+            // 1-based: zero means "no order was ever needed".
+            for (i, b) in order.iter().enumerate() {
+                g.set_combat_order(*b, (i + 1) as u8);
+            }
+            let _ = attacker;
         }
         Action::DeclareBlockers(pairs) => {
             for (b, a) in pairs {
@@ -627,6 +744,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 g.set_attached_to(*b, *a);
                 g.add_flag(*a, ObjFlags::WAS_BLOCKED);
             }
+            g.set_blockers_declared(true);
             g.set_passes(0);
             g.set_priority(g.active);
         }
