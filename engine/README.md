@@ -133,6 +133,23 @@ Only the third is significant at this sample size; the first two intervals
 straddle 50%. These are estimates *under a depth-2 policy* — a statement about
 what a weak agent achieves with these decks, not about the decks in expert hands.
 
+At depth 4 (24 games, much slower), the one significant result holds and
+strengthens, while the unresolved one stays unresolved:
+
+| matchup | depth 2 | depth 4 |
+|---|---|---|
+| green-stompy vs red-beats | 42.0% [32.3–51.7] | 58.3% [38.6–78.1] |
+| red-beats vs red-burn     | 76.0% [67.6–84.4] | 87.5% [74.3–100.0] |
+
+The first row's point estimate flips, but both intervals straddle 50% and overlap
+each other, so that matchup is simply not resolved by this data — the flip is
+noise, not a finding. Only `red-beats > red-burn` is supported.
+
+Cost is wildly matchup-dependent: 24 games took **356s** for the creature mirror
+versus **10.6s** for red-beats vs red-burn. Big green creatures produce board
+stalls and very long games, and every extra decision point pays for another
+full-depth search. Simulation budget scales with game length, not deck size.
+
 ## Starter decks and full-game solving
 
 Two mono-colour, low-choice decks (`mtg-cards/src/starter.rs`) exist to test the
