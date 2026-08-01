@@ -150,6 +150,58 @@ versus **10.6s** for red-beats vs red-burn. Big green creatures produce board
 stalls and very long games, and every extra decision point pays for another
 full-depth search. Simulation budget scales with game length, not deck size.
 
+## Brute force with no heuristic
+
+`mtg exact` runs exhaustive search with no evaluation function anywhere. Its
+result is three-valued — Win / Loss / Draw / **Unknown** — so a search that runs
+out of budget says so instead of returning a guess that looks like a proof.
+
+The wall is sharp (green-stompy vs red-beats, 3M node budget):
+
+```
+lib life |  outcome | nodes      | terminal   | states
+   6    6 | win      |        131 |         19 |         88
+   8    6 | win      |       2203 |        447 |       1494
+  10   10 | unknown  |    3000063 |    1203371 |    1521854
+  16   20 | unknown  |    3000111 |     696759 |    1905993
+```
+
+Eight-card libraries resolve in 2,203 nodes; ten cards exhaust 3M without
+resolving. Three orders of magnitude for two extra cards.
+
+## Learned evaluator
+
+`mtg train` fits a linear model over 28 named features by logistic regression on
+self-play, labelling each position with the game's eventual winner. Linear is for
+legibility, not accuracy: `dump_weights` prints a signed number per named
+feature, so a weight pulling the wrong way is visible.
+
+**Current status: the infrastructure works, the model does not generalise.**
+250 games, 17,812 positions, 50.2% label balance:
+
+```
+train: n=14262 accuracy 59.8% (baseline 51.6%), log loss 0.6603
+test : n=3550  accuracy 50.6% (baseline 55.9%), log loss 0.7382
+-> does NOT beat the majority-class baseline
+```
+
+The learned weights are all correctly signed — `life_diff +0.764`, `life_me
++0.551`, `power_opp −0.458`, `power_me +0.313` — so it is finding real structure
+on training data. It just does not transfer to held-out games.
+
+The likely cause is the labels, not the model. Training data comes from
+epsilon-greedy self-play at 35% random actions, so outcomes are substantially
+decided by the exploration noise rather than by position quality; a position's
+features genuinely cannot predict a coin flip. The next step is to label with
+search values rather than final outcomes (bootstrapped/TD targets), which decouples
+the label from how noisily the rest of the game was played.
+
+Reporting is guarded so this cannot be mistaken for success: label balance is
+printed, a near-constant corpus warns explicitly, and the result always states
+whether the model beat the majority-class baseline. The first training run
+reported *100% accuracy* against a 100% baseline — a constant predictor — and a
+bare accuracy number would have looked like a triumph.
+
 ## Starter decks and full-game solving
 
 Two mono-colour, low-choice decks (`mtg-cards/src/starter.rs`) exist to test the
@@ -175,6 +227,9 @@ meaningless if filled with half-remembered printings.
 cargo run --release -p mtg-cli -- solve          # exhaustively solve a reduced game
 cargo run --release -p mtg-cli -- frontier a b   # depth-by-depth solve coverage
 cargo run --release -p mtg-cli -- winrate a b 200 2   # match win rate with CI
+cargo run --release -p mtg-cli -- exact          # heuristic-free exhaustive solve
+cargo run --release -p mtg-cli -- exact-scan     # where brute force stops working
+cargo run --release -p mtg-cli -- train 250 80   # fit the linear evaluator
 cargo run --release -p mtg-cli -- undo-bench     # undo journal vs state cloning
 cargo run --release -p mtg-cli -- starter        # starter decks and coverage
 cargo run --release -p mtg-cli -- profile        # branching + transposition rate
