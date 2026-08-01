@@ -33,23 +33,25 @@ impl Rng {
 /// shrinking both is what makes a *complete* game small enough to solve
 /// exhaustively while still exercising the whole rules engine.
 fn starter_game(seed: u64, library: usize, life: i32, hand: usize) -> Game {
-    let set = starter::set();
+    // Per-matchup card table: the profile can only specialize if the table holds
+    // just this pairing's cards.
+    let set = starter::matchup_set(starter::GREEN_STOMPY, starter::RED_BEATS);
     let mut rng = Rng(seed);
     let mut g = Game::new(set.db.clone(), set.behaviors.clone());
 
     for (p, list) in [
         (PlayerId::P0, starter::GREEN_STOMPY),
-        (PlayerId::P1, starter::RED_AGGRO),
+        (PlayerId::P1, starter::RED_BEATS),
     ] {
         let mut deck = starter::deck(&set.db, list).expect("starter deck must be legal");
         for i in (1..deck.len()).rev() {
             deck.swap(i, rng.below(i + 1));
         }
-        deck.truncate(library);
+        deck.truncate(library.min(deck.len()));
         for c in deck {
             g.create_object(c, p, ZoneKey::new(ZoneKind::Library, p), false);
         }
-        for _ in 0..hand {
+        for _ in 0..hand.min(library) {
             mtg_core::rules::draw_card(&mut g, p);
         }
         g.set_life(p, life);
@@ -198,15 +200,15 @@ fn starter_games_preserve_undo_and_hash_invariants() {
 /// board it can win from, it should not choose to pass.
 #[test]
 fn search_prefers_a_winning_line_over_passing() {
-    let set = starter::set();
+    let set = starter::matchup_set(starter::GREEN_STOMPY, starter::RED_BEATS);
     let id = |n: &str| set.db.find_by_name(n).unwrap();
     let mut g = Game::new(set.db.clone(), set.behaviors.clone());
 
-    // Two 3/3s against an empty board, opponent at 6: attacking is exactly
-    // lethal, passing is not.
-    for _ in 0..2 {
+    // Three 2/3 Elvish Warriors against an empty board, opponent at 6: attacking
+    // is exactly lethal, passing is not.
+    for _ in 0..3 {
         let o = g.create_object(
-            id("Bramble Ox"),
+            id("Elvish Warrior"),
             PlayerId::P0,
             ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
             false,
@@ -238,7 +240,7 @@ fn search_prefers_a_winning_line_over_passing() {
 /// under-producing, which would make every profile above meaningless.
 #[test]
 fn move_generation_offers_every_castable_spell() {
-    let set = starter::set();
+    let set = starter::matchup_set(starter::GREEN_STOMPY, starter::RED_BEATS);
     let id = |n: &str| set.db.find_by_name(n).unwrap();
     let mut g = Game::new(set.db.clone(), set.behaviors.clone());
 
@@ -253,11 +255,11 @@ fn move_generation_offers_every_castable_spell() {
     }
     for n in [
         "Forest",
-        "Sapling",
-        "Thicket Bear",
-        "Bramble Ox",
-        "Ridgeback Wurm",
-        "Thornwall",
+        "Llanowar Elves",
+        "Grizzly Bears",
+        "Elvish Warrior",
+        "Canopy Spider",
+        "Giant Spider",
     ] {
         g.create_object(id(n), PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
     }
@@ -271,7 +273,7 @@ fn move_generation_offers_every_castable_spell() {
 
     let c = ConstraintSet::new();
     let actions = mtg_core::movegen::legal_actions(&g, &c);
-    // pass, the land drop, and all five creatures castable off four lands.
+    // pass, the land drop, and all five creatures castable off four Forests.
     assert_eq!(
         actions.len(),
         7,

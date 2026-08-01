@@ -803,6 +803,20 @@ fn advance_step(g: &mut Game) {
 ///
 /// Returns `false` if the game ended.
 pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintSet) -> bool {
+    advance_to_decision_actions(g, filter).is_some()
+}
+
+/// As [`advance_to_decision`], but hands back the action list it generated.
+///
+/// Deciding whether to auto-pass requires generating the legal actions, and move
+/// generation is the dominant cost per search node — several times what
+/// make/unmake costs. Returning the list instead of discarding it removes an
+/// entire redundant generation per node, which is a much larger saving than any
+/// amount of tuning the undo path could yield.
+pub fn advance_to_decision_actions(
+    g: &mut Game,
+    filter: &crate::constraint::ConstraintSet,
+) -> Option<Vec<crate::movegen::Action>> {
     let mut guard = 0u32;
     loop {
         guard += 1;
@@ -813,13 +827,13 @@ pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintS
 
         state_based_actions(g);
         if g.is_game_over() {
-            return false;
+            return None;
         }
 
         // A player with several distinguishable triggers waiting chooses the
         // order they go on the stack (CR 603.3b) before anything moves.
         if player_ordering_triggers(g).is_some() {
-            return true;
+            return Some(crate::movegen::legal_actions(g, filter));
         }
 
         // Triggered abilities go on the stack immediately before a player would
@@ -832,7 +846,7 @@ pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintS
         // Cleanup normally skips priority, but a required discard is a genuine
         // choice and has to be offered (CR 514.1).
         if must_discard(g) {
-            return true;
+            return Some(crate::movegen::legal_actions(g, filter));
         }
 
         if g.step.skips_priority() {
@@ -863,6 +877,6 @@ pub fn advance_to_decision(g: &mut Game, filter: &crate::constraint::ConstraintS
             continue;
         }
         assert!(!actions.is_empty(), "no legal action at a decision point");
-        return true;
+        return Some(actions);
     }
 }

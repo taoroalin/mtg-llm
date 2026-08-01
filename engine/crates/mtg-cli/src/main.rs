@@ -64,36 +64,54 @@ fn demo_position(opp_life: i32) -> Game {
     g
 }
 
-/// Two starter decks, deterministically shuffled, for the `solve` command.
-fn starter_game(library: usize, life: i32, hand: usize) -> Game {
-    let set = mtg_cards::starter::set();
+/// Build a game between two named starter decks.
+fn matchup(
+    deck_a: &str,
+    deck_b: &str,
+    seed: u64,
+    library: usize,
+    life: i32,
+    hand: usize,
+    a_first: bool,
+) -> Game {
+    let list_a = mtg_cards::starter::deck_by_name(deck_a)
+        .unwrap_or_else(|| panic!("unknown deck: {deck_a}"));
+    let list_b = mtg_cards::starter::deck_by_name(deck_b)
+        .unwrap_or_else(|| panic!("unknown deck: {deck_b}"));
+    // Per-matchup card table, so the profile specializes to this pairing.
+    let set = mtg_cards::starter::matchup_set(list_a, list_b);
     let mut g = Game::new(set.db.clone(), set.behaviors.clone());
-    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut s = seed | 1;
     let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
     };
-    for (p, list) in [
-        (PlayerId::P0, mtg_cards::starter::GREEN_STOMPY),
-        (PlayerId::P1, mtg_cards::starter::RED_AGGRO),
-    ] {
-        let mut deck = mtg_cards::starter::deck(&set.db, list).expect("starter deck is legal");
+    for (p, list) in [(PlayerId::P0, list_a), (PlayerId::P1, list_b)] {
+        let mut deck = mtg_cards::starter::deck(&set.db, list).expect("deck is legal");
         for i in (1..deck.len()).rev() {
             let j = (next() % (i as u64 + 1)) as usize;
             deck.swap(i, j);
         }
-        deck.truncate(library);
+        deck.truncate(library.min(deck.len()));
         for c in deck {
             g.create_object(c, p, ZoneKey::new(ZoneKind::Library, p), false);
         }
-        for _ in 0..hand {
+        for _ in 0..hand.min(library) {
             mtg_core::rules::draw_card(&mut g, p);
         }
         g.set_life(p, life);
     }
+    if !a_first {
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P1);
+    }
     g
+}
+
+fn starter_game(library: usize, life: i32, hand: usize) -> Game {
+    matchup("green-stompy", "red-beats", 0x9E37_79B9, library, life, hand, true)
 }
 
 fn main() {
@@ -182,13 +200,111 @@ fn main() {
             let set = mtg_cards::starter::set();
             println!("{} ({})", set.name, set.code);
             println!("{}", mtg_cards::SetCoverage::of(&set.db).summary());
-            for (label, list) in [
-                ("green stompy", mtg_cards::starter::GREEN_STOMPY),
-                ("red aggro", mtg_cards::starter::RED_AGGRO),
-            ] {
+            for (label, list) in mtg_cards::starter::ALL_DECKS {
                 let n: usize = list.iter().map(|(_, c)| c).sum();
-                println!("  {label}: {n} cards");
+                let instants = mtg_cards::starter::deck(&set.db, list)
+                    .map(|d| {
+                        d.iter()
+                            .filter(|&&id| {
+                                set.db.get(id).types.has(mtg_core::card::TypeSet::INSTANT)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                println!(
+                    "  {label:<14} {n} cards, {instants} instants{}",
+                    if instants == 0 { " (low choice)" } else { "" }
+                );
             }
+        }
+
+        "frontier" => {
+            // How deep can we search before proof gives way to guessing?
+            let a = args.get(1).cloned().unwrap_or_else(|| "green-stompy".into());
+            let b = args.get(2).cloned().unwrap_or_else(|| "red-beats".into());
+            let max_depth: u8 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
+            let budget: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3_000_000);
+            let c = ConstraintSet::new();
+            println!("frontier scan: {a} vs {b} (full 60-card decks, 20 life)\n");
+            let rows = mtg_search::frontier_scan(
+                || matchup(&a, &b, 42, 60, 20, 7, true),
+                &c,
+                PlayerId::P0,
+                max_depth,
+                budget,
+            );
+            print!("{}", mtg_search::render_frontier(&rows));
+        }
+
+        "winrate" => {
+            let a = args.get(1).cloned().unwrap_or_else(|| "green-stompy".into());
+            let b = args.get(2).cloned().unwrap_or_else(|| "red-beats".into());
+            let games: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200);
+            let depth: u8 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let c = ConstraintSet::new();
+            let policy = if depth == 0 {
+                mtg_search::Policy::Greedy
+            } else {
+                mtg_search::Policy::Search { depth, tt_mb: 16 }
+            };
+            println!("{a} vs {b}, {games} games, policy {}", policy.name());
+            let r = mtg_search::play_match(
+                |seed, a_first| matchup(&a, &b, seed, 60, 20, 7, a_first),
+                &c,
+                policy,
+                policy,
+                games,
+                0xC0FFEE,
+                4000,
+            );
+            println!("{}", r.summary(&a, &b));
+        }
+
+        "undo-bench" => {
+            // Undo journal versus whole-state cloning, on the same position.
+            let mut g = starter_game(60, 20, 7);
+            let c = ConstraintSet::new();
+            mtg_core::rules::advance_to_decision(&mut g, &c);
+            let actions = legal_actions(&g, &c);
+            let iters = 500_000u64;
+
+            let start = std::time::Instant::now();
+            for i in 0..iters {
+                let a = &actions[(i as usize) % actions.len()];
+                apply_action(&mut g, a);
+                undo_action(&mut g);
+            }
+            let undo_time = start.elapsed();
+
+            let start = std::time::Instant::now();
+            for i in 0..iters {
+                let a = &actions[(i as usize) % actions.len()];
+                let mut copy = g.clone();
+                apply_action(&mut copy, a);
+                std::hint::black_box(&copy);
+            }
+            let clone_time = start.elapsed();
+
+            // How much work does one undo actually do?
+            let before = g.trail.len();
+            apply_action(&mut g, &actions[actions.len() - 1]);
+            let entries = g.trail.len() - before;
+            undo_action(&mut g);
+
+            println!("objects in arena: {}", g.objects.len());
+            println!(
+                "undo journal : {iters} apply+undo in {undo_time:?} ({:.2}M/s)",
+                iters as f64 / undo_time.as_secs_f64() / 1e6
+            );
+            println!(
+                "state clone  : {iters} clone+apply in {clone_time:?} ({:.2}M/s)",
+                iters as f64 / clone_time.as_secs_f64() / 1e6
+            );
+            println!(
+                "clone is {:.1}x slower",
+                clone_time.as_secs_f64() / undo_time.as_secs_f64()
+            );
+            println!("journal entries for one action: {entries}");
         }
 
         "bench" => {
@@ -218,6 +334,9 @@ fn main() {
             println!("  lethal [life]   solve for lethal on a demo position");
             println!("  solve [lib] [life]  exhaustively solve a starter-deck game");
             println!("  starter         show the starter decks and coverage");
+            println!("  frontier [a] [b]     depth-by-depth solve coverage");
+            println!("  winrate [a] [b] [n] [depth]  match win rate with CI");
+            println!("  undo-bench      undo journal vs state cloning");
             println!("  bench           make/unmake throughput");
         }
     }

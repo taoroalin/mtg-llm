@@ -20,6 +20,9 @@
 //! tree, and the transposition table is what converts one into the other. That
 //! only works because `mtg-core` hashes unordered zones permutation-invariantly.
 
+pub mod harness;
+pub use harness::{play_match, frontier_scan, render_frontier, MatchResult, Policy};
+
 use mtg_core::constraint::ConstraintSet;
 use mtg_core::ids::{PlayerId, Step};
 use mtg_core::movegen::{apply_action, legal_actions, undo_action, Action};
@@ -122,6 +125,8 @@ pub struct SearchStats {
     pub depth_cutoffs: u64,
     /// Branches suppressed by user constraints.
     pub constraint_pruned: u64,
+    /// Nodes whose value is a *proof*: the game ended there.
+    pub terminal_nodes: u64,
     pub elapsed_ms: u128,
 }
 
@@ -143,6 +148,27 @@ impl SearchStats {
         }
     }
 
+    /// Fraction of leaf nodes whose value was *proven* rather than estimated.
+    ///
+    /// A leaf is either terminal (the game ended — the value is exact) or a
+    /// depth cutoff (the value is whatever the heuristic guessed). This ratio is
+    /// the honest answer to "how much of this search did we actually solve";
+    /// 1.0 means the position was solved outright, 0.0 means every leaf was a
+    /// guess.
+    pub fn coverage(&self) -> f64 {
+        let leaves = self.terminal_nodes + self.depth_cutoffs;
+        if leaves == 0 {
+            1.0
+        } else {
+            self.terminal_nodes as f64 / leaves as f64
+        }
+    }
+
+    /// Leaves the search could not evaluate exactly and had to guess at.
+    pub fn unevaluated_states(&self) -> u64 {
+        self.depth_cutoffs
+    }
+
     pub fn summary(&self) -> String {
         let nps = if self.elapsed_ms > 0 {
             self.nodes as f64 * 1000.0 / self.elapsed_ms as f64
@@ -158,10 +184,14 @@ impl SearchStats {
             )
         };
         format!(
-            "{} nodes in {}ms ({nps:.0} nodes/s), TT hit rate {:.1}%, {status}",
+            "{} nodes in {}ms ({nps:.0} nodes/s), TT hit {:.1}%, coverage {:.1}% \
+             ({} proven / {} estimated), {status}",
             self.nodes,
             self.elapsed_ms,
             self.tt_hit_rate() * 100.0,
+            self.coverage() * 100.0,
+            self.terminal_nodes,
+            self.depth_cutoffs,
         )
     }
 }
@@ -170,6 +200,15 @@ impl SearchStats {
 ///
 /// Deliberately simple. The premise of this engine is that search does the work;
 /// a heavy evaluator would both mask search bugs and slow the hot loop.
+///
+/// The weights are not arbitrary, and one relationship in particular is
+/// load bearing: **a resource in play must be worth more than the same card in
+/// hand.** An earlier version valued a card in hand at 50 and a land in play at
+/// 30, which made playing a land a net loss — a greedy player using it never
+/// developed at all, and every game ran to turn ~107 and ended by decking with
+/// both players still at 20 life and an empty board. Any evaluation where
+/// developing your position scores worse than passing is broken regardless of
+/// how the rest of the terms are tuned.
 pub fn evaluate(g: &Game, me: PlayerId) -> Score {
     if g.players[me.idx()].lost {
         return LOSS;
@@ -185,12 +224,31 @@ pub fn evaluate(g: &Game, me: PlayerId) -> Score {
             let (pow, tou) = rules::derived_pt(g, o);
             score += sign * (pow as Score * 60 + tou as Score * 40);
         }
-        score += sign * g.hand(p).len() as Score * 50;
+        // Spells on the stack count toward what they will become. Without this a
+        // one-ply evaluation sees casting a creature as pure card loss — the
+        // card leaves hand and the permanent does not exist yet — so a greedy
+        // player never casts anything. The stack is not a detail an evaluator
+        // can ignore in a game that has one.
+        for &o in g.stack() {
+            if g.controller(o) != p || g.has_flag(o, mtg_core::state::ObjFlags::IS_ABILITY) {
+                continue;
+            }
+            let card = g.card(o);
+            if card.types.has(mtg_core::card::TypeSet::CREATURE) {
+                score += sign * (card.power as Score * 60 + card.toughness as Score * 40);
+            } else {
+                score += sign * 60;
+            }
+        }
+        // Optionality, but strictly less than having the thing on the board.
+        score += sign * g.hand(p).len() as Score * 20;
+        // Mana is the resource everything else is bought with, so a land in play
+        // has to outweigh the card it came from.
         score += sign
             * g.permanents_of(p)
                 .filter(|&o| g.card(o).is_mana_source())
                 .count() as Score
-            * 30;
+            * 70;
     }
     score
 }
@@ -212,8 +270,11 @@ pub fn alpha_beta(
 ) -> Score {
     stats.nodes += 1;
 
-    if !rules::advance_to_decision(g, c) {
+    // Reuse the action list the turn machine already had to build; regenerating
+    // it here would double the dominant per-node cost.
+    let Some(actions) = rules::advance_to_decision_actions(g, c) else {
         // Terminal: exact regardless of remaining depth.
+        stats.terminal_nodes += 1;
         return if g.players[me.idx()].lost {
             LOSS
         } else if g.players[me.opponent().idx()].lost {
@@ -221,7 +282,7 @@ pub fn alpha_beta(
         } else {
             0
         };
-    }
+    };
 
     if depth == 0 {
         stats.depth_cutoffs += 1;
@@ -234,7 +295,6 @@ pub fn alpha_beta(
     }
 
     let maximizing = g.priority == me;
-    let actions = legal_actions(g, c);
     let alpha_orig = alpha;
     let beta_orig = beta;
     let mut best = if maximizing { LOSS - 1 } else { WIN + 1 };
