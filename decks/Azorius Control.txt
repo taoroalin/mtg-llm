@@ -1,0 +1,25 @@
+// Counterspells, removal and a small number of win conditions. The opposite
+// test case to Stompy: almost every decision here happens at instant speed.
+Deck
+4 Counterspell
+4 Force of Negation
+4 Supreme Verdict
+4 Path to Exile
+3 Teferi, Time Raveler
+2 Jace, the Mind Sculptor
+4 Brainstorm
+4 Ponder
+2 Cryptic Command
+4 Snapcaster Mage
+4 Flooded Strand
+4 Hallowed Fountain
+4 Celestial Colonnade
+9 Island
+4 Plains
+
+Sideboard
+3 Rest in Peace
+2 Dovin's Veto
+4 Leyline of Sanctity
+2 Timely Reinforcements
+4 Surgical Extraction

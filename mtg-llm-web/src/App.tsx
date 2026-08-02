@@ -5,6 +5,8 @@ import { useState, useEffect, useRef } from 'react';
 import { GameHistory } from './components/GameHistory';
 import { CodeHistory } from './components/CodeHistory';
 import { useParams, useNavigate, BrowserRouter, Routes, Route } from 'react-router-dom';
+import { API_BASE, WS_BASE } from './api';
+import { DeckPicker } from './components/DeckPicker';
 
 const Container = styled.div`
   display: grid;
@@ -25,15 +27,21 @@ const GamePanel = styled.div`
 const HomePage = () => {
   const navigate = useNavigate();
   const [games, setGames] = useState<{ongoing_games: string[], finished_games: string[]}>({ ongoing_games: [], finished_games: [] });
+  const [decks, setDecks] = useState<[string, string]>(['', '']);
 
   useEffect(() => {
-    fetch('http://localhost:8000/games')
+    fetch(`${API_BASE}/games`)
       .then(res => res.json())
       .then(setGames);
   }, []);
 
   const createNewGame = async () => {
-    const response = await fetch('http://localhost:8000/create_game', { method: 'POST' });
+    // Decks travel as names; the server looks the cards up in its database.
+    const response = await fetch(`${API_BASE}/create_game`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decks: decks.filter(Boolean) }),
+    });
     const { game_id } = await response.json();
     navigate(`/game/${game_id}`);
   };
@@ -41,8 +49,12 @@ const HomePage = () => {
   return (
     <div style={{ padding: '20px' }}>
       <h1>Magic Game Browser</h1>
-      <button onClick={createNewGame}>Create New Game</button>
-      
+      <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '10px' }}>
+        <DeckPicker label="Player 1" value={decks[0]} onChange={deck => setDecks([deck, decks[1]])} />
+        <DeckPicker label="Player 2" value={decks[1]} onChange={deck => setDecks([decks[0], deck])} />
+        <button onClick={createNewGame}>Create New Game</button>
+      </div>
+
       <h2>Ongoing Games</h2>
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
         {games.ongoing_games.map(id => (
@@ -73,11 +85,11 @@ const GameView = ({ viewOnly }: { viewOnly: boolean }) => {
   useEffect(() => {
     if (!gameId) return;
     if (viewOnly) {
-      fetch(`http://localhost:8000/get_game/${gameId}`)
+      fetch(`${API_BASE}/get_game/${gameId}`)
         .then(res => res.json())
         .then(setGameMaster);
     } else {
-      const ws = new WebSocket(`ws://localhost:8000/ws/${gameId}`);
+      const ws = new WebSocket(`${WS_BASE}/ws/${gameId}`);
       wsRef.current = ws;
 
     ws.onmessage = (event) => {

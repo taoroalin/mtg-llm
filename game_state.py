@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import copy
 
+import scryfall
+
 Card = str  # Type alias
 
 CardOrToken = Card
@@ -42,11 +44,46 @@ class CardInfo(TypedDict):
     number: NotRequired[str]
     legalities:NotRequired[list[str]] # list of lowercase format names
 
-card_database: dict[str, CardInfo] = json.load(Path("assets/AtomicCardsGameplay.json").open())
+def _load_card_db() -> scryfall.CardDatabase:
+    """Every card we know about, from Scryfall when it has been downloaded.
+
+    Falls back to the old MTGJSON export so a checkout without `data/` still
+    runs; Scryfall is preferred because it is what the UI renders images from,
+    and having the two disagree about a card's name is the one failure mode
+    that is invisible until a card silently fails to display.
+    """
+    if scryfall.is_available():
+        return scryfall.database()
+    legacy = Path("assets/AtomicCardsGameplay.json")
+    if legacy.exists():
+        return scryfall.CardDatabase.from_cards(json.load(legacy.open())["data"])
+    raise FileNotFoundError(
+        "No card database. Run: python scryfall.py download"
+    )
+
+card_db: scryfall.CardDatabase = _load_card_db()
+
+# Kept as `{"data": {...}}` because the rest of the program already indexes it
+# that way; it is the same dict the CardDatabase resolves against, so cards
+# registered through either view are visible to both.
+card_database: dict[str, dict[str, CardInfo]] = {"data": card_db.cards}
 
 def get_card_info(name:str) -> CardInfo:
-    return card_database['data'][name]
-    
+    info = card_db.get(name)
+    if info is None:
+        suggestions = card_db.suggest(name)
+        hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+        raise KeyError(f"No card named {name!r} in the card database.{hint}")
+    return info
+
+def resolve_card_name(name:str) -> Optional[str]:
+    "Canonical Scryfall name for a name a player or model typed, or None."
+    return card_db.resolve(name)
+
+def card_image_url(name:str, size:str="normal") -> Optional[str]:
+    "Scryfall image URL for a card, used by the UI and the replay viewer."
+    return card_db.image_url(name, size)
+
 def register_token_card_info(name:str, types:List[str], subtypes:list[str], colors:List[Color], power:Optional[int]=None, toughness:Optional[int]=None, text:str='') -> Card:
     """Token names don't contain 'Token', eg name is 'Goblin' not 'Goblin Token'"""
     assert name not in card_database['data'], f"Card {name} already exists"
@@ -62,7 +99,7 @@ def register_token_card_info(name:str, types:List[str], subtypes:list[str], colo
         "text": text,
         "isToken": True
     }
-    card_database['data'][name] = new_card_info
+    card_db.add(name, new_card_info)
     return name
 
 
@@ -104,7 +141,7 @@ class BattlefieldCard(BaseModel):
     
     @classmethod
     def from_card(cls, card: CardOrToken, owner: int, battlefield_id: int) -> "BattlefieldCard":
-        assert card in card_database['data'], f"Card {card} not found in card database. Use create_token_card_info to create a new token."
+        assert card in card_db, f"Card {card} not found in card database. Use create_token_card_info to create a new token."
         return cls(
             battlefield_id=battlefield_id,
             card=card,

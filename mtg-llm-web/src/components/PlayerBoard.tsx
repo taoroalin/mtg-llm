@@ -4,6 +4,7 @@ import { PlayerBoard as PlayerBoardType } from '../types';
 import { useState, useEffect } from 'react';
 import { getCardByName } from '../scryfallApi';
 import { BattlefieldCard } from '../types';
+import { API_BASE } from '../api';
 const CARD_WIDTH = 147;
 const CARD_HEIGHT = 205;
 
@@ -70,7 +71,7 @@ export const PlayerBoard = ({ board, playerIndex, gameId }: PlayerBoardProps) =>
           let manaValue;
           try {
             const cardData = await getCardByName(card.card);
-            manaValue = cardData.cmc;
+            manaValue = cardData.manaValue ?? 0;
           } catch {
             manaValue = 100;
             console.error(`Error fetching card data for ${card.card}`);
@@ -81,8 +82,8 @@ export const PlayerBoard = ({ board, playerIndex, gameId }: PlayerBoardProps) =>
 
       const handCards = await Promise.all(
         board.hand.map(async cardName => {
-          const { cmc:manaValue } = await getCardByName(cardName);
-          return { name: cardName, manaValue };
+          const { manaValue } = await getCardByName(cardName);
+          return { name: cardName, manaValue: manaValue ?? 0 };
         })
       );
 
@@ -103,7 +104,7 @@ export const PlayerBoard = ({ board, playerIndex, gameId }: PlayerBoardProps) =>
 
   return (
     <BoardContainer style={{
-      backgroundImage: `url(http://localhost:8000/playmat/${gameId}/${playerIndex}.png)`,
+      backgroundImage: `url(${API_BASE}/playmat/${gameId}/${playerIndex}.png)`,
     backgroundPosition: 'center',
     backgroundRepeat: 'repeat',
     backgroundColor: 'rgba(255, 255, 255, 0.2)',

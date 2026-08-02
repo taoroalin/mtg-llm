@@ -1,3 +1,5 @@
+from pathlib import Path
+
 game_phase_guide = """# Magic: The Gathering Turn Structure
 
 ## Beginning Phase
@@ -117,4 +119,19 @@ Ending Phase:
 1. End Step - End of turn triggers
 2. Cleanup - Active player discards down to 7 cards in hand of their choice, remove damage, end turn effects
 """
-comprehensive_rules = open("assets/MagicCompRules.txt").read()
+def _load_comprehensive_rules() -> str:
+    """The Comprehensive Rules text, for prompts that quote it verbatim.
+
+    Downloaded by `comprehensive_rules.py`; the old hand-placed copy under
+    `assets/` still works. Missing rules degrade to an empty string rather than
+    stopping the server, since only some prompts reference them.
+    """
+    import comprehensive_rules as cr
+
+    for path in (cr.RULES_TEXT, Path("assets/MagicCompRules.txt")):
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+    print("prompts: no Comprehensive Rules found. Run: python comprehensive_rules.py download")
+    return ""
+
+comprehensive_rules = _load_comprehensive_rules()

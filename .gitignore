@@ -6,6 +6,9 @@ logs
 database
 cache
 cache_images
+# Downloaded Scryfall bulk data and Comprehensive Rules; rebuild with install.sh
+data/
+mtg-llm-web/build
 # Rust build artifacts
 target/
 **/target/

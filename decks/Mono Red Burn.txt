@@ -1,0 +1,24 @@
+// Modern-legal mono-red burn. Every card here is a real, currently legal card;
+// `python decklist.py check "Mono Red Burn"` is what keeps that true.
+Deck
+4 Goblin Guide
+4 Monastery Swiftspear
+4 Eidolon of the Great Revel
+4 Lightning Bolt
+4 Lava Spike
+4 Rift Bolt
+4 Skewer the Critics
+4 Boros Charm
+4 Searing Blaze
+4 Skullcrack
+4 Inspiring Vantage
+4 Sacred Foundry
+8 Mountain
+4 Sunbaked Canyon
+
+Sideboard
+2 Smash to Smithereens
+2 Kor Firewalker
+3 Path to Exile
+4 Deflecting Palm
+4 Rest in Peace

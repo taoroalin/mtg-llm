@@ -1,0 +1,20 @@
+// A simple creature deck: no stack interaction, which makes it a good first
+// opponent for an agent that is still learning to sequence its turns.
+Deck
+4 Llanowar Elves
+4 Elvish Mystic
+4 Steel Leaf Champion
+4 Ghalta, Primal Hunger
+4 Rhonas the Indomitable
+4 Blossoming Defense
+4 Aspect of Hydra
+4 Vines of Vastwood
+4 Dryad Militant
+2 Nissa, Voice of Zendikar
+22 Forest
+
+Sideboard
+3 Nature's Claim
+4 Damping Sphere
+4 Thrashing Brontodon
+4 Scavenging Ooze

@@ -11,6 +11,13 @@ dependencies = [
     "anyio[trio]",
     "trio",
     "fastapi",
+    "pillow",
+]
+
+[dependency-groups]
+dev = [
+    "httpx",
+    "pytest",
 ]
 
 [build-system]

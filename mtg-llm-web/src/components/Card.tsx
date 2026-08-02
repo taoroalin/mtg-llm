@@ -1,6 +1,6 @@
 import styled from '@emotion/styled';
 import { useState, useEffect } from 'react';
-import { getCardByName, getPreferredPrinting } from '../scryfallApi';
+import { cardImageUrl, getPreferredPrinting } from '../scryfallApi';
 import { BattlefieldCard } from '../types';
 
 const CardContainer = styled.div<{
@@ -60,19 +60,27 @@ interface CardProps {
 }
 
 export const Card = ({ name, battlefield_card }: CardProps) => {
-  const [imageUrl, setImageUrl] = useState<string>();
+  // Start with the card's default art, which needs no request to know the URL
+  // of, then swap in the preferred printing once that has been worked out.
+  // Otherwise every card on the board is blank until its printing resolves.
+  const [imageUrl, setImageUrl] = useState<string>(() => cardImageUrl(name));
   const [imageError, setImageError] = useState(false);
 
   useEffect(() => {
-    const fetchCardImage = async () => {
-      try {
-        const imageUrl = await getPreferredPrinting(name);
-        setImageUrl(imageUrl);
-      } catch (error) {
-        setImageError(true);
-      }
+    let current = true;
+    setImageUrl(cardImageUrl(name));
+    setImageError(false);
+    getPreferredPrinting(name)
+      .then(url => {
+        if (current) setImageUrl(url);
+      })
+      .catch(() => {
+        // The default art is already showing; a failed art preference is not
+        // a reason to fall back to the text-only card.
+      });
+    return () => {
+      current = false;
     };
-    fetchCardImage();
   }, [name]);
 
   const isEnteredThisTurn = battlefield_card?.entered_battlefield_this_turn ?? false;
