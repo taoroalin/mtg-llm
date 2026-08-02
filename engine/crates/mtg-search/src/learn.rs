@@ -344,119 +344,225 @@ pub struct Sample {
 /// Games that end during the prefix, exceed `max_decisions`, or draw are
 /// discarded: there is no honest label to give them.
 pub fn generate_diverse_samples(
-    mut make_game: impl FnMut(u64) -> Game,
+    make_game: impl Fn(u64) -> Game + Sync,
     c: &mtg_core::constraint::ConstraintSet,
     games: u32,
     max_prefix: u32,
     seed: u64,
     max_decisions: u32,
 ) -> Vec<Sample> {
-    let mut out = Vec::new();
-    let mut rng = crate::harness::Rng(seed | 1);
+    generate_diverse_samples_parallel(make_game, c, games, max_prefix, seed, max_decisions, 1)
+}
 
-    for i in 0..games {
-        let mut g = make_game(seed.wrapping_add(i as u64).wrapping_mul(0x9E37_79B9));
-        let prefix = rng.below(max_prefix as usize + 1) as u32;
+/// As [`generate_diverse_samples`], fanned out over `threads` OS threads.
+///
+/// Each game derives its RNG from `(seed, game index)` rather than drawing from
+/// one shared stream, so the corpus is byte-identical whatever the thread
+/// count — a corpus that changed with parallelism would make every training
+/// result unreproducible.
+pub fn generate_diverse_samples_parallel(
+    make_game: impl Fn(u64) -> Game + Sync,
+    c: &mtg_core::constraint::ConstraintSet,
+    games: u32,
+    max_prefix: u32,
+    seed: u64,
+    max_decisions: u32,
+    threads: usize,
+) -> Vec<Sample> {
+    let threads = threads.max(1);
+    let make_game = &make_game;
+    let mut out: Vec<Sample> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                let mut i = t as u32;
+                while i < games {
+                    if let Some((a, b)) =
+                        generate_one_game(make_game, c, i, seed, max_prefix, max_decisions)
+                    {
+                        local.push(a);
+                        local.push(b);
+                    }
+                    i += threads as u32;
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("sampler thread panicked"))
+            .collect()
+    });
+    // Deterministic order regardless of thread interleaving.
+    out.sort_by_key(|s| s.game);
+    out
+}
 
-        // Random phase: diversity only, nothing recorded.
-        let mut ended_early = false;
-        for _ in 0..prefix {
-            if !mtg_core::rules::advance_to_decision(&mut g, c) {
-                ended_early = true;
-                break;
-            }
-            let me = g.priority;
-            let (a, _) =
-                crate::harness::choose_action(&mut g, c, crate::harness::Policy::Random, me, &mut rng, None);
-            mtg_core::movegen::apply_action(&mut g, &a);
-            g.commit_frame();
-        }
-        if ended_early || g.is_game_over() {
-            continue;
-        }
+/// Run one rollout: random prefix for diversity, optional life scramble for
+/// counterfactual identification, one post-action sample, deterministic greedy
+/// continuation for the label. Returns the mirrored sample pair.
+fn generate_one_game(
+    make_game: &(impl Fn(u64) -> Game + Sync),
+    c: &mtg_core::constraint::ConstraintSet,
+    i: u32,
+    seed: u64,
+    max_prefix: u32,
+    max_decisions: u32,
+) -> Option<(Sample, Sample)> {
+    let game_seed = seed.wrapping_add(i as u64).wrapping_mul(0x9E37_79B9);
+    let mut g = make_game(game_seed);
+    let mut rng = crate::harness::Rng(game_seed ^ 0xD1B5_4A32_D192_ED03 | 1);
+    let prefix = rng.below(max_prefix as usize + 1) as u32;
 
-        // Half the time, scramble both life totals before sampling.
-        //
-        // Life and board advantage are strongly collinear on natural
-        // trajectories — whoever is ahead is ahead in everything — so a
-        // regression is free to park their shared variance entirely on the
-        // board features. It did: life_diff carried +0.17 raw correlation with
-        // winning yet fitted to ~zero weight, and the resulting model would
-        // not block or race, losing every validation game while its test
-        // accuracy was unharmed. Scrambled-life positions are legitimate game
-        // states whose continuations are labelled exactly like any other; they
-        // are the counterfactuals ("great board, 2 life") that give life its
-        // own identifying variance and force the fit to assign its weight
-        // causally rather than by collinear accident.
-        if rng.below(2) == 0 {
-            for p in [PlayerId::P0, PlayerId::P1] {
-                g.set_life(p, 1 + rng.below(20) as i32);
-            }
+    // Random phase: diversity only, nothing recorded.
+    for _ in 0..prefix {
+        if !mtg_core::rules::advance_to_decision(&mut g, c) {
+            return None;
         }
+        let me = g.priority;
+        let (a, _) = crate::harness::choose_action(
+            &mut g,
+            c,
+            crate::harness::Policy::Random,
+            me,
+            &mut rng,
+            None,
+        );
+        mtg_core::movegen::apply_action(&mut g, &a);
+        g.commit_frame();
+    }
+    if g.is_game_over() {
+        return None;
+    }
 
-        // The sampled position — *after* one more random action is applied.
-        //
-        // Sampling exactly at a decision point looked natural but produced a
-        // training distribution with almost no occupied stacks, no declared
-        // attackers mid-decision, no freshly tapped mana: precisely the
-        // transient states a one-ply policy must rank when choosing an action.
-        // The trained model was blind on those states — it would not cast a
-        // creature because it saw the mana leave and never the spell arrive.
-        // Recording the post-action state puts the states the policy ranks
-        // into the distribution the model is fitted on.
-        {
-            let me = g.priority;
-            let (a, _) = crate::harness::choose_action(
-                &mut g,
-                c,
-                crate::harness::Policy::Random,
-                me,
-                &mut rng,
-                None,
-            );
-            mtg_core::movegen::apply_action(&mut g, &a);
-            g.commit_frame();
+    // Half the time, scramble both life totals before sampling.
+    //
+    // Life and board advantage are strongly collinear on natural trajectories,
+    // so a regression is free to park their shared variance entirely on the
+    // board features. It did: life_diff carried +0.17 raw correlation with
+    // winning yet fitted to ~zero weight, and the resulting model would not
+    // block or race. Scrambled-life positions are legitimate game states whose
+    // continuations are labelled like any other; they are the counterfactuals
+    // ("great board, 2 life") that give life its own identifying variance.
+    if rng.below(2) == 0 {
+        for p in [PlayerId::P0, PlayerId::P1] {
+            g.set_life(p, 1 + rng.below(20) as i32);
         }
-        if g.is_game_over() {
-            continue;
-        }
-        let f_p0 = extract(&g, PlayerId::P0);
-        let f_p1 = extract(&g, PlayerId::P1);
+    }
 
-        // Deterministic greedy continuation: the label source.
-        let mut decisions = 0u32;
-        while mtg_core::rules::advance_to_decision(&mut g, c) {
-            decisions += 1;
-            if decisions > max_decisions {
-                break;
-            }
-            let me = g.priority;
-            let (a, _) =
-                crate::harness::choose_action(&mut g, c, crate::harness::Policy::Greedy, me, &mut rng, None);
-            mtg_core::movegen::apply_action(&mut g, &a);
-            g.commit_frame();
-        }
-        if !g.is_game_over() {
-            continue;
-        }
-        let p0_won = match g.winner() {
-            Some(PlayerId::P0) => 1.0,
-            Some(_) => 0.0,
-            None => continue,
-        };
+    // Sample *after* one more random action, so the transient states a policy
+    // must rank (occupied stack, declared attackers, freshly tapped mana)
+    // appear in the training distribution at all.
+    {
+        let me = g.priority;
+        let (a, _) = crate::harness::choose_action(
+            &mut g,
+            c,
+            crate::harness::Policy::Random,
+            me,
+            &mut rng,
+            None,
+        );
+        mtg_core::movegen::apply_action(&mut g, &a);
+        g.commit_frame();
+    }
+    if g.is_game_over() {
+        return None;
+    }
+    let f_p0 = extract(&g, PlayerId::P0);
+    let f_p1 = extract(&g, PlayerId::P1);
 
-        out.push(Sample {
+    // Deterministic greedy continuation: the label source.
+    let mut decisions = 0u32;
+    while mtg_core::rules::advance_to_decision(&mut g, c) {
+        decisions += 1;
+        if decisions > max_decisions {
+            return None;
+        }
+        let me = g.priority;
+        let (a, _) = crate::harness::choose_action(
+            &mut g,
+            c,
+            crate::harness::Policy::Greedy,
+            me,
+            &mut rng,
+            None,
+        );
+        mtg_core::movegen::apply_action(&mut g, &a);
+        g.commit_frame();
+    }
+    if !g.is_game_over() {
+        return None;
+    }
+    let p0_won = match g.winner() {
+        Some(PlayerId::P0) => 1.0,
+        Some(_) => 0.0,
+        None => return None,
+    };
+
+    Some((
+        Sample {
             features: f_p0,
             label: p0_won,
             game: i,
-        });
-        out.push(Sample {
+        },
+        Sample {
             features: f_p1,
             label: 1.0 - p0_won,
             game: i,
-        });
+        },
+    ))
+}
+
+impl LinearModel {
+    /// Serialise to a small named-weight text format.
+    ///
+    /// Named rather than positional so a model trained against one feature set
+    /// cannot silently load against another — [`LinearModel::load_from_str`]
+    /// refuses on any name or count mismatch.
+    pub fn save_string(&self) -> String {
+        let mut s = String::from("mtg-linear-model v1\n");
+        s.push_str(&format!("bias {}\n", self.bias));
+        for (n, w) in FEATURE_NAMES.iter().zip(&self.weights) {
+            s.push_str(&format!("{n} {w}\n"));
+        }
+        s
     }
-    out
+
+    pub fn load_from_str(text: &str) -> Result<LinearModel, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some("mtg-linear-model v1") {
+            return Err("not a mtg-linear-model v1 file".into());
+        }
+        let bias_line = lines.next().ok_or("missing bias line")?;
+        let bias: f32 = bias_line
+            .strip_prefix("bias ")
+            .ok_or("malformed bias line")?
+            .parse()
+            .map_err(|e| format!("bad bias: {e}"))?;
+        let mut weights = Vec::with_capacity(NUM_FEATURES);
+        for (i, line) in lines.filter(|l| !l.trim().is_empty()).enumerate() {
+            let (name, w) = line.split_once(' ').ok_or_else(|| format!("bad line: {line}"))?;
+            let expect = FEATURE_NAMES
+                .get(i)
+                .ok_or_else(|| format!("too many weights at {name}"))?;
+            if name != *expect {
+                return Err(format!(
+                    "feature mismatch at {i}: file has {name}, engine expects {expect} — \
+                     the model was trained against a different feature set"
+                ));
+            }
+            weights.push(w.parse().map_err(|e| format!("bad weight {name}: {e}"))?);
+        }
+        if weights.len() != NUM_FEATURES {
+            return Err(format!(
+                "expected {NUM_FEATURES} weights, found {}",
+                weights.len()
+            ));
+        }
+        Ok(LinearModel { weights, bias })
+    }
 }
 
 /// Fraction of samples labelled as wins.
@@ -764,6 +870,64 @@ mod tests {
         let b = label_balance(&samples);
         // Mirroring makes the corpus exactly balanced by construction.
         assert!((b - 0.5).abs() < 1e-6, "mirrored corpus must be balanced, got {b}");
+    }
+
+    #[test]
+    fn model_save_load_roundtrips_and_rejects_mismatch() {
+        let mut m = LinearModel::default();
+        m.bias = 0.5;
+        m.weights[0] = -1.25;
+        m.weights[NUM_FEATURES - 1] = 3.0;
+        let text = m.save_string();
+        let m2 = LinearModel::load_from_str(&text).unwrap();
+        assert_eq!(m.bias, m2.bias);
+        assert_eq!(m.weights, m2.weights);
+
+        // A renamed feature must refuse to load, not silently misbind.
+        let bad = text.replace("life_diff", "life_delta");
+        assert!(LinearModel::load_from_str(&bad).is_err());
+        // A truncated file must refuse too.
+        let short: String = text.lines().take(5).collect::<Vec<_>>().join("\n");
+        assert!(LinearModel::load_from_str(&short).is_err());
+    }
+
+    /// Thread count must not change the corpus: per-game RNG derivation is what
+    /// makes parallel training runs reproducible at all.
+    #[test]
+    fn parallel_sampler_is_thread_count_invariant() {
+        use mtg_core::card::{CardData, CardDb};
+        use mtg_core::effect::BehaviorRegistry;
+        use mtg_core::ids::{ZoneKey, ZoneKind};
+        use mtg_core::mana::Color;
+
+        let mut db = CardDb::new();
+        let forest = db.add(CardData::basic_land("Forest", Color::Green));
+        let bear = db.add(CardData::creature("Bear", "{1}{G}", 2, 2).verified());
+        let db = Arc::new(db);
+        let reg: Arc<BehaviorRegistry> = Arc::new(BehaviorRegistry::new());
+        let mk = |seed: u64| {
+            let mut g = Game::new(db.clone(), reg.clone());
+            for p in [PlayerId::P0, PlayerId::P1] {
+                for i in 0..12u64 {
+                    let card = if (seed + i) % 2 == 0 { forest } else { bear };
+                    g.create_object(card, p, ZoneKey::new(ZoneKind::Library, p), false);
+                }
+                for _ in 0..5 {
+                    mtg_core::rules::draw_card(&mut g, p);
+                }
+                g.set_life(p, 8);
+            }
+            g
+        };
+        let c = mtg_core::constraint::ConstraintSet::new();
+        let one = generate_diverse_samples_parallel(mk, &c, 40, 8, 42, 600, 1);
+        let four = generate_diverse_samples_parallel(mk, &c, 40, 8, 42, 600, 4);
+        assert_eq!(one.len(), four.len());
+        for (a, b) in one.iter().zip(&four) {
+            assert_eq!(a.game, b.game);
+            assert_eq!(a.label, b.label);
+            assert_eq!(a.features, b.features);
+        }
     }
 
     /// A model score must never be mistaken for a proven result.

@@ -351,7 +351,7 @@ fn main() {
         }
 
         "train" => {
-            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1500);
+            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8000);
             let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(80);
             // Capped combat enumeration. One-ply greedy applies and evaluates
             // every generated action, so uncapped block assignments (up to
@@ -363,15 +363,34 @@ fn main() {
             c.max_block_assignments = 64;
             c.max_attack_assignments = 64;
 
-            println!("generating diverse rollouts from {games} games...");
-            println!("  (random prefix 0..=40 for diversity, then deterministic greedy for the label)");
-            let samples = mtg_search::learn::generate_diverse_samples(
-                |seed| matchup("green-stompy", "red-beats", seed, 60, 20, 7, seed % 2 == 0),
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            println!("generating diverse rollouts from {games} games on {threads} threads...");
+            println!("  (random prefix 0..=50, all three matchups, both orientations,");
+            println!("   life scrambling, then deterministic greedy for the label)");
+            // Diversity across every axis the position space has: which decks
+            // are playing, who is on the play, how deep into the game the
+            // sample is, and (half the time) scrambled life totals. The
+            // confound feature and life counterfactuals are what make the
+            // orientation and matchup mixing safe — mixing them without those
+            // was what drained the life weights to zero.
+            let pairings = [
+                ("green-stompy", "red-beats"),
+                ("green-stompy", "red-burn"),
+                ("red-beats", "red-burn"),
+            ];
+            let samples = mtg_search::learn::generate_diverse_samples_parallel(
+                |seed| {
+                    let (a, b) = pairings[(seed / 2 % 3) as usize];
+                    matchup(a, b, seed, 60, 20, 7, seed % 2 == 0)
+                },
                 &c,
                 games,
-                40,
+                50,
                 0xBEEF,
                 3000,
+                threads,
             );
             let balance = mtg_search::learn::label_balance(&samples);
             println!(
@@ -418,6 +437,12 @@ fn main() {
             println!("\nlearned weights (largest magnitude first):");
             print!("{}", model.dump_weights());
 
+            std::fs::create_dir_all("data").ok();
+            match std::fs::write("data/model.txt", model.save_string()) {
+                Ok(()) => println!("\nmodel saved to data/model.txt"),
+                Err(e) => println!("\nWARNING: could not save model: {e}"),
+            }
+
             // The real test: make it play. As a leaf evaluator inside equal-
             // depth search on both sides — the model is trained on settled
             // decision-point positions, and search depth is what resolves the
@@ -460,6 +485,76 @@ fn main() {
             }
         }
 
+        "watch" => {
+            // Play one game and produce a self-contained MTGA-style replay
+            // viewer as a single HTML file.
+            let a = args.get(1).cloned().unwrap_or_else(|| "green-stompy".into());
+            let b = args.get(2).cloned().unwrap_or_else(|| "red-beats".into());
+            let seed: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(42);
+            let out = args.get(4).cloned().unwrap_or_else(|| "game.html".into());
+
+            let mut c = ConstraintSet::new();
+            c.max_block_assignments = 64;
+            c.max_attack_assignments = 64;
+
+            // P0 plays with the trained model if one is on disk; both sides get
+            // equal search depth so the replay shows evaluator differences, not
+            // lookahead differences.
+            let model = std::fs::read_to_string("data/model.txt")
+                .ok()
+                .and_then(|t| match mtg_search::learn::LinearModel::load_from_str(&t) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        eprintln!("ignoring data/model.txt: {e}");
+                        None
+                    }
+                });
+            let (pa, pa_name): (mtg_search::Policy, &str) = if model.is_some() {
+                (mtg_search::Policy::ModelSearch { depth: 3, tt_mb: 16 }, "search(d3)+trained model")
+            } else {
+                (mtg_search::Policy::Search { depth: 3, tt_mb: 16 }, "search(d3)+handcrafted")
+            };
+            let pb = mtg_search::Policy::Search { depth: 3, tt_mb: 16 };
+            println!("{a} [{pa_name}] vs {b} [search(d3)+handcrafted], seed {seed}");
+
+            let mut g = matchup(&a, &b, seed, 60, 20, 7, true);
+            let mut frames = vec![mtg_core::render::frame_json(&g, None, None)];
+            let mut rng = mtg_search::harness::Rng(seed | 1);
+            let mut decisions = 0;
+            while mtg_core::rules::advance_to_decision(&mut g, &c) {
+                decisions += 1;
+                if decisions > 2000 {
+                    println!("game hit the decision cap; truncating replay");
+                    break;
+                }
+                let me = g.priority;
+                let policy = if me == PlayerId::P0 { pa } else { pb };
+                let (action, _) = mtg_search::harness::choose_action(
+                    &mut g, &c, policy, me, &mut rng, model.as_ref(),
+                );
+                let text = format!("P{}: {}", me.0, mtg_core::render::render_action(&g, &action));
+                mtg_core::movegen::apply_action(&mut g, &action);
+                g.commit_frame();
+                frames.push(mtg_core::render::frame_json(&g, Some(&text), Some(me)));
+            }
+
+            let result = match g.winner() {
+                Some(p) => format!("P{} ({}) wins on turn {}", p.0, if p == PlayerId::P0 { &a } else { &b }, g.turn),
+                None => "no result".into(),
+            };
+            println!("{result} — {} decisions, {} frames", decisions, frames.len());
+
+            let data = format!(
+                "{{\"meta\":{{\"decks\":[\"{a}\",\"{b}\"],\"policies\":[\"{pa_name}\",\"search(d3)+handcrafted\"],\"result\":\"{result}\"}},\"frames\":[{}]}}",
+                frames.join(",")
+            );
+            let html = include_str!("../assets/viewer.html").replace("/*__GAME_DATA__*/", &data);
+            match std::fs::write(&out, html) {
+                Ok(()) => println!("replay written to {out} — open it in a browser"),
+                Err(e) => eprintln!("cannot write {out}: {e}"),
+            }
+        }
+
         "bench" => {
             let mut g = demo_position(20);
             let c = ConstraintSet::new();
@@ -492,6 +587,7 @@ fn main() {
             println!("  exact [lib] [life] [budget]  heuristic-free exhaustive solve");
             println!("  exact-scan [budget]  where brute force stops working");
             println!("  train [games] [epochs]  fit a linear evaluator on self-play");
+            println!("  watch [a] [b] [seed] [out]  play a game, emit an HTML replay viewer");
             println!("  undo-bench      undo journal vs state cloning");
             println!("  bench           make/unmake throughput");
         }

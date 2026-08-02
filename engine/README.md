@@ -152,11 +152,15 @@ resolving. Three orders of magnitude for two extra cards.
 `mtg train` fits a linear model over 35 named features by logistic regression
 and then validates it the only way that counts: by making it play.
 
-**Result: driving equal-depth search (d3) as leaf evaluator, the trained model
-beats the handcrafted evaluator 48/80 (60.0%; 67.5% as green, 47.5% as red).**
-Held-out prediction: 66.6% vs a 50.0% majority baseline. Weak evidence of
-outright superiority at this sample size, clear evidence of parity — from
-weights fitted entirely by self-play.
+**Result at 8,000 games (15,810 samples, all three matchups, both
+orientations, 4 threads): 74.6% held-out accuracy vs a 50.0% baseline with a
+near-zero train/test gap, and the trained model driving equal-depth search
+(d3) beats the handcrafted evaluator 55/80 (68.8%) — 70.0% as green, 67.5% as
+red, p < 0.001.** The trained weights are saved to `data/model.txt` (named
+per-feature, refused on load if the feature set has drifted) and are picked up
+automatically by `mtg watch`. At the earlier 800-game scale the same pipeline
+managed 66.6% accuracy and a 60.0% head-to-head; the extra data converted
+weak evidence of parity into clear superiority.
 
 The pipeline design encodes everything that failed on the way there:
 
@@ -215,6 +219,16 @@ deliberately invented rather than real ones, because this environment cannot
 reach Scryfall to verify real card data and the `verified` gate would be
 meaningless if filled with half-remembered printings.
 
+## Game viewer
+
+`mtg watch [deck_a] [deck_b] [seed] [out.html]` plays one game — the trained
+model versus the handcrafted evaluator at equal search depth — and writes a
+**single self-contained HTML replay viewer**, MTGA-style: dark arena board,
+life orbs, hand / lands / creature rows per side, tapped cards rotated,
+attackers and blockers glowing, the stack and phase strip across the middle,
+and a clickable action log with step/play/seek controls. No external assets;
+open the file in any browser.
+
 ## Usage
 
 ```
@@ -223,7 +237,8 @@ cargo run --release -p mtg-cli -- frontier a b   # depth-by-depth solve coverage
 cargo run --release -p mtg-cli -- winrate a b 200 2   # match win rate with CI
 cargo run --release -p mtg-cli -- exact          # heuristic-free exhaustive solve
 cargo run --release -p mtg-cli -- exact-scan     # where brute force stops working
-cargo run --release -p mtg-cli -- train 250 80   # fit the linear evaluator
+cargo run --release -p mtg-cli -- train 8000 80  # fit + validate the evaluator
+cargo run --release -p mtg-cli -- watch          # emit an HTML game replay
 cargo run --release -p mtg-cli -- undo-bench     # undo journal vs state cloning
 cargo run --release -p mtg-cli -- starter        # starter decks and coverage
 cargo run --release -p mtg-cli -- profile        # branching + transposition rate

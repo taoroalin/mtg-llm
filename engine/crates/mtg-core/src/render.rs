@@ -157,3 +157,174 @@ pub fn render_actions(g: &Game, actions: &[Action]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+// ------------------------------------------------------------------- JSON
+
+/// Serialize one game state as a JSON frame for the replay viewer.
+///
+/// Hand-built rather than serde so the core stays dependency-free; the shape is
+/// consumed only by the bundled viewer. Both hands are emitted face-up — this
+/// is an analysis tool, and hiding information from the person debugging the
+/// engine would be theater.
+pub fn frame_json(g: &Game, action: Option<&str>, actor: Option<PlayerId>) -> String {
+    let mut s = String::with_capacity(2048);
+    s.push('{');
+    push_kv(&mut s, "turn", &g.turn.to_string());
+    s.push(',');
+    push_kstr(&mut s, "step", g.step.name());
+    s.push(',');
+    push_kv(&mut s, "active", &g.active.0.to_string());
+    s.push(',');
+    push_kv(&mut s, "priority", &g.priority.0.to_string());
+    s.push(',');
+    match action {
+        Some(a) => push_kstr(&mut s, "action", a),
+        None => push_kstr(&mut s, "action", "game start"),
+    }
+    s.push(',');
+    push_kv(
+        &mut s,
+        "actor",
+        &actor.map(|p| p.0 as i32).unwrap_or(-1).to_string(),
+    );
+    s.push(',');
+
+    s.push_str("\"players\":[");
+    for p in [PlayerId::P0, PlayerId::P1] {
+        if p == PlayerId::P1 {
+            s.push(',');
+        }
+        s.push('{');
+        push_kv(&mut s, "life", &g.players[p.idx()].life.to_string());
+        s.push(',');
+        push_kv(&mut s, "library", &g.library(p).len().to_string());
+        s.push(',');
+        s.push_str("\"graveyard\":[");
+        for (i, &o) in g.zone(ZoneKind::Graveyard, p).iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            escape_into(&mut s, &g.card(o).name);
+            s.push('"');
+        }
+        s.push_str("],\"hand\":[");
+        for (i, &o) in g.hand(p).iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            card_json(g, o, &mut s);
+        }
+        s.push_str("],\"battlefield\":[");
+        let mut first = true;
+        for o in g.permanents_of(p) {
+            if !first {
+                s.push(',');
+            }
+            first = false;
+            card_json(g, o, &mut s);
+        }
+        s.push_str("]}");
+    }
+    s.push_str("],\"stack\":[");
+    for (i, &o) in g.stack().iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('{');
+        push_kjson(&mut s, "name", &g.card(o).name);
+        s.push(',');
+        push_kv(
+            &mut s,
+            "ability",
+            if g.has_flag(o, ObjFlags::IS_ABILITY) { "true" } else { "false" },
+        );
+        s.push(',');
+        push_kv(&mut s, "controller", &g.controller(o).0.to_string());
+        s.push('}');
+    }
+    s.push_str("]}");
+    s
+}
+
+fn card_json(g: &Game, o: ObjId, s: &mut String) {
+    let c = g.card(o);
+    s.push('{');
+    push_kjson(s, "name", &c.name);
+    s.push(',');
+    push_kjson(s, "cost", &c.mana_cost.to_string());
+    s.push(',');
+    let kind = if c.types.has(TypeSet::LAND) {
+        "land"
+    } else if c.types.has(TypeSet::CREATURE) {
+        "creature"
+    } else {
+        "spell"
+    };
+    push_kstr(s, "kind", kind);
+    s.push(',');
+    // Colour identity drives the card frame in the viewer; lands take it from
+    // what they produce.
+    let mut ci = String::new();
+    for col in crate::mana::COLORS {
+        if c.colors.has(col) || (c.types.has(TypeSet::LAND) && c.produces.has(col)) {
+            ci.push(col.symbol());
+        }
+    }
+    push_kstr(s, "ci", &ci);
+    if c.types.has(TypeSet::CREATURE) {
+        let (p, t) = crate::rules::derived_pt(g, o);
+        s.push(',');
+        push_kv(s, "p", &p.to_string());
+        s.push(',');
+        push_kv(s, "t", &t.to_string());
+        let dmg = g.objects.damage[o.idx()];
+        if dmg > 0 {
+            s.push(',');
+            push_kv(s, "dmg", &dmg.to_string());
+        }
+    }
+    for (flag, name) in [
+        (ObjFlags::TAPPED, "tapped"),
+        (ObjFlags::ATTACKING, "attacking"),
+        (ObjFlags::BLOCKING, "blocking"),
+        (ObjFlags::SUMMONING_SICK, "sick"),
+    ] {
+        if g.has_flag(o, flag) {
+            s.push(',');
+            push_kv(s, name, "true");
+        }
+    }
+    s.push('}');
+}
+
+fn push_kv(s: &mut String, k: &str, raw: &str) {
+    s.push('"');
+    s.push_str(k);
+    s.push_str("\":");
+    s.push_str(raw);
+}
+
+fn push_kstr(s: &mut String, k: &str, v: &str) {
+    push_kjson(s, k, v)
+}
+
+fn push_kjson(s: &mut String, k: &str, v: &str) {
+    s.push('"');
+    s.push_str(k);
+    s.push_str("\":\"");
+    escape_into(s, v);
+    s.push('"');
+}
+
+fn escape_into(s: &mut String, v: &str) {
+    for ch in v.chars() {
+        match ch {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\n' => s.push_str("\\n"),
+            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+}
