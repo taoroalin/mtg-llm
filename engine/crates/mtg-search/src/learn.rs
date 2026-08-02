@@ -473,21 +473,24 @@ fn generate_one_game(
     let f_p0 = extract(&g, PlayerId::P0);
     let f_p1 = extract(&g, PlayerId::P1);
 
-    // Deterministic greedy continuation: the label source.
+    // Deterministic greedy continuation: the label source. The action list the
+    // turn machine built is handed straight to the policy — regenerating it
+    // was doubling move generation across the entire training corpus.
     let mut decisions = 0u32;
-    while mtg_core::rules::advance_to_decision(&mut g, c) {
+    while let Some(actions) = mtg_core::rules::advance_to_decision_actions(&mut g, c) {
         decisions += 1;
         if decisions > max_decisions {
             return None;
         }
         let me = g.priority;
-        let (a, _) = crate::harness::choose_action(
+        let (a, _) = crate::harness::choose_action_from(
             &mut g,
             c,
             crate::harness::Policy::Greedy,
             me,
             &mut rng,
             None,
+            actions,
         );
         mtg_core::movegen::apply_action(&mut g, &a);
         g.commit_frame();

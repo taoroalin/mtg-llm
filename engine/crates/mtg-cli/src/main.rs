@@ -555,6 +555,153 @@ fn main() {
             }
         }
 
+        "perf" => {
+            // Instrumented profile of the simulation workload: where does the
+            // time actually go during greedy rollouts (the training data path)
+            // and search. Hand-rolled because the container has no `perf`.
+            use std::hint::black_box;
+            use std::time::{Duration, Instant};
+
+            let mut c = ConstraintSet::new();
+            c.max_block_assignments = 64;
+            c.max_attack_assignments = 64;
+            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(120);
+            let pairings = [
+                ("green-stompy", "red-beats"),
+                ("green-stompy", "red-burn"),
+                ("red-beats", "red-burn"),
+            ];
+
+            let (mut t_adv, mut t_apply, mut t_undo, mut t_eval) =
+                (Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            let (mut decisions, mut total_actions, mut applies, mut journal_ops) =
+                (0u64, 0u64, 0u64, 0u64);
+            let mut sampled: Vec<Game> = Vec::new();
+            let wall = Instant::now();
+
+            for i in 0..games {
+                let (a, b) = pairings[(i % 3) as usize];
+                let mut g = matchup(a, b, 0xACE0 + i as u64, 60, 20, 7, i % 2 == 0);
+                let mut steps = 0u32;
+                loop {
+                    steps += 1;
+                    if steps > 4000 {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    let actions = mtg_core::rules::advance_to_decision_actions(&mut g, &c);
+                    t_adv += t0.elapsed();
+                    let Some(actions) = actions else { break };
+                    decisions += 1;
+                    total_actions += actions.len() as u64;
+                    if sampled.len() < 240 && decisions % 11 == 0 {
+                        sampled.push(g.clone());
+                    }
+                    let me = g.priority;
+                    let mut best = (actions[0].clone(), i32::MIN);
+                    for a in &actions {
+                        let t = Instant::now();
+                        mtg_core::movegen::apply_action(&mut g, a);
+                        t_apply += t.elapsed();
+                        journal_ops += g.trail.len() as u64;
+                        applies += 1;
+                        let t = Instant::now();
+                        let v = mtg_search::evaluate(&g, me);
+                        t_eval += t.elapsed();
+                        let t = Instant::now();
+                        mtg_core::movegen::undo_action(&mut g);
+                        t_undo += t.elapsed();
+                        if v > best.1 {
+                            best = (a.clone(), v);
+                        }
+                    }
+                    mtg_core::movegen::apply_action(&mut g, &best.0);
+                    g.commit_frame();
+                }
+            }
+            let wall = wall.elapsed();
+            let pct = |d: Duration| d.as_secs_f64() * 100.0 / wall.as_secs_f64();
+            let per = |d: Duration, n: u64| if n == 0 { 0.0 } else { d.as_nanos() as f64 / n as f64 };
+            println!("== macro: {games} greedy games, {:.2}s wall ==", wall.as_secs_f64());
+            println!("decisions {decisions}  actions/decision {:.2}  applies {applies}  journal-ops/apply {:.1}",
+                total_actions as f64 / decisions.max(1) as f64,
+                journal_ops as f64 / applies.max(1) as f64);
+            println!("{:<28}{:>9}{:>13}", "phase", "% wall", "ns/call");
+            println!("{:<28}{:>8.1}%{:>13.0}", "advance_to_decision", pct(t_adv), per(t_adv, decisions));
+            println!("{:<28}{:>8.1}%{:>13.0}", "apply_action", pct(t_apply), per(t_apply, applies));
+            println!("{:<28}{:>8.1}%{:>13.0}", "evaluate (handcrafted)", pct(t_eval), per(t_eval, applies));
+            println!("{:<28}{:>8.1}%{:>13.0}", "undo_action", pct(t_undo), per(t_undo, applies));
+            let acc = t_adv + t_apply + t_eval + t_undo;
+            println!("{:<28}{:>8.1}%   (choose/commit/build)", "unaccounted", pct(wall - acc.min(wall)));
+
+            // Micro-benches over sampled, settled decision states.
+            println!("\n== micro: {} sampled decision states ==", sampled.len());
+            let bench = |name: &str, reps: u32, mut f: Box<dyn FnMut() + '_>| {
+                let t = Instant::now();
+                for _ in 0..reps {
+                    f();
+                }
+                let e = t.elapsed();
+                println!(
+                    "{:<28}{:>10.0} ns/state",
+                    name,
+                    e.as_nanos() as f64 / (reps as u64 * sampled.len().max(1) as u64) as f64
+                );
+            };
+            let ss: Vec<Game> = sampled.clone();
+            bench("legal_actions", 40, Box::new(|| {
+                for g in &ss {
+                    black_box(mtg_core::movegen::legal_actions(g, &c));
+                }
+            }));
+            let mut ss2 = sampled.clone();
+            bench("state_based_actions", 40, Box::new(|| {
+                for g in &mut ss2 {
+                    black_box(mtg_core::rules::state_based_actions(g));
+                }
+            }));
+            bench("evaluate (handcrafted)", 200, Box::new(|| {
+                for g in &ss {
+                    black_box(mtg_search::evaluate(g, PlayerId::P0));
+                }
+            }));
+            bench("learn::extract (35 feat)", 200, Box::new(|| {
+                for g in &ss {
+                    black_box(mtg_search::learn::extract(g, PlayerId::P0));
+                }
+            }));
+            bench("mana_options+can_pay hand", 40, Box::new(|| {
+                for g in &ss {
+                    let opts = mtg_core::movegen::mana_options(g, g.priority);
+                    let pool = g.players[g.priority.idx()].pool;
+                    for &o in g.hand(g.priority) {
+                        black_box(mtg_core::mana::ManaSolver::can_pay(
+                            &opts, &g.card(o).mana_cost, &pool));
+                    }
+                }
+            }));
+            let mut ss3 = sampled.clone();
+            bench("apply+undo first action", 40, Box::new(|| {
+                for g in &mut ss3 {
+                    let acts = mtg_core::movegen::legal_actions(g, &c);
+                    mtg_core::movegen::apply_action(g, &acts[0]);
+                    mtg_core::movegen::undo_action(g);
+                }
+            }));
+
+            // Search throughput on the same states.
+            let t = Instant::now();
+            let mut nodes = 0u64;
+            for g in sampled.iter_mut().take(12) {
+                let (_, _, st) = mtg_search::best_action(g, &c, g.priority, 3, 16);
+                nodes += st.nodes;
+            }
+            let e = t.elapsed();
+            println!("\n== search: best_action d3 on 12 states ==");
+            println!("{nodes} nodes in {:.2}s = {:.0}k nodes/s", e.as_secs_f64(),
+                nodes as f64 / e.as_secs_f64() / 1000.0);
+        }
+
         "bench" => {
             let mut g = demo_position(20);
             let c = ConstraintSet::new();
@@ -588,6 +735,7 @@ fn main() {
             println!("  exact-scan [budget]  where brute force stops working");
             println!("  train [games] [epochs]  fit a linear evaluator on self-play");
             println!("  watch [a] [b] [seed] [out]  play a game, emit an HTML replay viewer");
+            println!("  perf [games]    instrumented profile of the sim workload");
             println!("  undo-bench      undo journal vs state cloning");
             println!("  bench           make/unmake throughput");
         }

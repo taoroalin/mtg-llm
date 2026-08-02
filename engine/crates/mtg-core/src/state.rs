@@ -139,6 +139,9 @@ pub enum TrailOp {
     ZonePush { slot: u8 },
     /// Undo = re-insert `obj` at `idx`.
     ZoneRemove { slot: u8, idx: u32, obj: ObjId },
+    /// Undo = put the swapped-in tail element back at the tail and `obj` back
+    /// at `idx`. Only ever emitted for unordered zones.
+    ZoneSwapRemove { slot: u8, idx: u32, obj: ObjId },
     /// Undo = truncate the object arena. Objects are only ever appended.
     ObjCreate,
 }
@@ -493,6 +496,20 @@ impl Game {
             }
             TrailOp::ZoneRemove { slot, idx, obj } => {
                 self.zones[slot as usize].insert(idx as usize, obj);
+            }
+            TrailOp::ZoneSwapRemove { slot, idx, obj } => {
+                // Exact order restoration: the element that was swapped into
+                // `idx` returns to the tail it came from. (Its `pos` field was
+                // already restored by the preceding journaled Pos undo.)
+                let z = &mut self.zones[slot as usize];
+                let idx = idx as usize;
+                if idx == z.len() {
+                    z.push(obj);
+                } else {
+                    let moved = z[idx];
+                    z[idx] = obj;
+                    z.push(moved);
+                }
             }
             TrailOp::ObjCreate => {
                 let n = self.objects.len() - 1;
@@ -871,21 +888,36 @@ impl Game {
         let idx = self.objects.pos[obj.idx()] as usize;
         debug_assert_eq!(self.zones[slot].get(idx), Some(&obj), "pos desync");
 
-        self.trail.ops.push(TrailOp::ZoneRemove {
-            slot: slot as u8,
-            idx: idx as u32,
-            obj,
-        });
-        self.zones[slot].remove(idx);
-
-        // Every object after the hole shifted down by one. For ordered zones
-        // that changes their hash contribution; for unordered zones only `pos`
-        // needs fixing. `set_obj` handles both uniformly and skips the hash work
-        // when the field is not part of the signature.
-        let len = self.zones[slot].len();
-        for i in idx..len {
-            let moved = self.zones[slot][i];
-            self.set_obj(moved, ObjField::Pos, i as u32);
+        if kind.ordered() {
+            // Position is part of these zones' state (and hash), so the shift
+            // is real work that has to happen.
+            self.trail.ops.push(TrailOp::ZoneRemove {
+                slot: slot as u8,
+                idx: idx as u32,
+                obj,
+            });
+            self.zones[slot].remove(idx);
+            let len = self.zones[slot].len();
+            for i in idx..len {
+                let moved = self.zones[slot][i];
+                self.set_obj(moved, ObjField::Pos, i as u32);
+            }
+        } else {
+            // Unordered zones (battlefield, hand, exile): position carries no
+            // meaning and no hash weight, so removal is one swap and one `pos`
+            // fix-up. The shift path here journaled a pos-write for every
+            // object after the hole — a creature dying at the front of a
+            // 20-permanent battlefield cost ~20 journal entries for nothing.
+            self.trail.ops.push(TrailOp::ZoneSwapRemove {
+                slot: slot as u8,
+                idx: idx as u32,
+                obj,
+            });
+            self.zones[slot].swap_remove(idx);
+            if idx < self.zones[slot].len() {
+                let moved = self.zones[slot][idx];
+                self.set_obj(moved, ObjField::Pos, idx as u32);
+            }
         }
     }
 

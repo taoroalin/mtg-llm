@@ -283,6 +283,8 @@ pub fn state_based_actions(g: &mut Game) -> bool {
         }
 
         // Legend rule (CR 704.5j): a player controlling two or more legendary
+        // permanents — statically impossible when the pool holds none, so the
+        // scan is gated on the match profile.
         // permanents with the same name keeps one and the rest go to the
         // graveyard.
         //
@@ -292,6 +294,9 @@ pub fn state_based_actions(g: &mut Game) -> bool {
         // When they genuinely differ, this keeps the most recently seen one; see
         // the module docs for why that case is not yet a search branch.
         for p in [PlayerId::P0, PlayerId::P1] {
+            if !g.profile.has_legendary {
+                break;
+            }
             let legends: Vec<ObjId> = g
                 .permanents_of(p)
                 .filter(|&o| g.card(o).supertypes.has(crate::card::SuperTypes::LEGENDARY))
@@ -310,16 +315,25 @@ pub fn state_based_actions(g: &mut Game) -> bool {
             }
         }
 
-        // Auras and Equipment attached to something that is gone.
-        let orphaned: Vec<ObjId> = g
+        // Auras and Equipment attached to something that is gone. Gated: a pool
+        // with nothing that attaches cannot orphan anything. (`attached_to` is
+        // also reused as combat bookkeeping for blockers, but that is cleared
+        // at end of combat and never dangles across an SBA check... except
+        // mid-combat, where the attacker a blocker points at may have died —
+        // which is exactly why the blocking case is excluded below.)
+        let orphaned: Vec<ObjId> = if !g.profile.has_attachments {
+            Vec::new()
+        } else {
+            g
             .battlefield()
             .iter()
             .copied()
             .filter(|&o| {
                 let a = g.objects.attached_to[o.idx()];
-                a.is_some() && !g.on_battlefield(a)
+                a.is_some() && !g.on_battlefield(a) && !g.has_flag(o, ObjFlags::BLOCKING)
             })
-            .collect();
+            .collect()
+        };
         for o in orphaned {
             if g.card(o).types.has(TypeSet::ENCHANTMENT) {
                 move_to_graveyard(g, o); // Aura with nothing to enchant.
@@ -803,6 +817,19 @@ fn advance_step(g: &mut Game) {
     }
 }
 
+/// State-based actions after a step advance, but only for the steps whose
+/// turn-based actions can actually change SBA-relevant state. The combat damage
+/// arms run SBA themselves inside `begin_step`; untapping, upkeep, and the
+/// mains cannot kill anything or lose anyone the game. Draw can set the
+/// drew-from-empty flag and cleanup ends until-end-of-turn effects, so those
+/// two pay for the check.
+#[inline]
+fn sba_after_step(g: &mut Game) {
+    if matches!(g.step, Step::Draw | Step::Cleanup) {
+        state_based_actions(g);
+    }
+}
+
 /// Run the game forward until a player faces a genuine decision.
 ///
 /// This is the search's stepping function. Everything automatic — untapping,
@@ -826,6 +853,13 @@ pub fn advance_to_decision_actions(
     g: &mut Game,
     filter: &crate::constraint::ConstraintSet,
 ) -> Option<Vec<crate::movegen::Action>> {
+    // State-based actions run once on entry (the caller may hand us a dirty
+    // state) and then only after something actually mutates the board — a step
+    // advancing or the stack resolving (which runs them internally). They used
+    // to run at the top of every loop iteration, which meant ~30 no-op fixpoint
+    // scans per decision just to shepherd auto-passes through empty priority
+    // windows; that alone was a measurable slice of total simulation time.
+    state_based_actions(g);
     let mut guard = 0u32;
     loop {
         guard += 1;
@@ -834,22 +868,26 @@ pub fn advance_to_decision_actions(
             "turn machine failed to make progress — a step is not advancing"
         );
 
-        state_based_actions(g);
         if g.is_game_over() {
             return None;
         }
 
-        // A player with several distinguishable triggers waiting chooses the
-        // order they go on the stack (CR 603.3b) before anything moves.
-        if player_ordering_triggers(g).is_some() {
-            return Some(crate::movegen::legal_actions(g, filter));
-        }
+        // Trigger machinery only exists when something in the pool can trigger;
+        // custom behaviors are the sole source of pending triggers.
+        if g.profile.has_custom_behavior {
+            // A player with several distinguishable triggers waiting chooses
+            // the order they go on the stack (CR 603.3b) before anything moves.
+            if player_ordering_triggers(g).is_some() {
+                return Some(crate::movegen::legal_actions(g, filter));
+            }
 
-        // Triggered abilities go on the stack immediately before a player would
-        // receive priority (CR 603.3). Re-loop afterwards so state-based actions
-        // run again and any trigger that triggered off *those* is caught too.
-        if put_triggers_on_stack(g) {
-            continue;
+            // Triggered abilities go on the stack immediately before a player
+            // would receive priority (CR 603.3). Re-loop afterwards so
+            // state-based actions run again and any trigger that triggered off
+            // *those* is caught too.
+            if put_triggers_on_stack(g) {
+                continue;
+            }
         }
 
         // Cleanup normally skips priority, but a required discard is a genuine
@@ -860,19 +898,49 @@ pub fn advance_to_decision_actions(
 
         if g.step.skips_priority() {
             advance_step(g);
+            sba_after_step(g);
             continue;
         }
+
 
         // Two consecutive passes resolve the stack, or move to the next step
         // when it is empty (CR 117.4).
         if g.consecutive_passes >= 2 {
             if g.stack().is_empty() {
                 advance_step(g);
+                sba_after_step(g);
             } else {
+                // resolve_top runs state-based actions itself.
                 resolve_top(g);
             }
             continue;
         }
+
+        // The specialization this engine was designed around, finally wired in:
+        // when the card pool provably cannot act at instant speed, a priority
+        // window is only meaningful in the handful of places a sorcery-speed
+        // player can act at all. Everywhere else, pass without paying for move
+        // generation to discover that "pass" was the only action. Ordering
+        // choices and the cleanup discard were already handled above,
+        // and this sits after the two-passes check so the passes it generates
+        // actually resolve the stack and advance steps. (Placed before that
+        // check, the passes ping-ponged forever and overflowed the counter —
+        // caught immediately by the debug-build overflow check in the
+        // randomized playout tests.)
+        if g.profile.can_collapse_priority() {
+            let p = g.priority;
+            let has_window = (g.step.is_main() && p == g.active && g.stack().is_empty())
+                || (g.step == Step::DeclareAttackers && p == g.active && !g.attackers_declared)
+                || (g.step == Step::DeclareBlockers
+                    && p == g.active.opponent()
+                    && !g.blockers_declared);
+            if !has_window {
+                g.set_passes(g.consecutive_passes + 1);
+                g.set_priority(p.opponent());
+                continue;
+            }
+        }
+
 
         // If the player with priority has no meaningful choice, pass for them.
         // This is the single largest node reduction in the engine: most priority

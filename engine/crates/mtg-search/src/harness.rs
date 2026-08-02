@@ -88,6 +88,24 @@ pub fn choose_action(
     model: Option<&crate::learn::LinearModel>,
 ) -> (Action, u64) {
     let actions = legal_actions(g, c);
+    choose_action_from(g, c, p, me, rng, model, actions)
+}
+
+/// [`choose_action`] with a pre-generated action list.
+///
+/// The turn machine already built the legal actions to find the decision point;
+/// regenerating them inside the policy doubled move generation on the two
+/// hottest paths in the engine (match play and training-data rollouts).
+#[allow(clippy::too_many_arguments)]
+pub fn choose_action_from(
+    g: &mut Game,
+    c: &ConstraintSet,
+    p: Policy,
+    me: PlayerId,
+    rng: &mut Rng,
+    model: Option<&crate::learn::LinearModel>,
+    actions: Vec<Action>,
+) -> (Action, u64) {
     match p {
         Policy::Random => (actions[rng.below(actions.len())].clone(), 0),
         Policy::Greedy => (one_ply_best(g, &actions, |g| crate::evaluate(g, me)), 0),
@@ -109,7 +127,7 @@ pub fn choose_action(
             if rng.below(100) < epsilon as usize {
                 (actions[rng.below(actions.len())].clone(), 0)
             } else {
-                choose_action(g, c, Policy::Greedy, me, rng, model)
+                choose_action_from(g, c, Policy::Greedy, me, rng, model, actions)
             }
         }
     }
@@ -207,14 +225,14 @@ pub fn play_game(
 ) -> Result<(Option<PlayerId>, u64), ()> {
     let mut decisions = 0;
     let mut nodes = 0u64;
-    while rules::advance_to_decision(g, c) {
+    while let Some(actions) = rules::advance_to_decision_actions(g, c) {
         decisions += 1;
         if decisions > max_decisions {
             return Err(());
         }
         let me = g.priority;
         let policy = if me == PlayerId::P0 { policy_a } else { policy_b };
-        let (action, n) = choose_action(g, c, policy, me, rng, model);
+        let (action, n) = choose_action_from(g, c, policy, me, rng, model, actions);
         nodes += n;
         apply_action(g, &action);
         g.commit_frame();

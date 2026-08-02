@@ -321,11 +321,18 @@ impl CardDb {
             if c.types.has(TypeSet::PLANESWALKER) {
                 p.has_planeswalkers = true;
             }
+            if c.supertypes.has(crate::card::SuperTypes::LEGENDARY) {
+                p.has_legendary = true;
+            }
+            if c.types.has(TypeSet::ENCHANTMENT) {
+                p.has_attachments = true;
+            }
             if !c.behavior.is_none() {
                 // Any bespoke behavior is assumed to be able to do anything
                 // until it declares otherwise; conservative by construction, so
                 // specialization can never make the engine wrong.
                 p.has_custom_behavior = true;
+                p.has_attachments = true;
             }
         }
         p
@@ -347,6 +354,12 @@ pub struct MatchProfile {
     pub has_evasion: bool,
     pub has_planeswalkers: bool,
     pub has_custom_behavior: bool,
+    /// Any legendary card in the pool. Off → the legend-rule scan in
+    /// state-based actions is provably dead work.
+    pub has_legendary: bool,
+    /// Anything in the pool that attaches (auras, equipment). Off → the
+    /// orphaned-attachment scan is provably dead work.
+    pub has_attachments: bool,
 }
 
 impl MatchProfile {
@@ -355,7 +368,10 @@ impl MatchProfile {
     /// check removes the large majority of nodes in a starter-deck matchup and
     /// is what makes full-game solving tractable there.
     pub fn can_collapse_priority(&self) -> bool {
-        !self.has_instant_speed
+        // Custom behaviors are included conservatively: none today grants an
+        // instant-speed action, but the flag is cheap insurance against one
+        // that does.
+        !self.has_instant_speed && !self.has_custom_behavior
     }
 
     /// The combat damage step can be a single pass when no first/double strike
