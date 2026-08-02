@@ -1,4 +1,7 @@
-assets
+# Anchored: an unanchored `assets` also matched engine/crates/mtg-cli/assets,
+# which silently kept the replay viewer's HTML out of the repo and left the
+# crate unable to compile.
+/assets
 __pycache__
 .env
 logs

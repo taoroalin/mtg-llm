@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG replay</title>
+<style>
+  :root {
+    --bg: #14161a;
+    --panel: #1c1f26;
+    --line: #2c313b;
+    --text: #e6e8ec;
+    --muted: #9aa3b2;
+    --accent: #d8a657;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  header .grow { flex: 1 1 auto; min-width: 0; }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .meta { color: var(--muted); font-size: 12px; }
+  button {
+    background: #262b34;
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 5px 11px;
+    cursor: pointer;
+    font: inherit;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; }
+  input[type=range] { width: min(340px, 40vw); accent-color: var(--accent); }
+
+  main { padding: 12px 16px 40px; display: grid; gap: 10px; }
+  .action {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+    padding: 8px 12px;
+  }
+  .player {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .player.priority { border-color: var(--accent); }
+  .playerhead {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: baseline;
+    margin-bottom: 8px;
+  }
+  .playerhead .name { font-weight: 600; }
+  .life { font-size: 20px; font-weight: 700; color: var(--accent); }
+  .zonelabel {
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    margin: 6px 0 3px;
+  }
+  .zone { display: flex; flex-wrap: wrap; gap: 5px; min-height: 96px; }
+  .zone.empty::after { content: "—"; color: var(--muted); }
+
+  .card {
+    width: 68px;
+    height: 95px;
+    border-radius: 5px;
+    border: 1px solid #000;
+    padding: 3px;
+    font-size: 9px;
+    line-height: 1.15;
+    position: relative;
+    overflow: hidden;
+    background-size: cover;
+    background-position: center;
+    /* Colour identity drives the frame, matching what `card_json` sends. */
+    background-color: var(--frame, #4a4f5a);
+  }
+  .card.tapped { transform: rotate(9deg); }
+  .card.sick { opacity: .72; }
+  .card.attacking { outline: 2px solid #e05b4b; }
+  .card.blocking { outline: 2px solid #5b8fe0; }
+  .card .nm {
+    background: rgba(0, 0, 0, .62);
+    border-radius: 3px;
+    padding: 1px 3px;
+    display: block;
+  }
+  .card .pt {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    background: rgba(0, 0, 0, .78);
+    border-radius: 3px;
+    padding: 0 3px;
+    font-weight: 700;
+  }
+  .card .dmg { color: #ff8a7a; }
+  .stack { display: flex; flex-wrap: wrap; gap: 6px; }
+  .stackitem {
+    background: #262b34;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 3px 8px;
+  }
+  kbd {
+    background: #262b34;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0 4px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="grow">
+    <h1 id="title">MTG replay</h1>
+    <div class="meta" id="subtitle"></div>
+  </div>
+  <button id="first" title="First frame">⏮</button>
+  <button id="prev" title="Previous frame">‹</button>
+  <button id="play" title="Play/pause">▶</button>
+  <button id="next" title="Next frame">›</button>
+  <button id="last" title="Last frame">⏭</button>
+  <input type="range" id="scrub" min="0" value="0">
+  <span class="meta" id="counter"></span>
+</header>
+
+<main>
+  <div class="action" id="action"></div>
+  <div id="p1"></div>
+  <div class="player" id="stackpanel" hidden>
+    <div class="zonelabel">Stack</div>
+    <div class="stack" id="stack"></div>
+  </div>
+  <div id="p0"></div>
+  <div class="meta">
+    <kbd>←</kbd> <kbd>→</kbd> step · <kbd>space</kbd> play/pause · <kbd>home</kbd> <kbd>end</kbd> jump.
+    Card art is fetched from Scryfall by name and cached in this browser.
+  </div>
+</main>
+
+<script>
+const GAME = /*__GAME_DATA__*/;
+
+const FRAME_COLORS = {
+  W: '#d9d2bd', U: '#3a6ea8', B: '#37333a', R: '#a8402f', G: '#2f6b45',
+  '': '#5a5f6a',
+};
+
+function frameColor(ci) {
+  if (!ci) return FRAME_COLORS[''];
+  if (ci.length === 1) return FRAME_COLORS[ci] || FRAME_COLORS[''];
+  return '#a08a3c'; // multicolour
+}
+
+// ---------------------------------------------------------------------------
+// Card art
+//
+// This file is opened straight off disk with no server behind it, so art comes
+// from Scryfall directly. Results are cached in localStorage and every distinct
+// name is only ever requested once per browser, which keeps a 300-frame replay
+// down to a few dozen requests no matter how many times a card is rendered.
+// ---------------------------------------------------------------------------
+const ART_KEY = 'mtg-replay-art-v1';
+const art = JSON.parse(localStorage.getItem(ART_KEY) || '{}');
+const pending = new Set();
+let saveQueued = false;
+
+function saveArt() {
+  if (saveQueued) return;
+  saveQueued = true;
+  setTimeout(() => {
+    saveQueued = false;
+    try { localStorage.setItem(ART_KEY, JSON.stringify(art)); } catch (e) { /* quota */ }
+  }, 500);
+}
+
+function requestArt(name) {
+  if (name in art || pending.has(name)) return;
+  pending.add(name);
+  const front = name.split('//')[0].trim();
+  fetch(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(front)}`)
+    .then(response => (response.ok ? response.json() : null))
+    .then(card => {
+      const uris = card && (card.image_uris || (card.card_faces || [])[0]?.image_uris);
+      // A null entry is cached too: a name the engine made up is not going to
+      // start existing, and retrying it every frame would hammer Scryfall.
+      art[name] = uris ? uris.small : null;
+      saveArt();
+      render();
+    })
+    .catch(() => { art[name] = null; })
+    .finally(() => pending.delete(name));
+}
+
+function cardEl(card) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  for (const flag of ['tapped', 'attacking', 'blocking', 'sick']) {
+    if (card[flag]) el.classList.add(flag);
+  }
+  el.style.setProperty('--frame', frameColor(card.ci || ''));
+  el.title = `${card.name}${card.cost ? ' ' + card.cost : ''}`;
+
+  requestArt(card.name);
+  const image = art[card.name];
+  if (image) {
+    el.style.backgroundImage = `url(${image})`;
+  } else {
+    const name = document.createElement('span');
+    name.className = 'nm';
+    name.textContent = card.name;
+    el.appendChild(name);
+  }
+
+  if (card.kind === 'creature') {
+    const pt = document.createElement('span');
+    pt.className = 'pt';
+    pt.textContent = `${card.p}/${card.t}`;
+    if (card.dmg) {
+      const dmg = document.createElement('span');
+      dmg.className = 'dmg';
+      dmg.textContent = ` -${card.dmg}`;
+      pt.appendChild(dmg);
+    }
+    el.appendChild(pt);
+  }
+  return el;
+}
+
+function zone(parent, label, cards) {
+  const heading = document.createElement('div');
+  heading.className = 'zonelabel';
+  heading.textContent = `${label} (${cards.length})`;
+  parent.appendChild(heading);
+
+  const row = document.createElement('div');
+  row.className = 'zone' + (cards.length ? '' : ' empty');
+  for (const card of cards) row.appendChild(cardEl(card));
+  parent.appendChild(row);
+}
+
+function playerEl(frame, index) {
+  const player = frame.players[index];
+  const el = document.createElement('div');
+  el.className = 'player' + (frame.priority === index ? ' priority' : '');
+
+  const head = document.createElement('div');
+  head.className = 'playerhead';
+  const deck = (GAME.meta.decks || [])[index] || `P${index}`;
+  const policy = (GAME.meta.policies || [])[index] || '';
+  head.innerHTML =
+    `<span class="name">P${index} — ${deck}</span>` +
+    `<span class="life">${player.life}</span>` +
+    `<span class="meta">library ${player.library} · graveyard ${player.graveyard.length}` +
+    (frame.active === index ? ' · active' : '') +
+    (policy ? ` · ${policy}` : '') +
+    `</span>`;
+  el.appendChild(head);
+
+  zone(el, 'Battlefield', player.battlefield);
+  zone(el, 'Hand', player.hand);
+  return el;
+}
+
+// ---------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------
+let index = 0;
+let timer = null;
+
+const nodes = {
+  title: document.getElementById('title'),
+  subtitle: document.getElementById('subtitle'),
+  action: document.getElementById('action'),
+  counter: document.getElementById('counter'),
+  scrub: document.getElementById('scrub'),
+  play: document.getElementById('play'),
+  stackPanel: document.getElementById('stackpanel'),
+  stack: document.getElementById('stack'),
+  p0: document.getElementById('p0'),
+  p1: document.getElementById('p1'),
+};
+
+function render() {
+  const frame = GAME.frames[index];
+  nodes.action.textContent =
+    `Turn ${frame.turn} · ${frame.step} · ${frame.action}`;
+  nodes.counter.textContent = `${index + 1} / ${GAME.frames.length}`;
+  nodes.scrub.value = String(index);
+
+  // P1 is drawn above P0 so the board reads like a table seen from P0's side.
+  nodes.p1.replaceChildren(playerEl(frame, 1));
+  nodes.p0.replaceChildren(playerEl(frame, 0));
+
+  nodes.stackPanel.hidden = frame.stack.length === 0;
+  nodes.stack.replaceChildren(
+    ...frame.stack.map(item => {
+      const el = document.createElement('span');
+      el.className = 'stackitem';
+      el.textContent = `P${item.controller}: ${item.name}${item.ability ? ' (ability)' : ''}`;
+      return el;
+    }),
+  );
+}
+
+function go(to) {
+  index = Math.max(0, Math.min(GAME.frames.length - 1, to));
+  if (index === GAME.frames.length - 1) stop();
+  render();
+}
+
+function stop() {
+  if (timer) clearInterval(timer);
+  timer = null;
+  nodes.play.textContent = '▶';
+}
+
+function toggle() {
+  if (timer) return stop();
+  if (index === GAME.frames.length - 1) index = 0;
+  nodes.play.textContent = '⏸';
+  timer = setInterval(() => go(index + 1), 700);
+}
+
+document.getElementById('first').onclick = () => { stop(); go(0); };
+document.getElementById('prev').onclick = () => { stop(); go(index - 1); };
+document.getElementById('next').onclick = () => { stop(); go(index + 1); };
+document.getElementById('last').onclick = () => { stop(); go(GAME.frames.length - 1); };
+nodes.play.onclick = toggle;
+nodes.scrub.oninput = event => { stop(); go(Number(event.target.value)); };
+
+document.addEventListener('keydown', event => {
+  const keys = {
+    ArrowLeft: () => { stop(); go(index - 1); },
+    ArrowRight: () => { stop(); go(index + 1); },
+    Home: () => { stop(); go(0); },
+    End: () => { stop(); go(GAME.frames.length - 1); },
+    ' ': toggle,
+  };
+  if (keys[event.key]) { event.preventDefault(); keys[event.key](); }
+});
+
+nodes.title.textContent = (GAME.meta.decks || ['P0', 'P1']).join(' vs ');
+nodes.subtitle.textContent = GAME.meta.result || '';
+nodes.scrub.max = String(GAME.frames.length - 1);
+render();
+</script>
+</body>
+</html>
