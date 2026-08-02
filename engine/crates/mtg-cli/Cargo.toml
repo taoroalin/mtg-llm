@@ -7,7 +7,13 @@ edition.workspace = true
 name = "mtg"
 path = "src/main.rs"
 
+[features]
+# Off by default: pprof installs a SIGPROF handler and pulls in inferno, and
+# neither belongs in a build whose point is throughput.
+profiling = ["dep:pprof"]
+
 [dependencies]
 mtg-core = { workspace = true }
 mtg-cards = { path = "../mtg-cards" }
 mtg-search = { path = "../mtg-search" }
+pprof = { version = "0.15", features = ["flamegraph"], optional = true }

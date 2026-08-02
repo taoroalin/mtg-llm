@@ -28,6 +28,17 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 
+# A release build a sampling profiler can actually read. Same codegen settings
+# as `release`, so what it measures is what ships — except `panic = "unwind"`,
+# because the unwind tables `abort` strips are exactly what the profiler walks
+# to build a stack. Expect inlined frames to be attributed to their caller;
+# that is a property of the optimized build, not of the profiler.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
+panic = "unwind"
+
 # Property tests (apply/undo hash equality) need debug assertions AND speed:
 # running them at opt-level 0 makes the fuzz corpus too small to be meaningful.
 [profile.test]

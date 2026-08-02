@@ -722,6 +722,149 @@ fn main() {
             g.assert_hash_consistent();
         }
 
+        // Sampling profile of the real workload, emitted as a flamegraph.
+        //
+        // `perf` (the subcommand above) answers "how much time is in the four
+        // phases I thought to instrument". This answers "where is the time",
+        // including in the functions nobody thought to wrap in an `Instant`.
+        // The two are complementary and they cross-check each other.
+        //
+        // The container has no `perf(1)`, so the sampling happens in-process:
+        // pprof installs a SIGPROF handler and walks the stack on each tick.
+        #[cfg(feature = "profiling")]
+        "flame" => {
+            let workload = args.get(1).cloned().unwrap_or_else(|| "all".into());
+            let scale: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(60);
+            let out = args.get(3).cloned().unwrap_or_else(|| "flame.svg".into());
+            // `best_action_eval` builds a transposition table per call, so the
+            // table size is a per-decision cost, not a one-off. Exposed as a
+            // knob because that is the cheapest way to see how much it costs.
+            let tt_mb: usize = std::env::var("MTG_TT_MB")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+
+            let mut c = ConstraintSet::new();
+            c.max_block_assignments = 64;
+            c.max_attack_assignments = 64;
+            let model = std::fs::read_to_string("data/model.txt")
+                .ok()
+                .and_then(|t| mtg_search::learn::LinearModel::load_from_str(&t).ok());
+
+            // 999Hz rather than a round 1000: a sampling rate that shares a
+            // factor with a periodic workload aliases onto the same phase of
+            // the loop every time and reports a distorted profile.
+            let guard = pprof::ProfilerGuardBuilder::default()
+                .frequency(999)
+                // libc is deliberately NOT blocklisted. The usual advice is to
+                // exclude it, but the allocator is 22% of the rollout profile —
+                // hiding those frames does not remove the cost, it just
+                // reattributes it to whichever engine function called malloc.
+                .blocklist(&["vdso"])
+                .build()
+                .expect("cannot start the profiler");
+
+            let pairings = [
+                ("green-stompy", "red-beats"),
+                ("green-stompy", "red-burn"),
+                ("red-beats", "red-burn"),
+            ];
+            let start = std::time::Instant::now();
+            let mut games = 0u32;
+            let mut nodes = 0u64;
+
+            if workload == "rollout" || workload == "all" {
+                // The training-data path: greedy self-play, evaluator-bound.
+                for i in 0..scale {
+                    let (a, b) = pairings[(i % 3) as usize];
+                    let mut g = matchup(a, b, 0xF1A0 + i as u64, 60, 20, 7, i % 2 == 0);
+                    let mut rng = mtg_search::harness::Rng(0xF1A0 + i as u64 | 1);
+                    if let Ok((_, n)) = mtg_search::harness::play_game(
+                        &mut g,
+                        &c,
+                        mtg_search::Policy::Greedy,
+                        mtg_search::Policy::Greedy,
+                        &mut rng,
+                        4000,
+                        model.as_ref(),
+                    ) {
+                        nodes += n;
+                    }
+                    games += 1;
+                }
+            }
+
+            if workload == "search" || workload == "all" {
+                // The move-selection path: alpha-beta, movegen- and TT-bound.
+                // A tenth of the rollout count because each game costs ~50x.
+                for i in 0..(scale / 10).max(2) {
+                    let (a, b) = pairings[(i % 3) as usize];
+                    let mut g = matchup(a, b, 0xB1A0 + i as u64, 60, 20, 7, i % 2 == 0);
+                    let mut rng = mtg_search::harness::Rng(0xB1A0 + i as u64 | 1);
+                    if let Ok((_, n)) = mtg_search::harness::play_game(
+                        &mut g,
+                        &c,
+                        mtg_search::Policy::Search { depth: 3, tt_mb },
+                        mtg_search::Policy::Search { depth: 3, tt_mb },
+                        &mut rng,
+                        4000,
+                        model.as_ref(),
+                    ) {
+                        nodes += n;
+                    }
+                    games += 1;
+                }
+            }
+
+            let elapsed = start.elapsed();
+            let report = guard.report().build().expect("cannot build the report");
+            drop(guard);
+
+            println!(
+                "workload {workload} (tt {tt_mb}MB): {games} games, {nodes} nodes, {:.2}s = {:.0}k nodes/s",
+                elapsed.as_secs_f64(),
+                nodes as f64 / elapsed.as_secs_f64() / 1000.0
+            );
+
+            match std::fs::File::create(&out) {
+                Ok(file) => {
+                    report.flamegraph(file).expect("cannot write the flamegraph");
+                    println!("flamegraph written to {out}");
+                }
+                Err(e) => eprintln!("cannot write {out}: {e}"),
+            }
+
+            // Folded stacks alongside the SVG: it is the format every other
+            // flamegraph tool reads, and it is greppable when the SVG is not
+            // (in CI, in a diff, from a machine with no browser).
+            let folded_path = format!("{out}.folded");
+            let mut folded: Vec<(String, isize)> = report
+                .data
+                .iter()
+                .map(|(frames, count)| {
+                    let mut stack: Vec<String> = frames
+                        .frames
+                        .iter()
+                        .rev()
+                        .flat_map(|level| level.iter().map(|s| s.to_string()))
+                        .collect();
+                    stack.dedup();
+                    (stack.join(";"), *count as isize)
+                })
+                .collect();
+            folded.sort_by(|a, b| b.1.cmp(&a.1));
+            let text: String = folded
+                .iter()
+                .map(|(stack, count)| format!("{stack} {count}\n"))
+                .collect();
+            if let Err(e) = std::fs::write(&folded_path, text) {
+                eprintln!("cannot write {folded_path}: {e}");
+            } else {
+                let total: isize = folded.iter().map(|(_, n)| n).sum();
+                println!("{total} samples, {} distinct stacks -> {folded_path}", folded.len());
+            }
+        }
+
         _ => {
             println!("mtg — Magic search engine\n");
             println!("  import <file>   import a card file, report coverage");
@@ -736,6 +879,8 @@ fn main() {
             println!("  train [games] [epochs]  fit a linear evaluator on self-play");
             println!("  watch [a] [b] [seed] [out]  play a game, emit an HTML replay viewer");
             println!("  perf [games]    instrumented profile of the sim workload");
+            println!("  flame [rollout|search|all] [scale] [out]  sampling profile -> flamegraph SVG");
+            println!("                  (needs --features profiling --profile profiling)");
             println!("  undo-bench      undo journal vs state cloning");
             println!("  bench           make/unmake throughput");
         }
