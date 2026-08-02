@@ -55,6 +55,8 @@ pub const FEATURE_NAMES: &[&str] = &[
     "stack_size",
     "is_my_turn",
     "turn",
+    "unblocked_power_me",
+    "unblocked_power_opp",
 ];
 
 pub const NUM_FEATURES: usize = FEATURE_NAMES.len();
@@ -161,6 +163,23 @@ pub fn extract(g: &Game, me: PlayerId) -> Vec<f32> {
     f.push(if g.active == me { 1.0 } else { 0.0 });
     f.push(g.turn as f32 / 20.0);
 
+    // Declared, unblocked attackers: the combat damage about to happen. The
+    // handcrafted evaluator was blind to this and it made one-ply play
+    // combat-free; the learner gets the same signal so it can weight it itself.
+    for p in [me, opp] {
+        let unblocked: i32 = g
+            .battlefield()
+            .iter()
+            .filter(|&&o| {
+                g.controller(o) == p
+                    && g.has_flag(o, ObjFlags::ATTACKING)
+                    && !g.has_flag(o, ObjFlags::WAS_BLOCKED)
+            })
+            .map(|&o| rules::derived_pt(g, o).0.max(0) as i32)
+            .sum();
+        f.push(unblocked as f32 / 8.0);
+    }
+
     debug_assert_eq!(
         f.len(),
         NUM_FEATURES,
@@ -252,70 +271,105 @@ pub struct Sample {
     pub game: u32,
 }
 
-/// Generate labelled training positions by self-play.
+/// Generate labelled training positions from diverse, deterministic rollouts.
 ///
-/// Every sampled position is labelled with the game's eventual result, from
-/// P0's perspective. That is the standard target for a value function: not "is
-/// this position pretty" but "does the player to move go on to win".
+/// The previous sampler was broken at the data level, in two ways that a bare
+/// accuracy number hid completely. First, deterministic self-play in a matchup
+/// one side dominates produced a corpus with a single label, and the model
+/// "achieved" 100% accuracy by predicting the constant. Second, the fix of
+/// injecting 35% random actions *throughout* the game meant the label measured
+/// the exploration noise, not the position — features cannot predict a coin
+/// flip, and the model duly failed to beat the baseline on held-out games.
 ///
-/// Draws and unfinished games are discarded rather than labelled 0.5. A model
-/// fitted on invented intermediate labels learns the invention.
-pub fn generate_samples(
+/// This sampler separates the two concerns that were conflated:
+///
+/// - **Diversity comes from the prefix.** Each game starts with a random-length
+///   run (0..=`max_prefix`) of uniformly random actions, scattering the games
+///   across genuinely different regions of the state space.
+/// - **The label comes from a deterministic continuation.** From the sampled
+///   position onward, both sides play plain greedy. The label is therefore a
+///   deterministic function of the position — "who wins from here under
+///   consistent play" — which is exactly the thing a value function is supposed
+///   to predict, and is learnable in principle.
+///
+/// One position is recorded per game (the state where the prefix ended), as
+/// **two** mirrored samples: features from P0's perspective labelled "P0 won",
+/// and features from P1's perspective with the flipped label. The mirror doubles
+/// the data and teaches the perspective-symmetry directly. Both halves share a
+/// game id so the splitter can never put one twin in train and the other in
+/// test, which would be leakage of the purest kind.
+///
+/// Games that end during the prefix, exceed `max_decisions`, or draw are
+/// discarded: there is no honest label to give them.
+pub fn generate_diverse_samples(
     mut make_game: impl FnMut(u64) -> Game,
     c: &mtg_core::constraint::ConstraintSet,
-    policy: crate::harness::Policy,
     games: u32,
+    max_prefix: u32,
     seed: u64,
     max_decisions: u32,
 ) -> Vec<Sample> {
     let mut out = Vec::new();
     let mut rng = crate::harness::Rng(seed | 1);
-    let mut wins = 0usize;
-    let mut losses = 0usize;
 
     for i in 0..games {
         let mut g = make_game(seed.wrapping_add(i as u64).wrapping_mul(0x9E37_79B9));
-        let mut positions: Vec<Vec<f32>> = Vec::new();
-        let mut decisions = 0u32;
+        let prefix = rng.below(max_prefix as usize + 1) as u32;
 
+        // Random phase: diversity only, nothing recorded.
+        let mut ended_early = false;
+        for _ in 0..prefix {
+            if !mtg_core::rules::advance_to_decision(&mut g, c) {
+                ended_early = true;
+                break;
+            }
+            let me = g.priority;
+            let (a, _) =
+                crate::harness::choose_action(&mut g, c, crate::harness::Policy::Random, me, &mut rng, None);
+            mtg_core::movegen::apply_action(&mut g, &a);
+            g.commit_frame();
+        }
+        if ended_early || g.is_game_over() {
+            continue;
+        }
+
+        // The sampled position.
+        let f_p0 = extract(&g, PlayerId::P0);
+        let f_p1 = extract(&g, PlayerId::P1);
+
+        // Deterministic greedy continuation: the label source.
+        let mut decisions = 0u32;
         while mtg_core::rules::advance_to_decision(&mut g, c) {
             decisions += 1;
             if decisions > max_decisions {
                 break;
             }
-            positions.push(extract(&g, PlayerId::P0));
             let me = g.priority;
-            let action = crate::harness::choose_action(&mut g, c, policy, me, &mut rng);
-            mtg_core::movegen::apply_action(&mut g, &action);
+            let (a, _) =
+                crate::harness::choose_action(&mut g, c, crate::harness::Policy::Greedy, me, &mut rng, None);
+            mtg_core::movegen::apply_action(&mut g, &a);
             g.commit_frame();
         }
         if !g.is_game_over() {
-            continue; // Unfinished: no label to give it.
+            continue;
         }
-        let label = match g.winner() {
-            Some(PlayerId::P0) => {
-                wins += 1;
-                1.0
-            }
-            Some(_) => {
-                losses += 1;
-                0.0
-            }
-            None => continue, // Draw: skip rather than invent a target.
+        let p0_won = match g.winner() {
+            Some(PlayerId::P0) => 1.0,
+            Some(_) => 0.0,
+            None => continue,
         };
-        for features in positions {
-            out.push(Sample {
-                features,
-                label,
-                game: i,
-            });
-        }
+
+        out.push(Sample {
+            features: f_p0,
+            label: p0_won,
+            game: i,
+        });
+        out.push(Sample {
+            features: f_p1,
+            label: 1.0 - p0_won,
+            game: i,
+        });
     }
-    debug_assert!(
-        wins == 0 || losses == 0 || out.len() > 10,
-        "sample generation produced too little data to be useful"
-    );
-    let _ = (wins, losses);
     out
 }
 
@@ -333,9 +387,8 @@ pub fn label_balance(samples: &[Sample]) -> f64 {
 
 /// Whether a fitted model actually beat predicting the majority class.
 ///
-/// Reported so a degenerate corpus cannot masquerade as a perfect model. This
-/// is exactly the trap a bare accuracy number sets: 100% accuracy against a
-/// 100% baseline is a constant predictor, not a good one.
+/// Reported so a degenerate corpus cannot masquerade as a perfect model — 100%
+/// accuracy against a 100% baseline is a constant predictor, not a good one.
 pub fn beats_baseline(m: &Metrics) -> bool {
     m.accuracy > m.baseline + 0.01
 }
@@ -532,6 +585,59 @@ mod tests {
         let g = tiny_game();
         let m = LinearModel::default();
         assert_eq!(m.evaluate(&g, PlayerId::P0), 0);
+    }
+
+    /// The mirror pair from one position must be perfectly antisymmetric in
+    /// label, share a game id (so the splitter cannot separate them), and the
+    /// corpus must contain both labels — the degeneracies that broke the first
+    /// two training runs.
+    #[test]
+    fn diverse_sampler_produces_balanced_mirrored_pairs() {
+        use mtg_core::card::{CardData, CardDb};
+        use mtg_core::effect::BehaviorRegistry;
+        use mtg_core::ids::{ZoneKey, ZoneKind};
+        use mtg_core::mana::Color;
+
+        let mut db = CardDb::new();
+        let forest = db.add(CardData::basic_land("Forest", Color::Green));
+        let bear = db.add(CardData::creature("Bear", "{1}{G}", 2, 2).verified());
+        let db = Arc::new(db);
+        let reg: Arc<BehaviorRegistry> = Arc::new(BehaviorRegistry::new());
+
+        let c = mtg_core::constraint::ConstraintSet::new();
+        let samples = generate_diverse_samples(
+            |seed| {
+                let mut g = Game::new(db.clone(), reg.clone());
+                for p in [PlayerId::P0, PlayerId::P1] {
+                    for i in 0..14u64 {
+                        let card = if (seed + i) % 2 == 0 { forest } else { bear };
+                        g.create_object(card, p, ZoneKey::new(ZoneKind::Library, p), false);
+                    }
+                    for _ in 0..5 {
+                        mtg_core::rules::draw_card(&mut g, p);
+                    }
+                    g.set_life(p, 8);
+                }
+                g
+            },
+            &c,
+            60,
+            10,
+            0x1234,
+            600,
+        );
+        assert!(samples.len() >= 20, "sampler produced almost nothing: {}", samples.len());
+        assert_eq!(samples.len() % 2, 0, "samples must come in mirror pairs");
+        for pair in samples.chunks(2) {
+            assert_eq!(pair[0].game, pair[1].game, "twins must share a game id");
+            assert!(
+                (pair[0].label + pair[1].label - 1.0).abs() < 1e-6,
+                "mirror labels must sum to 1"
+            );
+        }
+        let b = label_balance(&samples);
+        // Mirroring makes the corpus exactly balanced by construction.
+        assert!((b - 0.5).abs() < 1e-6, "mirrored corpus must be balanced, got {b}");
     }
 
     /// A model score must never be mistaken for a proven result.

@@ -33,6 +33,8 @@ use mtg_core::movegen::{apply_action, legal_actions, undo_action, Action};
 use mtg_core::rules;
 use mtg_core::state::Game;
 use std::collections::HashSet;
+#[allow(unused_imports)]
+use std::collections::HashMap;
 
 pub type Score = i32;
 
@@ -253,6 +255,25 @@ pub fn evaluate(g: &Game, me: PlayerId) -> Score {
                 .filter(|&o| g.card(o).is_mana_source())
                 .count() as Score
             * 70;
+
+        // Imminent combat damage: a declared, unblocked attacker will connect
+        // unless something changes. Without this term a one-ply policy is blind
+        // to combat entirely — declaring attackers changes nothing else the
+        // evaluation can see, so greedy never attacked, never blocked, and
+        // games were silently decided by the decking race instead. The
+        // defender's coefficient is slightly larger so blocking looks
+        // worthwhile at one ply.
+        let unblocked: Score = g
+            .battlefield()
+            .iter()
+            .filter(|&&o| {
+                g.controller(o) == p
+                    && g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING)
+                    && !g.has_flag(o, mtg_core::state::ObjFlags::WAS_BLOCKED)
+            })
+            .map(|&o| rules::derived_pt(g, o).0.max(0) as Score)
+            .sum();
+        score += sign * unblocked * if p == me { 90 } else { 95 };
     }
     score
 }
@@ -406,7 +427,7 @@ pub fn solve_lethal(g: &mut Game, c: &ConstraintSet, me: PlayerId, max_depth: u8
     let mut stats = SearchStats::default();
     let start_turn = g.turn;
     let mut line = Vec::new();
-    let mut visited: HashSet<u64> = HashSet::new();
+    let mut visited: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
     let pruned_before = c.pruned_count();
 
     let found = lethal_dfs(
@@ -437,7 +458,7 @@ fn lethal_dfs(
     start_turn: u16,
     line: &mut Vec<Action>,
     stats: &mut SearchStats,
-    visited: &mut HashSet<u64>,
+    visited: &mut std::collections::HashMap<u64, u8>,
 ) -> bool {
     stats.nodes += 1;
 
@@ -462,14 +483,22 @@ fn lethal_dfs(
         return false;
     }
 
-    // Transposition pruning. Sound here because "does a lethal line exist" is a
-    // pure reachability question: a state that failed to yield lethal once will
-    // never yield it, regardless of the path taken to reach it.
+    // Transposition pruning, keyed by remaining depth. "Failed to yield lethal"
+    // is only a property of the position *given at least as much budget as the
+    // failed attempt had*: a position first reached with one ply left and marked
+    // dead would wrongly prune a later visit that arrives via a shorter path
+    // with budget to spare. That was a real bug — it silently missed lethals —
+    // so the entry records the depth it failed at and only prunes revisits with
+    // no more depth than that.
     stats.tt_probes += 1;
-    if !visited.insert(g.hash) {
-        stats.tt_hits += 1;
-        return false;
+    match visited.get(&g.hash) {
+        Some(&d) if d >= depth => {
+            stats.tt_hits += 1;
+            return false;
+        }
+        _ => {}
     }
+    visited.insert(g.hash, depth);
 
     for a in legal_actions(g, c) {
         apply_action(g, &a);

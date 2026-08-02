@@ -28,12 +28,14 @@ pub enum Policy {
     Search { depth: u8, tt_mb: usize },
     /// Greedy, but taking a uniformly random action with probability
     /// `epsilon/100`.
-    ///
-    /// Exists for generating training data. A deterministic policy in a
-    /// deterministic matchup produces one game per shuffle and, if one side
-    /// dominates, a corpus where every label is identical — from which nothing
-    /// can be learned.
     EpsilonGreedy { epsilon: u32 },
+    /// One-ply greedy on a trained [`crate::learn::LinearModel`], supplied via
+    /// the `model` parameter of [`choose_action`] / [`play_match`].
+    ///
+    /// This is how a trained evaluator gets validated: not by its test-set
+    /// accuracy but by making it play, against the handcrafted evaluator, and
+    /// counting wins.
+    ModelGreedy,
 }
 
 impl Policy {
@@ -43,6 +45,7 @@ impl Policy {
             Policy::Greedy => "greedy".into(),
             Policy::Search { depth, .. } => format!("search(d{depth})"),
             Policy::EpsilonGreedy { epsilon } => format!("eps-greedy({epsilon}%)"),
+            Policy::ModelGreedy => "model-greedy".into(),
         }
     }
 }
@@ -68,39 +71,53 @@ impl Rng {
 
 /// Pick an action under a policy. Public so the training-data generator can
 /// drive games with the same code paths the match harness uses.
+/// Returns the chosen action and the number of search nodes spent choosing it
+/// (zero for the one-ply policies).
 pub fn choose_action(
     g: &mut Game,
     c: &ConstraintSet,
     p: Policy,
     me: PlayerId,
     rng: &mut Rng,
-) -> Action {
+    model: Option<&crate::learn::LinearModel>,
+) -> (Action, u64) {
     let actions = legal_actions(g, c);
     match p {
-        Policy::Random => actions[rng.below(actions.len())].clone(),
-        Policy::Greedy => {
-            let mut best = (actions[0].clone(), i32::MIN);
-            for a in &actions {
-                apply_action(g, a);
-                let v = crate::evaluate(g, me);
-                mtg_core::movegen::undo_action(g);
-                if v > best.1 {
-                    best = (a.clone(), v);
-                }
-            }
-            best.0
+        Policy::Random => (actions[rng.below(actions.len())].clone(), 0),
+        Policy::Greedy => (one_ply_best(g, &actions, |g| crate::evaluate(g, me)), 0),
+        Policy::ModelGreedy => {
+            let m = model.expect("Policy::ModelGreedy requires a model");
+            (one_ply_best(g, &actions, |g| m.evaluate(g, me)), 0)
         }
-        Policy::Search { depth, tt_mb } => best_action(g, c, me, depth, tt_mb)
-            .0
-            .unwrap_or_else(|| actions[0].clone()),
+        Policy::Search { depth, tt_mb } => {
+            let (a, _, stats) = best_action(g, c, me, depth, tt_mb);
+            (a.unwrap_or_else(|| actions[0].clone()), stats.nodes)
+        }
         Policy::EpsilonGreedy { epsilon } => {
             if rng.below(100) < epsilon as usize {
-                actions[rng.below(actions.len())].clone()
+                (actions[rng.below(actions.len())].clone(), 0)
             } else {
-                choose_action(g, c, Policy::Greedy, me, rng)
+                choose_action(g, c, Policy::Greedy, me, rng, model)
             }
         }
     }
+}
+
+fn one_ply_best(
+    g: &mut Game,
+    actions: &[Action],
+    mut eval: impl FnMut(&Game) -> crate::Score,
+) -> Action {
+    let mut best = (actions[0].clone(), crate::Score::MIN);
+    for a in actions {
+        apply_action(g, a);
+        let v = eval(g);
+        mtg_core::movegen::undo_action(g);
+        if v > best.1 {
+            best = (a.clone(), v);
+        }
+    }
+    best.0
 }
 
 /// The outcome of a series of games.
@@ -174,8 +191,10 @@ pub fn play_game(
     policy_b: Policy,
     rng: &mut Rng,
     max_decisions: u32,
-) -> Result<Option<PlayerId>, ()> {
+    model: Option<&crate::learn::LinearModel>,
+) -> Result<(Option<PlayerId>, u64), ()> {
     let mut decisions = 0;
+    let mut nodes = 0u64;
     while rules::advance_to_decision(g, c) {
         decisions += 1;
         if decisions > max_decisions {
@@ -183,11 +202,12 @@ pub fn play_game(
         }
         let me = g.priority;
         let policy = if me == PlayerId::P0 { policy_a } else { policy_b };
-        let action = choose_action(g, c, policy, me, rng);
+        let (action, n) = choose_action(g, c, policy, me, rng, model);
+        nodes += n;
         apply_action(g, &action);
         g.commit_frame();
     }
-    Ok(g.winner())
+    Ok((g.winner(), nodes))
 }
 
 /// Run a series of games between two decks.
@@ -196,6 +216,21 @@ pub fn play_game(
 /// across games, because in Magic it is worth a real amount and a match measured
 /// with one deck always on the play is measuring the wrong thing.
 pub fn play_match(
+    make_game: impl FnMut(u64, bool) -> Game,
+    c: &ConstraintSet,
+    policy_a: Policy,
+    policy_b: Policy,
+    games: u32,
+    seed: u64,
+    max_decisions: u32,
+) -> MatchResult {
+    play_match_with(make_game, c, policy_a, policy_b, games, seed, max_decisions, None)
+}
+
+/// As [`play_match`], with a model available to any [`Policy::ModelGreedy`]
+/// participant.
+#[allow(clippy::too_many_arguments)]
+pub fn play_match_with(
     mut make_game: impl FnMut(u64, bool) -> Game,
     c: &ConstraintSet,
     policy_a: Policy,
@@ -203,6 +238,7 @@ pub fn play_match(
     games: u32,
     seed: u64,
     max_decisions: u32,
+    model: Option<&crate::learn::LinearModel>,
 ) -> MatchResult {
     let start = std::time::Instant::now();
     let mut r = MatchResult {
@@ -215,10 +251,19 @@ pub fn play_match(
         let a_first = i % 2 == 0;
         let mut g = make_game(seed.wrapping_add(i as u64).wrapping_mul(0x9E37_79B9), a_first);
         // Deck A is always P0; only who takes the first turn alternates.
-        match play_game(&mut g, c, policy_a, policy_b, &mut rng, max_decisions) {
-            Ok(Some(PlayerId::P0)) => r.wins_a += 1,
-            Ok(Some(_)) => r.wins_b += 1,
-            Ok(None) => r.draws += 1,
+        match play_game(&mut g, c, policy_a, policy_b, &mut rng, max_decisions, model) {
+            Ok((Some(PlayerId::P0), n)) => {
+                r.wins_a += 1;
+                r.total_nodes += n;
+            }
+            Ok((Some(_), n)) => {
+                r.wins_b += 1;
+                r.total_nodes += n;
+            }
+            Ok((None, n)) => {
+                r.draws += 1;
+                r.total_nodes += n;
+            }
             Err(()) => r.unfinished += 1,
         }
     }
@@ -280,6 +325,55 @@ pub fn render_frontier(rows: &[FrontierRow]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// End-to-end: a trained (here hand-set) model must actually be able to
+    /// drive play. With all weight on life_diff, the model policy must choose
+    /// the lethal attack over passing.
+    #[test]
+    fn model_greedy_plays_toward_its_evaluation() {
+        use mtg_core::card::{CardData, CardDb};
+        use mtg_core::effect::BehaviorRegistry;
+        use mtg_core::ids::{Step, ZoneKey, ZoneKind};
+        use mtg_core::state::ObjFlags;
+        use std::sync::Arc;
+
+        let mut db = CardDb::new();
+        let bear = db.add(CardData::creature("Bear", "{1}{G}", 2, 2).verified());
+        let forest = db.add(CardData::basic_land("Forest", mtg_core::mana::Color::Green));
+        let db = Arc::new(db);
+        let mut g = Game::new(db, Arc::new(BehaviorRegistry::new()));
+        let o = g.create_object(
+            bear,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            false,
+        );
+        g.clear_flag(o, ObjFlags::SUMMONING_SICK);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..5 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        g.set_step(Step::DeclareAttackers);
+        g.set_priority(PlayerId::P0);
+
+        // Weight on unblocked attacker power: visible the moment attackers are
+        // declared, which is what makes a one-ply policy able to attack at all.
+        let mut model = crate::learn::LinearModel::default();
+        let i = crate::learn::FEATURE_NAMES
+            .iter()
+            .position(|n| *n == "unblocked_power_me")
+            .unwrap();
+        model.weights[i] = 5.0;
+
+        let c = ConstraintSet::new();
+        let mut rng = Rng(1);
+        let (a, _) = choose_action(&mut g, &c, Policy::ModelGreedy, PlayerId::P0, &mut rng, Some(&model));
+        assert!(
+            matches!(a, Action::DeclareAttackers(_)),
+            "a life-diff model must attack rather than pass, chose {a:?}"
+        );
+    }
 
     /// The evaluation must make developing your position look good.
     ///

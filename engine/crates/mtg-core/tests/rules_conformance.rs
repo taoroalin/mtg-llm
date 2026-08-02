@@ -467,3 +467,78 @@ fn leftover_mana_floats_in_the_pool() {
     );
     g.assert_hash_consistent();
 }
+
+/// Damage-assignment orders are per-combat state. This pins the bug where a
+/// creature that blocked once kept its order number forever, causing later
+/// combats to silently skip the mandatory ordering choice.
+#[test]
+fn combat_order_is_cleared_at_end_of_combat() {
+    let mut db = CardDb::new();
+    let big = db.add(CardData::creature("Big", "{3}{G}", 3, 3).verified());
+    let small = db.add(CardData::creature("Small", "{G}", 1, 1).verified());
+    let tough = db.add(CardData::creature("Tough", "{2}{G}", 1, 3).verified());
+    let db = Arc::new(db);
+    let mut g = Game::new(db, Arc::new(BehaviorRegistry::new()));
+
+    let a = g.create_object(big, PlayerId::P0, bf(PlayerId::P0), false);
+    let b1 = g.create_object(small, PlayerId::P1, bf(PlayerId::P1), false);
+    let b2 = g.create_object(tough, PlayerId::P1, bf(PlayerId::P1), false);
+    g.add_flag(a, ObjFlags::ATTACKING);
+    g.add_flag(a, ObjFlags::WAS_BLOCKED);
+    for b in [b1, b2] {
+        g.add_flag(b, ObjFlags::BLOCKING);
+        g.set_attached_to(b, a);
+    }
+    // The attacker's controller orders the blockers.
+    g.set_combat_order(b1, 1);
+    g.set_combat_order(b2, 2);
+    rules::end_combat(&mut g);
+
+    assert_eq!(g.objects.combat_order[b1.idx()], 0, "order must not survive combat");
+    assert_eq!(g.objects.combat_order[b2.idx()], 0);
+    // And a fresh combat with the same creatures must ask for the order again.
+    g.add_flag(a, ObjFlags::ATTACKING);
+    g.add_flag(a, ObjFlags::WAS_BLOCKED);
+    for b in [b1, b2] {
+        g.add_flag(b, ObjFlags::BLOCKING);
+        g.set_attached_to(b, a);
+    }
+    assert_eq!(
+        rules::attackers_needing_block_order(&g),
+        vec![a],
+        "a new combat must not inherit last combat's ordering"
+    );
+    g.assert_hash_consistent();
+}
+
+/// A resolved token/ability corpse in exile has no game effect, so a state that
+/// once contained a token must hash identically to one that never did, once the
+/// token is gone. Without this, every resolved trigger permanently split the
+/// transposition space.
+#[test]
+fn dead_tokens_do_not_split_the_hash() {
+    let mut db = CardDb::new();
+    let bear = db.add(CardData::creature("Bear", "{1}{G}", 2, 2).verified());
+    let db = Arc::new(db);
+    let reg: Arc<BehaviorRegistry> = Arc::new(BehaviorRegistry::new());
+
+    let mut with_token = Game::new(db.clone(), reg.clone());
+    with_token.create_object(bear, PlayerId::P0, bf(PlayerId::P0), false);
+    let baseline = Game::new(db, reg);
+    let baseline_extra = {
+        let mut g = baseline.clone();
+        g.create_object(bear, PlayerId::P0, bf(PlayerId::P0), false);
+        g.hash
+    };
+    assert_eq!(with_token.hash, baseline_extra, "sanity: same construction, same hash");
+
+    // Now: a token that lived and died must leave no trace in the hash.
+    let t = with_token.create_object(bear, PlayerId::P0, bf(PlayerId::P0), true);
+    assert_ne!(with_token.hash, baseline_extra, "live token must affect the hash");
+    rules::move_to_graveyard(&mut with_token, t); // tokens route to exile
+    assert_eq!(
+        with_token.hash, baseline_extra,
+        "a dead token must vanish from the hash entirely"
+    );
+    with_token.assert_hash_consistent();
+}

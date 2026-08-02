@@ -292,6 +292,18 @@ impl Objects {
     pub fn signature(&self, o: ObjId) -> u64 {
         let i = o.idx();
         let kind = self.zone[i];
+        // Tokens and resolved ability objects "cease to exist" (CR 111.7,
+        // 608.2m); we park them in exile because the arena is append-only, but
+        // they have no game effect there. Giving them a zero hash contribution
+        // makes two states that differ only in how many triggers ever resolved
+        // hash identically — which they should, since they are the same
+        // position. Without this, every resolved trigger permanently split the
+        // transposition space.
+        if kind == ZoneKind::Exile as u8
+            && self.flags[i].0 & (ObjFlags::TOKEN.0 | ObjFlags::IS_ABILITY.0) != 0
+        {
+            return 0;
+        }
         let ordered = zone_kind_from_u8(kind).ordered();
         let a = (self.card[i] as u64)
             | ((kind as u64) << 16)

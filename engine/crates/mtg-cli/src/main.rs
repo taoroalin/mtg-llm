@@ -351,62 +351,62 @@ fn main() {
         }
 
         "train" => {
-            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300);
-            let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);
-            let c = ConstraintSet::new();
-            println!("generating self-play data from {games} games...");
-            // Fixed deck orientation. Swapping which deck is P0 was an earlier
-            // attempt to balance labels, but it makes near-identical positions
-            // carry opposite labels depending on which deck happened to be P0 —
-            // irreducible noise that caps what any model over these features can
-            // learn. Label variance comes from exploration instead: epsilon-
-            // greedy makes each game diverge, which is the honest source of it.
-            let eps: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(35);
-            let samples = mtg_search::learn::generate_samples(
+            let games: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1500);
+            let epochs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(80);
+            // Capped combat enumeration. One-ply greedy applies and evaluates
+            // every generated action, so uncapped block assignments (up to
+            // 4096 per decision) make each rollout ~10x slower for no gain in
+            // label quality — the labels need consistent play, not exhaustive
+            // enumeration. Both sides of every rollout and validation game use
+            // the same caps, so the comparison stays fair.
+            let mut c = ConstraintSet::new();
+            c.max_block_assignments = 64;
+            c.max_attack_assignments = 64;
+
+            println!("generating diverse rollouts from {games} games...");
+            println!("  (random prefix 0..=40 for diversity, then deterministic greedy for the label)");
+            let samples = mtg_search::learn::generate_diverse_samples(
                 |seed| matchup("green-stompy", "red-beats", seed, 60, 20, 7, seed % 2 == 0),
                 &c,
-                mtg_search::Policy::EpsilonGreedy { epsilon: eps },
                 games,
+                40,
                 0xBEEF,
                 3000,
             );
             let balance = mtg_search::learn::label_balance(&samples);
             println!(
-                "{} labelled positions, {:.1}% labelled win",
+                "{} samples from {} games, {:.1}% labelled win",
                 samples.len(),
+                mtg_search::learn::game_count(&samples),
                 balance * 100.0
             );
-            if samples.is_empty() {
-                println!("no usable samples (all games unfinished or drawn)");
+            if samples.len() < 100 {
+                println!("too few samples to fit anything meaningful");
                 return;
             }
-            if balance < 0.02 || balance > 0.98 {
+            if !(0.02..=0.98).contains(&balance) {
                 println!(
-                    "WARNING: labels are almost entirely one class. Any model fitted on \
-                     this will report near-perfect accuracy by predicting the constant, \
-                     and will have learned nothing."
+                    "WARNING: labels are almost entirely one class; any fit on this \
+                     predicts the constant and learns nothing."
                 );
             }
+
             let (train, test) = mtg_search::learn::split(&samples, 0.8);
             println!(
-                "split by game: {} train positions from {} games, {} test from {} games",
+                "split by game: {} train from {} games, {} test from {} games",
                 train.len(),
                 mtg_search::learn::game_count(&train),
                 test.len(),
                 mtg_search::learn::game_count(&test)
             );
-            // Strong L2: with a few thousand correlated positions from a few
-            // dozen games, weak regularisation produced weights above 8 and a
-            // model that was anti-correlated on held-out games.
-            let l2: f32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.02);
-            let model = mtg_search::learn::train_logistic(&train, epochs, 0.02, l2, 1234);
+            let model = mtg_search::learn::train_logistic(&train, epochs, 0.02, 5e-3, 1234);
             let tr = mtg_search::learn::evaluate_model(&model, &train);
             let te = mtg_search::learn::evaluate_model(&model, &test);
             println!("train: {}", tr.summary());
             println!("test : {}", te.summary());
             if mtg_search::learn::beats_baseline(&te) {
                 println!(
-                    "-> beats the majority-class baseline by {:.1} points",
+                    "-> beats the majority-class baseline by {:.1} points on held-out games",
                     (te.accuracy - te.baseline) * 100.0
                 );
             } else {
@@ -417,6 +417,42 @@ fn main() {
             }
             println!("\nlearned weights (largest magnitude first):");
             print!("{}", model.dump_weights());
+
+            // The real test: make it play. Both orientations, so neither deck
+            // assignment biases the comparison.
+            println!("\nvalidation: model-greedy vs handcrafted-greedy, both orientations");
+            let m1 = mtg_search::harness::play_match_with(
+                |seed, first| matchup("green-stompy", "red-beats", seed, 60, 20, 7, first),
+                &c,
+                mtg_search::Policy::ModelGreedy,
+                mtg_search::Policy::Greedy,
+                100,
+                0xACE1,
+                4000,
+                Some(&model),
+            );
+            println!("  model as green: {}", m1.summary("model", "handcrafted"));
+            let m2 = mtg_search::harness::play_match_with(
+                |seed, first| matchup("green-stompy", "red-beats", seed, 60, 20, 7, first),
+                &c,
+                mtg_search::Policy::Greedy,
+                mtg_search::Policy::ModelGreedy,
+                100,
+                0xACE2,
+                4000,
+                Some(&model),
+            );
+            println!("  model as red  : {}", m2.summary("handcrafted", "model"));
+            let model_wins = m1.wins_a + m2.wins_b;
+            let decided = m1.wins_a + m1.wins_b + m2.wins_a + m2.wins_b;
+            if decided > 0 {
+                println!(
+                    "  combined: model wins {}/{} decided games ({:.1}%)",
+                    model_wins,
+                    decided,
+                    model_wins as f64 * 100.0 / decided as f64
+                );
+            }
         }
 
         "bench" => {

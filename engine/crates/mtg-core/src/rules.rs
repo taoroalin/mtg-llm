@@ -565,6 +565,11 @@ pub fn end_combat(g: &mut Game) {
                 .with(ObjFlags::BLOCKING)
                 .with(ObjFlags::WAS_BLOCKED),
         );
+        // Damage assignment orders are per-combat state. Left uncleared, a
+        // creature that blocked once kept its number forever: the next combat's
+        // ordering check saw a nonzero order, silently skipped the mandatory
+        // choice, and sorted damage by stale values.
+        g.set_combat_order(o, 0);
     }
 }
 
@@ -660,8 +665,12 @@ fn begin_step(g: &mut Game) {
             }
         }
         Step::Draw => {
-            // The player who goes first skips their first draw (CR 103.7a).
-            if !(g.turn == 1 && g.active == PlayerId::P0) {
+            // The player who takes the first turn skips their first draw
+            // (CR 103.7a) — *whoever* that is. This was hardcoded to P0, which
+            // handed P0 every decking race in both orientations: under
+            // non-attacking policies, every "win rate" measured was really this
+            // bug plus draw-order arithmetic.
+            if g.turn != 1 {
                 let ap = g.active;
                 draw_card(g, ap);
             }

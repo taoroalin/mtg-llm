@@ -51,7 +51,15 @@ pub fn render_state(g: &Game, viewer: PlayerId) -> String {
             .stack()
             .iter()
             .rev()
-            .map(|&o| g.card(o).name.clone())
+            .map(|&o| {
+                // An ability on the stack is not the card; conflating them in
+                // the rendering misleads whoever (or whatever) reads it.
+                if g.has_flag(o, ObjFlags::IS_ABILITY) {
+                    format!("{} (triggered ability)", g.card(o).name)
+                } else {
+                    g.card(o).name.clone()
+                }
+            })
             .collect();
         s.push_str(&format!("stack (top first): {}\n", items.join(", ")));
     }

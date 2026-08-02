@@ -110,13 +110,23 @@ pub fn solve_exact(
     // Positions on the current path, to break repetition cycles.
     let mut path: Vec<u64> = Vec::new();
 
-    let outcome = solve_rec(g, c, me, node_budget, &mut stats, &mut memo, &mut path);
+    let (outcome, _path_dependent) =
+        solve_rec(g, c, me, node_budget, &mut stats, &mut memo, &mut path);
 
     stats.distinct_states = memo.len();
     stats.elapsed_ms = start.elapsed().as_millis();
     (outcome, stats)
 }
 
+/// Returns the outcome plus whether it depended on a repetition draw somewhere
+/// on the current path.
+///
+/// The flag exists because of the graph-history-interaction problem: "this
+/// position is a draw" can be an artefact of *how we got here* (the position
+/// repeated on this particular path), not a property of the position itself.
+/// Memoizing such a result and replaying it on a different path — one where the
+/// repetition never happened — asserts something that was never proven. Path-
+/// dependent results are therefore returned but never cached.
 fn solve_rec(
     g: &mut Game,
     c: &ConstraintSet,
@@ -125,60 +135,72 @@ fn solve_rec(
     stats: &mut ExactStats,
     memo: &mut HashMap<u64, Outcome>,
     path: &mut Vec<u64>,
-) -> Outcome {
+) -> (Outcome, bool) {
     stats.nodes += 1;
     if stats.nodes > budget {
         stats.abandoned += 1;
         stats.budget_exhausted = true;
-        return Outcome::Unknown;
+        return (Outcome::Unknown, false);
     }
 
     let Some(actions) = rules::advance_to_decision_actions(g, c) else {
         stats.terminal += 1;
-        return match g.winner() {
+        let o = match g.winner() {
             Some(w) if w == me => Outcome::Win,
             Some(_) => Outcome::Loss,
             None => Outcome::Draw,
         };
+        return (o, false);
     };
 
     let key = g.hash;
     if let Some(&cached) = memo.get(&key) {
         stats.cache_hits += 1;
-        return cached;
+        return (cached, false);
     }
-    // A position repeating on the current path is a loop; treat it as a draw
-    // for this branch rather than recursing forever.
+    // A position repeating on the current path is a loop. Its value *on this
+    // path* is a draw, but that is history-dependent — hence the flag.
     if path.contains(&key) {
-        return Outcome::Draw;
+        return (Outcome::Draw, true);
     }
     path.push(key);
 
     let maximizing = g.priority == me;
     let mut best = if maximizing { Outcome::Loss } else { Outcome::Win };
     let mut saw_unknown = false;
+    let mut path_dependent = false;
 
     for a in &actions {
         apply_action(g, a);
-        let child = solve_rec(g, c, me, budget, stats, memo, path);
+        let (child, dep) = solve_rec(g, c, me, budget, stats, memo, path);
         undo_action(g);
 
         match (maximizing, child) {
-            // A single winning line settles it; nothing else needs exploring.
+            // A single winning line settles it; only that line's provenance
+            // matters — earlier siblings did not contribute to the result.
             (true, Outcome::Win) => {
                 best = Outcome::Win;
                 saw_unknown = false;
+                path_dependent = dep;
                 break;
             }
             (false, Outcome::Loss) => {
                 best = Outcome::Loss;
                 saw_unknown = false;
+                path_dependent = dep;
                 break;
             }
             (_, Outcome::Unknown) => saw_unknown = true,
-            (true, Outcome::Draw) if best == Outcome::Loss => best = Outcome::Draw,
-            (false, Outcome::Draw) if best == Outcome::Win => best = Outcome::Draw,
-            _ => {}
+            (true, Outcome::Draw) if best == Outcome::Loss => {
+                best = Outcome::Draw;
+                path_dependent |= dep;
+            }
+            (false, Outcome::Draw) if best == Outcome::Win => {
+                best = Outcome::Draw;
+                path_dependent |= dep;
+            }
+            // Conservative: any explored child could have bounded the min/max.
+            _ => path_dependent |= dep,
         }
     }
 
@@ -188,10 +210,10 @@ fn solve_rec(
     // position is genuinely unresolved: claiming the best *known* child would be
     // asserting something the search did not establish.
     let result = if saw_unknown { Outcome::Unknown } else { best };
-    if result.is_proven() {
+    if result.is_proven() && !path_dependent {
         memo.insert(key, result);
     }
-    result
+    (result, path_dependent)
 }
 
 /// Solve for both players' perspectives, as a consistency check.
