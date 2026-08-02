@@ -120,35 +120,13 @@ Depth is counted in decision points, so it is **not comparable across matchups**
 the burn deck's extra priority windows mean its depth 24 covers fewer game turns
 than the creature matchup's depth 22.
 
-**Win rates** (`mtg winrate`, alpha-beta depth 2, 100 games each, alternating who
-plays first, 95% Wald CI):
-
-| matchup | result | win rate |
-|---|---|---|
-| green-stompy vs red-beats | 42–58 | 42.0% [32.3–51.7] |
-| green-stompy vs red-burn  | 52–48 | 52.0% [42.2–61.8] |
-| red-beats vs red-burn     | 76–24 | 76.0% [67.6–84.4] |
-
-Only the third is significant at this sample size; the first two intervals
-straddle 50%. These are estimates *under a depth-2 policy* — a statement about
-what a weak agent achieves with these decks, not about the decks in expert hands.
-
-At depth 4 (24 games, much slower), the one significant result holds and
-strengthens, while the unresolved one stays unresolved:
-
-| matchup | depth 2 | depth 4 |
-|---|---|---|
-| green-stompy vs red-beats | 42.0% [32.3–51.7] | 58.3% [38.6–78.1] |
-| red-beats vs red-burn     | 76.0% [67.6–84.4] | 87.5% [74.3–100.0] |
-
-The first row's point estimate flips, but both intervals straddle 50% and overlap
-each other, so that matchup is simply not resolved by this data — the flip is
-noise, not a finding. Only `red-beats > red-burn` is supported.
-
-Cost is wildly matchup-dependent: 24 games took **356s** for the creature mirror
-versus **10.6s** for red-beats vs red-burn. Big green creatures produce board
-stalls and very long games, and every extra decision point pays for another
-full-depth search. Simulation budget scales with game length, not deck size.
+**Win rates.** The match tables previously published here were measured on an
+engine with two since-fixed bugs — the first-turn draw skip was hardcoded to P0
+(handing P0 every decking race in both orientations), and the evaluation was
+blind to combat (one-ply policies never attacked, so decking races were how
+games ended). Those numbers measured the bugs, not the decks, and are
+withdrawn. A post-fix 30-game greedy check of the creature mirror lands at
+15–15; re-measuring the full table at search depth is pending.
 
 ## Brute force with no heuristic
 
@@ -171,36 +149,52 @@ resolving. Three orders of magnitude for two extra cards.
 
 ## Learned evaluator
 
-`mtg train` fits a linear model over 28 named features by logistic regression on
-self-play, labelling each position with the game's eventual winner. Linear is for
-legibility, not accuracy: `dump_weights` prints a signed number per named
-feature, so a weight pulling the wrong way is visible.
+`mtg train` fits a linear model over 35 named features by logistic regression
+and then validates it the only way that counts: by making it play.
 
-**Current status: the infrastructure works, the model does not generalise.**
-250 games, 17,812 positions, 50.2% label balance:
+**Result: driving equal-depth search (d3) as leaf evaluator, the trained model
+beats the handcrafted evaluator 48/80 (60.0%; 67.5% as green, 47.5% as red).**
+Held-out prediction: 66.6% vs a 50.0% majority baseline. Weak evidence of
+outright superiority at this sample size, clear evidence of parity — from
+weights fitted entirely by self-play.
 
-```
-train: n=14262 accuracy 59.8% (baseline 51.6%), log loss 0.6603
-test : n=3550  accuracy 50.6% (baseline 55.9%), log loss 0.7382
--> does NOT beat the majority-class baseline
-```
+The pipeline design encodes everything that failed on the way there:
 
-The learned weights are all correctly signed — `life_diff +0.764`, `life_me
-+0.551`, `power_opp −0.458`, `power_me +0.313` — so it is finding real structure
-on training data. It just does not transfer to held-out games.
+- **Diversity and labels are separated.** Each rollout starts with a random-
+  length random prefix (diversity), then plays out with deterministic greedy
+  (the label). Labels from noisy play measure the noise; a 35%-random policy
+  produced labels no feature could predict.
+- **Mirrored pairs, balanced by construction.** Each position is recorded from
+  both perspectives with flipped labels, sharing a game id so the game-aware
+  splitter can never separate the twins.
+- **Life totals are scrambled in half the samples.** Life and board advantage
+  are collinear on natural trajectories, and the regression once parked all of
+  life's variance on board features: life_diff carried +0.17 raw correlation
+  yet fitted to ~0.00, producing a model that would not block or race.
+  Scrambled-life positions are the counterfactuals that force the causal
+  assignment; the weight recovered to +0.69.
+- **Confounds get their own columns** (`on_the_play_me`), so their variance
+  cannot leak into action-relevant weights; being action-invariant, they can
+  never distort a ranking.
+- **The model evaluates only settled positions.** It is trained on
+  decision-point states, so it is consulted as a *leaf evaluator inside
+  search*, where depth resolves the transients first. The same weights used at
+  one ply — ranking post-action states the training distribution barely
+  contains — lost 0/10.
 
-The likely cause is the labels, not the model. Training data comes from
-epsilon-greedy self-play at 35% random actions, so outcomes are substantially
-decided by the exploration noise rather than by position quality; a position's
-features genuinely cannot predict a coin flip. The next step is to label with
-search values rather than final outcomes (bootstrapped/TD targets), which decouples
-the label from how noisily the rest of the game was played.
+Three ways this pipeline produced a model whose test accuracy looked fine while
+its play was broken, each now guarded by a test or a printed check:
 
-Reporting is guarded so this cannot be mistaken for success: label balance is
-printed, a near-constant corpus warns explicitly, and the result always states
-whether the model beat the majority-class baseline. The first training run
-reported *100% accuracy* against a 100% baseline — a constant predictor — and a
-bare accuracy number would have looked like a triumph.
+1. **The constant predictor**: single-label corpus → 100% accuracy vs 100%
+   baseline. Guard: label balance printed, baseline always reported.
+2. **Saturation ties**: ranking by clamped win probability made every action
+   equal once the fit got confident, and "pass" won every tie — the *better*
+   model played worse. Guard: rank by raw logit; regression test.
+3. **Collinearity drain**: prediction is indifferent to how correlated features
+   share weight, but play is not. Guard: validation-by-play is part of `train`.
+
+The general lesson, earned three times: **test accuracy is not play strength.**
+Nothing about a value model's fit tells you it can rank actions until it plays.
 
 ## Starter decks and full-game solving
 

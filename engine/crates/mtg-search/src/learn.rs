@@ -55,8 +55,13 @@ pub const FEATURE_NAMES: &[&str] = &[
     "stack_size",
     "is_my_turn",
     "turn",
+    "stack_power_me",
+    "stack_toughness_me",
+    "stack_power_opp",
+    "stack_toughness_opp",
     "unblocked_power_me",
     "unblocked_power_opp",
+    "on_the_play_me",
 ];
 
 pub const NUM_FEATURES: usize = FEATURE_NAMES.len();
@@ -163,6 +168,30 @@ pub fn extract(g: &Game, me: PlayerId) -> Vec<f32> {
     f.push(if g.active == me { 1.0 } else { 0.0 });
     f.push(g.turn as f32 / 20.0);
 
+    // Pending creatures on the stack, as real stats rather than a lump count.
+    // These features exist because of a distribution-shift failure: a policy
+    // ranks *post-action* states — spell on the stack, mana just tapped — but
+    // positions sampled at decision points almost never have an occupied
+    // stack, so a lump "stack_size" feature learned ~zero weight and the model
+    // refused to ever cast (it could see the mana leaving but not the creature
+    // arriving). The sampler now also records post-action states so these
+    // features actually appear in training data.
+    for p in [me, opp] {
+        let (mut sp, mut st) = (0i32, 0i32);
+        for &o in g.stack() {
+            if g.controller(o) != p || g.has_flag(o, ObjFlags::IS_ABILITY) {
+                continue;
+            }
+            let card = g.card(o);
+            if card.types.has(TypeSet::CREATURE) {
+                sp += card.power as i32;
+                st += card.toughness as i32;
+            }
+        }
+        f.push(sp as f32 / 8.0);
+        f.push(st as f32 / 8.0);
+    }
+
     // Declared, unblocked attackers: the combat damage about to happen. The
     // handcrafted evaluator was blind to this and it made one-ply play
     // combat-free; the learner gets the same signal so it can weight it itself.
@@ -179,6 +208,19 @@ pub fn extract(g: &Game, me: PlayerId) -> Vec<f32> {
             .sum();
         f.push(unblocked as f32 / 8.0);
     }
+
+    // Whether `me` took the first turn, recovered from turn parity (two-player
+    // alternation: the starter is active on odd turns). This is a *confound
+    // control*, not a play signal: being on the play predicts winning, and when
+    // that variance had no feature of its own, logistic regression paid for it
+    // by draining the life weights to ~zero — producing a model whose test
+    // accuracy was unchanged but which had become indifferent to the life race
+    // and lost every validation game. Giving the confound its own column lets
+    // it absorb its own variance; being action-invariant, it can never distort
+    // an action ranking.
+    let starter_active = g.turn % 2 == 1;
+    let me_active = g.active == me;
+    f.push(if starter_active == me_active { 1.0 } else { 0.0 });
 
     debug_assert_eq!(
         f.len(),
@@ -333,7 +375,51 @@ pub fn generate_diverse_samples(
             continue;
         }
 
-        // The sampled position.
+        // Half the time, scramble both life totals before sampling.
+        //
+        // Life and board advantage are strongly collinear on natural
+        // trajectories — whoever is ahead is ahead in everything — so a
+        // regression is free to park their shared variance entirely on the
+        // board features. It did: life_diff carried +0.17 raw correlation with
+        // winning yet fitted to ~zero weight, and the resulting model would
+        // not block or race, losing every validation game while its test
+        // accuracy was unharmed. Scrambled-life positions are legitimate game
+        // states whose continuations are labelled exactly like any other; they
+        // are the counterfactuals ("great board, 2 life") that give life its
+        // own identifying variance and force the fit to assign its weight
+        // causally rather than by collinear accident.
+        if rng.below(2) == 0 {
+            for p in [PlayerId::P0, PlayerId::P1] {
+                g.set_life(p, 1 + rng.below(20) as i32);
+            }
+        }
+
+        // The sampled position — *after* one more random action is applied.
+        //
+        // Sampling exactly at a decision point looked natural but produced a
+        // training distribution with almost no occupied stacks, no declared
+        // attackers mid-decision, no freshly tapped mana: precisely the
+        // transient states a one-ply policy must rank when choosing an action.
+        // The trained model was blind on those states — it would not cast a
+        // creature because it saw the mana leave and never the spell arrive.
+        // Recording the post-action state puts the states the policy ranks
+        // into the distribution the model is fitted on.
+        {
+            let me = g.priority;
+            let (a, _) = crate::harness::choose_action(
+                &mut g,
+                c,
+                crate::harness::Policy::Random,
+                me,
+                &mut rng,
+                None,
+            );
+            mtg_core::movegen::apply_action(&mut g, &a);
+            g.commit_frame();
+        }
+        if g.is_game_over() {
+            continue;
+        }
         let f_p0 = extract(&g, PlayerId::P0);
         let f_p1 = extract(&g, PlayerId::P1);
 
@@ -585,6 +671,46 @@ mod tests {
         let g = tiny_game();
         let m = LinearModel::default();
         assert_eq!(m.evaluate(&g, PlayerId::P0), 0);
+    }
+
+    /// Feature names must point at the values they claim. The count assertion
+    /// cannot catch reordering — and reordering happened: new features were
+    /// appended to the name list but inserted mid-sequence in the extractor,
+    /// silently rebinding every downstream name to the wrong column.
+    #[test]
+    fn feature_names_match_extraction_semantics() {
+        use mtg_core::card::{CardData, CardDb};
+        use mtg_core::effect::BehaviorRegistry;
+        use mtg_core::ids::{ZoneKey, ZoneKind};
+        use mtg_core::state::ObjFlags;
+
+        let mut db = CardDb::new();
+        let bear = db.add(CardData::creature("Bear", "{1}{G}", 2, 3).verified());
+        let mut g = Game::new(Arc::new(db), Arc::new(BehaviorRegistry::new()));
+        let idx = |n: &str| FEATURE_NAMES.iter().position(|x| *x == n).unwrap();
+
+        // A 2/3 on P0's stack must appear in exactly the stack features.
+        let spell = g.create_object(bear, PlayerId::P0, ZoneKey::new(ZoneKind::Stack, PlayerId::P0), false);
+        let f = extract(&g, PlayerId::P0);
+        assert!((f[idx("stack_power_me")] - 2.0 / 8.0).abs() < 1e-6);
+        assert!((f[idx("stack_toughness_me")] - 3.0 / 8.0).abs() < 1e-6);
+        assert_eq!(f[idx("unblocked_power_me")], 0.0);
+        // And in the opponent's view it is the opponent's pending threat.
+        let f1 = extract(&g, PlayerId::P1);
+        assert!((f1[idx("stack_power_opp")] - 2.0 / 8.0).abs() < 1e-6);
+
+        // Move it to the battlefield attacking: stack empties, unblocked fills.
+        g.move_to_zone(spell, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0));
+        g.add_flag(spell, ObjFlags::ATTACKING);
+        let f = extract(&g, PlayerId::P0);
+        assert_eq!(f[idx("stack_power_me")], 0.0);
+        assert!((f[idx("unblocked_power_me")] - 2.0 / 8.0).abs() < 1e-6);
+        assert!((f[idx("power_me")] - 2.0 / 10.0).abs() < 1e-6);
+
+        // Life differential lands where its name says.
+        g.set_life(PlayerId::P1, 12);
+        let f = extract(&g, PlayerId::P0);
+        assert!((f[idx("life_diff")] - 8.0 / 20.0).abs() < 1e-6);
     }
 
     /// The mirror pair from one position must be perfectly antisymmetric in

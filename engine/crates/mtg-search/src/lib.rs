@@ -278,6 +278,17 @@ pub fn evaluate(g: &Game, me: PlayerId) -> Score {
     score
 }
 
+/// A leaf evaluation function, so a trained model can drive the same search as
+/// the handcrafted evaluator.
+///
+/// This exists because of how the learned model failed at one ply: it is
+/// trained on settled decision-point positions, but a one-ply policy ranks
+/// transient post-action states — spell on the stack, attackers declared but
+/// unblocked — which are rare in any training corpus. Inside a search deep
+/// enough to resolve those transients, the model only ever evaluates the kind
+/// of position it was actually fitted on.
+pub type EvalFn<'a> = &'a (dyn Fn(&Game, PlayerId) -> Score + Sync);
+
 /// Alpha-beta with a transposition table.
 ///
 /// `depth` counts *decision points*, not turns: the turn machine collapses every
@@ -289,9 +300,25 @@ pub fn alpha_beta(
     c: &ConstraintSet,
     me: PlayerId,
     depth: u8,
+    alpha: Score,
+    beta: Score,
+    stats: &mut SearchStats,
+) -> Score {
+    alpha_beta_eval(g, tt, c, me, depth, alpha, beta, stats, &evaluate)
+}
+
+/// [`alpha_beta`] with a pluggable leaf evaluator.
+#[allow(clippy::too_many_arguments)]
+pub fn alpha_beta_eval(
+    g: &mut Game,
+    tt: &mut TranspositionTable,
+    c: &ConstraintSet,
+    me: PlayerId,
+    depth: u8,
     mut alpha: Score,
     mut beta: Score,
     stats: &mut SearchStats,
+    eval: EvalFn,
 ) -> Score {
     stats.nodes += 1;
 
@@ -311,7 +338,7 @@ pub fn alpha_beta(
 
     if depth == 0 {
         stats.depth_cutoffs += 1;
-        return evaluate(g, me);
+        return eval(g, me);
     }
 
     let key = g.hash;
@@ -326,7 +353,7 @@ pub fn alpha_beta(
 
     for a in &actions {
         apply_action(g, a);
-        let score = alpha_beta(g, tt, c, me, depth - 1, alpha, beta, stats);
+        let score = alpha_beta_eval(g, tt, c, me, depth - 1, alpha, beta, stats, eval);
         undo_action(g);
 
         if maximizing {
@@ -615,20 +642,32 @@ pub fn best_action(
     depth: u8,
     tt_mb: usize,
 ) -> (Option<Action>, Score, SearchStats) {
+    best_action_eval(g, c, me, depth, tt_mb, &evaluate)
+}
+
+/// [`best_action`] with a pluggable leaf evaluator.
+pub fn best_action_eval(
+    g: &mut Game,
+    c: &ConstraintSet,
+    me: PlayerId,
+    depth: u8,
+    tt_mb: usize,
+    eval: EvalFn,
+) -> (Option<Action>, Score, SearchStats) {
     let start = std::time::Instant::now();
     let mut tt = TranspositionTable::with_capacity_mb(tt_mb);
     let mut stats = SearchStats::default();
     let pruned_before = c.pruned_count();
 
     if !rules::advance_to_decision(g, c) {
-        return (None, evaluate(g, me), stats);
+        return (None, eval(g, me), stats);
     }
     let actions = legal_actions(g, c);
     let mut best: (Option<Action>, Score) = (None, LOSS - 1);
 
     for a in &actions {
         apply_action(g, a);
-        let score = alpha_beta(g, &mut tt, c, me, depth, LOSS - 1, WIN + 1, &mut stats);
+        let score = alpha_beta_eval(g, &mut tt, c, me, depth, LOSS - 1, WIN + 1, &mut stats, eval);
         undo_action(g);
         if score > best.1 {
             best = (Some(a.clone()), score);

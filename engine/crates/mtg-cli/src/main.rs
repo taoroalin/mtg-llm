@@ -418,15 +418,20 @@ fn main() {
             println!("\nlearned weights (largest magnitude first):");
             print!("{}", model.dump_weights());
 
-            // The real test: make it play. Both orientations, so neither deck
-            // assignment biases the comparison.
-            println!("\nvalidation: model-greedy vs handcrafted-greedy, both orientations");
+            // The real test: make it play. As a leaf evaluator inside equal-
+            // depth search on both sides — the model is trained on settled
+            // decision-point positions, and search depth is what resolves the
+            // transient states (stack, mid-combat) before the model is asked.
+            // At one ply the very same weights lost every game.
+            println!("\nvalidation: search(d3)+model vs search(d3)+handcrafted, both orientations");
+            let mp = mtg_search::Policy::ModelSearch { depth: 3, tt_mb: 16 };
+            let hp = mtg_search::Policy::Search { depth: 3, tt_mb: 16 };
             let m1 = mtg_search::harness::play_match_with(
                 |seed, first| matchup("green-stompy", "red-beats", seed, 60, 20, 7, first),
                 &c,
-                mtg_search::Policy::ModelGreedy,
-                mtg_search::Policy::Greedy,
-                100,
+                mp,
+                hp,
+                40,
                 0xACE1,
                 4000,
                 Some(&model),
@@ -435,9 +440,9 @@ fn main() {
             let m2 = mtg_search::harness::play_match_with(
                 |seed, first| matchup("green-stompy", "red-beats", seed, 60, 20, 7, first),
                 &c,
-                mtg_search::Policy::Greedy,
-                mtg_search::Policy::ModelGreedy,
-                100,
+                hp,
+                mp,
+                40,
                 0xACE2,
                 4000,
                 Some(&model),

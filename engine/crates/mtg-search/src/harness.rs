@@ -32,10 +32,15 @@ pub enum Policy {
     /// One-ply greedy on a trained [`crate::learn::LinearModel`], supplied via
     /// the `model` parameter of [`choose_action`] / [`play_match`].
     ///
-    /// This is how a trained evaluator gets validated: not by its test-set
-    /// accuracy but by making it play, against the handcrafted evaluator, and
-    /// counting wins.
+    /// Known-flawed by construction and kept as the cautionary baseline: the
+    /// model is trained on settled positions, and at one ply it must rank
+    /// transient post-action states it has barely seen. Prefer
+    /// [`Policy::ModelSearch`].
     ModelGreedy,
+    /// Alpha-beta with the trained model as leaf evaluator. Depth resolves the
+    /// transients (stack, combat) before the model is consulted, so the model
+    /// evaluates the kind of position it was fitted on.
+    ModelSearch { depth: u8, tt_mb: usize },
 }
 
 impl Policy {
@@ -46,6 +51,7 @@ impl Policy {
             Policy::Search { depth, .. } => format!("search(d{depth})"),
             Policy::EpsilonGreedy { epsilon } => format!("eps-greedy({epsilon}%)"),
             Policy::ModelGreedy => "model-greedy".into(),
+            Policy::ModelSearch { depth, .. } => format!("model-search(d{depth})"),
         }
     }
 }
@@ -91,6 +97,12 @@ pub fn choose_action(
         }
         Policy::Search { depth, tt_mb } => {
             let (a, _, stats) = best_action(g, c, me, depth, tt_mb);
+            (a.unwrap_or_else(|| actions[0].clone()), stats.nodes)
+        }
+        Policy::ModelSearch { depth, tt_mb } => {
+            let m = model.expect("Policy::ModelSearch requires a model");
+            let eval = |g: &Game, me: PlayerId| m.evaluate(g, me);
+            let (a, _, stats) = crate::best_action_eval(g, c, me, depth, tt_mb, &eval);
             (a.unwrap_or_else(|| actions[0].clone()), stats.nodes)
         }
         Policy::EpsilonGreedy { epsilon } => {
