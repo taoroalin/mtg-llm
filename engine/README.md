@@ -88,9 +88,22 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: scaffolding complete, no card data.** This
-environment's egress policy refuses `api.scryfall.com`. See
-`crates/mtg-cards/src/fin.rs` for the two commands that complete the set.
+**Final Fantasy (FIN) status: all 307 cards imported, 33 verified (10.5%).**
+The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
+see `crates/mtg-cards/src/fin.rs`). The Town dual-land cycle and other plain
+mana producers verify from data alone via `enters_tapped` and mana-line
+absorption in the importer; eleven cards have hand-confirmed behaviors, each
+pinned by a test. Two all-verified decks ship — `fin-heroes` (GW) and
+`fin-dominion` (UB) — and work in `watch`, `winrate` and the harness:
+
+```text
+cargo run --release -p mtg-cli -- fin           # coverage + a 20-game smoke match
+cargo run --release -p mtg-cli -- watch fin-heroes fin-dominion
+```
+
+The other 280 cards import unverified and `build_deck` refuses them; FIN is
+dense with sagas, transforms, melds and equipment, which the engine does not
+model yet. Coverage grows card by card, and only through the verified gate.
 
 ## Measured results
 

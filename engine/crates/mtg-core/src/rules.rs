@@ -624,6 +624,9 @@ pub fn resolve_top(g: &mut Game) {
         if g.card(top).types.has(TypeSet::CREATURE) {
             g.add_flag(top, ObjFlags::SUMMONING_SICK);
         }
+        if g.card(top).enters_tapped {
+            g.add_flag(top, ObjFlags::TAPPED);
+        }
         let ts = g.next_timestamp();
         g.set_obj_timestamp(top, ts);
         queue_trigger(g, top, TriggerKind::EntersBattlefield);

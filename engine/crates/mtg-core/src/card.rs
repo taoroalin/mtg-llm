@@ -209,6 +209,12 @@ pub struct CardData {
     pub produces_amount: u8,
     /// Hand-written behavior, or `NONE` if the data alone is sufficient.
     pub behavior: BehaviorId,
+    /// "This permanent enters the battlefield tapped."
+    ///
+    /// Data rather than a behavior for the same reason `produces` is: it is
+    /// what makes an entire cycle of dual lands data-only, and a dual land
+    /// cycle appears in every modern set.
+    pub enters_tapped: bool,
     /// Set to true once a human (or a test) has confirmed the implementation
     /// matches oracle text. Cards below this bar are excluded from decks by
     /// default so a search never silently runs on unverified rules.
@@ -257,6 +263,14 @@ impl CardDb {
     #[inline(always)]
     pub fn get(&self, id: CardId) -> &CardData {
         &self.cards[id as usize]
+    }
+
+    /// Mutable access, for a set module attaching behaviors after import.
+    ///
+    /// Only card *contents* may change; ids are positional, so cards must
+    /// never be removed or reordered.
+    pub fn get_mut(&mut self, id: CardId) -> &mut CardData {
+        &mut self.cards[id as usize]
     }
 
     pub fn len(&self) -> usize {
@@ -441,6 +455,7 @@ impl CardData {
             produces_colorless: false,
             produces_amount: 0,
             behavior: BehaviorId::NONE,
+            enters_tapped: false,
             verified: false,
         }
     }
@@ -472,6 +487,11 @@ impl CardData {
     }
     pub fn with_behavior(mut self, b: BehaviorId) -> Self {
         self.behavior = b;
+        self
+    }
+
+    pub fn with_enters_tapped(mut self) -> Self {
+        self.enters_tapped = true;
         self
     }
     pub fn with_mana(mut self, produces: ColorSet, amount: u8) -> Self {

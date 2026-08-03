@@ -651,10 +651,16 @@ pub fn apply_action(g: &mut Game, a: &Action) {
         Action::PlayLand(o) => {
             let owner = g.objects.owner[o.idx()];
             g.move_to_zone(*o, ZoneKey::new(ZoneKind::Battlefield, owner));
+            if g.card(*o).enters_tapped {
+                g.add_flag(*o, ObjFlags::TAPPED);
+            }
             let n = g.players[p.idx()].lands_played;
             g.set_lands_played(p, n + 1);
             let ts = g.next_timestamp();
             g.set_obj_timestamp(*o, ts);
+            // Lands skip the stack but still enter the battlefield, and
+            // "when this land enters" triggers are real cards (CR 603.6a).
+            crate::rules::queue_trigger(g, *o, crate::effect::TriggerKind::EntersBattlefield);
             // Playing a land does not use the stack and does not pass priority.
             g.set_passes(0);
         }

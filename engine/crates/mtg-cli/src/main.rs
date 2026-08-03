@@ -64,7 +64,12 @@ fn demo_position(opp_life: i32) -> Game {
     g
 }
 
-/// Build a game between two named starter decks.
+/// Build a game between two named decks.
+///
+/// Deck names starting with `fin-` come from the FINAL FANTASY set and require
+/// `data/fin.cards` on disk. The two decks must come from the same set: a
+/// starter card and a FIN card live in different card tables, and a game holds
+/// exactly one.
 fn matchup(
     deck_a: &str,
     deck_b: &str,
@@ -74,12 +79,70 @@ fn matchup(
     hand: usize,
     a_first: bool,
 ) -> Game {
+    let fin_a = deck_a.starts_with("fin-");
+    let fin_b = deck_b.starts_with("fin-");
+    assert!(
+        fin_a == fin_b,
+        "cannot mix a starter deck with a FIN deck in one game ({deck_a} vs {deck_b})"
+    );
+    if fin_a {
+        return fin_matchup(deck_a, deck_b, seed, library, life, hand, a_first);
+    }
     let list_a = mtg_cards::starter::deck_by_name(deck_a)
         .unwrap_or_else(|| panic!("unknown deck: {deck_a}"));
     let list_b = mtg_cards::starter::deck_by_name(deck_b)
         .unwrap_or_else(|| panic!("unknown deck: {deck_b}"));
     // Per-matchup card table, so the profile specializes to this pairing.
     let set = mtg_cards::starter::matchup_set(list_a, list_b);
+    let mut g = Game::new(set.db.clone(), set.behaviors.clone());
+    let mut s = seed | 1;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    for (p, list) in [(PlayerId::P0, list_a), (PlayerId::P1, list_b)] {
+        let mut deck = mtg_cards::starter::deck(&set.db, list).expect("deck is legal");
+        for i in (1..deck.len()).rev() {
+            let j = (next() % (i as u64 + 1)) as usize;
+            deck.swap(i, j);
+        }
+        deck.truncate(library.min(deck.len()));
+        for c in deck {
+            g.create_object(c, p, ZoneKey::new(ZoneKind::Library, p), false);
+        }
+        for _ in 0..hand.min(library) {
+            mtg_core::rules::draw_card(&mut g, p);
+        }
+        g.set_life(p, life);
+    }
+    if !a_first {
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P1);
+    }
+    g
+}
+
+fn fin_matchup(
+    deck_a: &str,
+    deck_b: &str,
+    seed: u64,
+    library: usize,
+    life: i32,
+    hand: usize,
+    a_first: bool,
+) -> Game {
+    let set = mtg_cards::fin::load_from_disk().unwrap_or_else(|| {
+        panic!(
+            "FIN decks need data/fin.cards — run:\n  \
+             python3 scripts/scryfall_to_cards.py data/fin_scryfall.json > data/fin.cards"
+        )
+    });
+    let list_a = mtg_cards::fin::deck_by_name(deck_a)
+        .unwrap_or_else(|| panic!("unknown FIN deck: {deck_a}"));
+    let list_b = mtg_cards::fin::deck_by_name(deck_b)
+        .unwrap_or_else(|| panic!("unknown FIN deck: {deck_b}"));
     let mut g = Game::new(set.db.clone(), set.behaviors.clone());
     let mut s = seed | 1;
     let mut next = move || {
@@ -194,6 +257,42 @@ fn main() {
                     .unwrap_or_else(|| "(none)".into()),
                 stats.summary()
             );
+        }
+
+        "fin" => {
+            // FINAL FANTASY set status: coverage, deck legality, and a smoke
+            // match so "it works" is a demonstrated claim.
+            let Some(set) = mtg_cards::fin::load_from_disk() else {
+                eprintln!(
+                    "data/fin.cards not found. Fetch and convert the set:\n  \
+                     python3 scripts/scryfall_to_cards.py data/fin_scryfall.json > data/fin.cards"
+                );
+                std::process::exit(1);
+            };
+            println!("{} ({})", set.name, set.code);
+            println!("{}", mtg_cards::SetCoverage::of(&set.db).summary());
+            for (name, list) in mtg_cards::fin::ALL_DECKS {
+                let n: usize = list.iter().map(|(_, c)| c).sum();
+                match mtg_cards::starter::deck(&set.db, list) {
+                    Ok(_) => println!("  deck {name}: {n} cards, all verified"),
+                    Err(e) => println!("  deck {name}: ILLEGAL — {e}"),
+                }
+            }
+
+            let mut c = ConstraintSet::new();
+            c.max_block_assignments = 64;
+            c.max_attack_assignments = 64;
+            let r = mtg_search::harness::play_match(
+                |seed, a_first| matchup("fin-heroes", "fin-dominion", seed, 60, 20, 7, a_first),
+                &c,
+                mtg_search::Policy::Search { depth: 3, tt_mb: 16 },
+                mtg_search::Policy::Search { depth: 3, tt_mb: 16 },
+                20,
+                0xF17A_57A5,
+                4000,
+            );
+            println!("\nfin-heroes vs fin-dominion, search(d3) both sides:");
+            println!("  {}", r.summary("fin-heroes", "fin-dominion"));
         }
 
         "starter" => {
@@ -872,6 +971,8 @@ fn main() {
             println!("  lethal [life]   solve for lethal on a demo position");
             println!("  solve [lib] [life]  exhaustively solve a starter-deck game");
             println!("  starter         show the starter decks and coverage");
+            println!("  fin             FINAL FANTASY set coverage + a smoke match");
+            println!("                  (fin-heroes / fin-dominion work in watch & winrate too)");
             println!("  frontier [a] [b]     depth-by-depth solve coverage");
             println!("  winrate [a] [b] [n] [depth]  match win rate with CI");
             println!("  exact [lib] [life] [budget]  heuristic-free exhaustive solve");

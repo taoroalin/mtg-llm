@@ -127,9 +127,85 @@ fn parse_line(line: &str, db: &mut CardDb) -> Result<CardData, String> {
         }
     }
 
+    // Some oracle lines *are* data once the engine has a field for them.
+    // Absorbing them here is what makes a dual-land cycle import verified with
+    // no code: "This land enters tapped." and "{T}: Add {B} or {G}." together
+    // describe the whole card.
+    if card.types.is_permanent() {
+        for clause in oracle.split(['\n', ';']) {
+            absorb_data_line(clause.trim(), &mut card);
+        }
+    }
+
     card.verified =
         unknown_keywords.is_empty() && text_is_fully_covered(oracle, keywords, &card, db);
     Ok(card)
+}
+
+/// If `clause` states a fact the data model has a field for, set the field and
+/// return true. The clause list here must match `covered_data_line` exactly:
+/// absorbing a line without covering it would leave good cards unverified, and
+/// covering one without absorbing it would verify cards whose rules are ignored.
+fn absorb_data_line(clause: &str, card: &mut CardData) -> bool {
+    if clause == "This land enters tapped." && card.types.has(TypeSet::LAND) {
+        card.enters_tapped = true;
+        return true;
+    }
+    if let Some(produced) = parse_mana_ability(clause) {
+        // A second mana line (e.g. "{T}: Add {C}" plus a conditional filter
+        // line) cannot be represented; keep the first and let verification
+        // fail on the second, which imports the card unverified.
+        if card.produces_amount == 0 && !card.produces_colorless {
+            match produced {
+                Produced::Colors(set) => card.produces = set,
+                Produced::Colorless => card.produces_colorless = true,
+            }
+            card.produces_amount = 1;
+            return true;
+        }
+    }
+    false
+}
+
+fn covered_data_line(clause: &str, card: &CardData) -> bool {
+    (clause == "This land enters tapped." && card.types.has(TypeSet::LAND))
+        || parse_mana_ability(clause).is_some()
+}
+
+enum Produced {
+    Colors(ColorSet),
+    Colorless,
+}
+
+/// Parse "{T}: Add {G}." / "{T}: Add {W} or {U}." / "{T}: Add {C}.".
+///
+/// Anything beyond one mana of a fixed choice of colors — amounts over one,
+/// "any color", riders like "spend this only on..." — returns None and the card
+/// goes through the behavior path instead.
+fn parse_mana_ability(clause: &str) -> Option<Produced> {
+    let rest = clause.strip_prefix("{T}: Add ")?;
+    let rest = rest.strip_suffix('.')?;
+    if rest == "{C}" {
+        return Some(Produced::Colorless);
+    }
+    let mut set = ColorSet::EMPTY;
+    for part in rest.split(" or ") {
+        let sym = part.strip_prefix('{')?.strip_suffix('}')?;
+        let color = match sym {
+            "W" => Color::White,
+            "U" => Color::Blue,
+            "B" => Color::Black,
+            "R" => Color::Red,
+            "G" => Color::Green,
+            _ => return None,
+        };
+        set = set.union(ColorSet::of(color));
+    }
+    if set == ColorSet::EMPTY {
+        None
+    } else {
+        Some(Produced::Colors(set))
+    }
 }
 
 /// Whether a card's oracle text adds nothing beyond what the data already
@@ -154,16 +230,21 @@ fn text_is_fully_covered(oracle: &str, keywords: Keywords, card: &CardData, db: 
         if c.starts_with('(') && c.ends_with(')') {
             continue;
         }
-        // A line that is just keywords we already parsed.
-        let all_known = c
+        // Lines that were absorbed into data fields ("enters tapped", plain
+        // mana abilities) are covered by construction.
+        if covered_data_line(c, card) {
+            continue;
+        }
+        // A line that is just keywords we already parsed. Reminder text comes
+        // off *before* the comma split — "Prowess (Whenever you cast a
+        // noncreature spell, ...)" contains commas that are not separators.
+        let stripped = strip_parentheticals(c);
+        let all_known = stripped
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .all(|part| {
-                let part = part.split('(').next().unwrap_or(part).trim();
-                Keywords::parse_one(part).map_or(false, |k| keywords.has(k))
-            });
-        if all_known {
+            .all(|part| Keywords::parse_one(part).map_or(false, |k| keywords.has(k)));
+        if all_known && !stripped.trim().is_empty() {
             continue;
         }
         // Basic land reminder text.
@@ -174,6 +255,21 @@ fn text_is_fully_covered(oracle: &str, keywords: Keywords, card: &CardData, db: 
         return false;
     }
     true
+}
+
+/// Remove parenthesized reminder text. Parentheses do not nest in oracle text.
+fn strip_parentheticals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0u32;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn basic_land_color(subtypes: &[mtg_core::card::SubtypeId], db: &CardDb) -> Option<Color> {
