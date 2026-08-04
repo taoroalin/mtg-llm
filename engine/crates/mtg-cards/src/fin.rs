@@ -859,6 +859,17 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Summon: G.F. Ifrit",
         make: || Box::new(SummonIfrit),
     },
+    // "Flying / Whenever this creature attacks, surveil 1."
+    NamedBehavior {
+        name: "Il Mheg Pixie",
+        make: || Box::new(IlMhegPixie),
+    },
+    // "{2}, {T}: Surveil 1. / {6}, {T}, Sacrifice Lunatic Pandora: Destroy
+    // target nonland permanent."
+    NamedBehavior {
+        name: "Lunatic Pandora",
+        make: || Box::new(LunaticPandora),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -2162,6 +2173,93 @@ impl CardBehavior for SummonIfrit {
             discard(g, o);
             apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
         }
+        Resolution::Done
+    }
+}
+
+/// Surveil 1 as a suspended choice: the top card is real, visible state, so
+/// the pick is just where it goes (CR 701.42). Index 0 = keep on top,
+/// index 1 = graveyard.
+fn surveil1_options(g: &Game, controller: PlayerId) -> Vec<Pick> {
+    if g.library(controller).is_empty() {
+        Vec::new()
+    } else {
+        vec![Pick::Index(0), Pick::Index(1)]
+    }
+}
+
+fn surveil1_apply(g: &mut Game, controller: PlayerId, pick: Pick) {
+    if pick == Pick::Index(1) {
+        mtg_core::rules::mill_card(g, controller);
+    }
+}
+
+/// Il Mheg Pixie: attack-triggered surveil 1.
+struct IlMhegPixie;
+
+impl CardBehavior for IlMhegPixie {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind == TriggerKind::Attacks && !g.library(ctx.controller).is_empty() {
+            Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+        } else {
+            Resolution::Done
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        surveil1_options(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        surveil1_apply(g, ctx.controller, pick);
+        Resolution::Done
+    }
+}
+
+/// Lunatic Pandora: surveil engine plus a one-shot removal cash-in.
+struct LunaticPandora;
+
+impl CardBehavior for LunaticPandora {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![
+            AbilitySpec::new("{2}").tap(),
+            AbilitySpec::new("{6}")
+                .tap()
+                .sac_self()
+                .target(TargetRequirement::new(TargetKind::NonlandPermanent))
+                .effect(Effect::Destroy { what: Scope::Target(0) }),
+        ]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if index == 0 {
+            if g.library(ctx.controller).is_empty() {
+                Resolution::Done
+            } else {
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+        } else {
+            self.resolve_activated(g, index, source, ctx);
+            Resolution::Done
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        surveil1_options(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        surveil1_apply(g, ctx.controller, pick);
         Resolution::Done
     }
 }
@@ -3957,6 +4055,28 @@ mod tests {
             put(&mut g, &set, "Treno, Dark City", PlayerId::P0);
         }
         assert_eq!(b.abilities(&g, qiqirn)[1].mana.generic, 4, "three Towns: cost four");
+    }
+
+    #[test]
+    fn surveil_offers_top_or_graveyard() {
+        let set = fin();
+        let mut g = game(&set);
+        let pixie = put(&mut g, &set, "Il Mheg Pixie", PlayerId::P0);
+        let giant = set.db.find_by_name("Iron Giant").unwrap();
+        let top =
+            g.create_object(giant, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let id = set.db.find_by_name("Il Mheg Pixie").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: pixie, controller: PlayerId::P0, targets: vec![], x: 0 };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::Attacks, pixie, &ctx);
+        assert!(matches!(r, Resolution::NeedsChoice { player: PlayerId(0), .. }));
+        assert_eq!(b.choice_options(&g, pixie, 0).len(), 2);
+        // Bin it.
+        b.resume(&mut g, &ctx, 0, Pick::Index(1));
+        assert_eq!(g.zone_of(top), ZoneKind::Graveyard);
+        // Keep the next one (empty library now: trigger is a no-op).
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::Attacks, pixie, &ctx);
+        assert!(matches!(r, Resolution::Done), "empty library: nothing to surveil");
     }
 
     #[test]
