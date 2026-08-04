@@ -876,6 +876,13 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "World Map",
         make: || Box::new(WorldMap),
     },
+    // "Haste / When this creature enters, destroy target land. Its controller
+    // may search their library for a basic land card, put it onto the
+    // battlefield tapped, then shuffle."
+    NamedBehavior {
+        name: "Sandworm",
+        make: || Box::new(Sandworm),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -2323,6 +2330,74 @@ impl CardBehavior for WorldMap {
             );
         }
         mtg_core::rules::shuffle_library(g, ctx.controller);
+        Resolution::Done
+    }
+}
+
+/// Sandworm: Ravnica-style land destruction with a consolation tutor whose
+/// pick belongs to the land's controller, not Sandworm's.
+struct Sandworm;
+
+impl CardBehavior for Sandworm {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Land)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield {
+            return Resolution::Done;
+        }
+        let Some(land) = ctx.target(0).object() else { return Resolution::Done };
+        if !g.on_battlefield(land) {
+            return Resolution::Done;
+        }
+        let victim = g.controller(land);
+        mtg_core::rules::destroy_permanent(g, land);
+        // Stage encodes the chooser: 0 = P0, 1 = P1. `choice_options` cannot
+        // see the destroyed land's controller any other way.
+        Resolution::NeedsChoice { player: victim, stage: victim.0 as u16 }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, stage: u16) -> Vec<Pick> {
+        let chooser = PlayerId(stage as u8);
+        let mut picks: Vec<Pick> = g
+            .zone(mtg_core::ids::ZoneKind::Library, chooser)
+            .iter()
+            .copied()
+            .filter(|&o| {
+                g.card(o).types.has(TypeSet::LAND)
+                    && g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC)
+            })
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let chooser = PlayerId(stage as u8);
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(
+                o,
+                mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, chooser),
+            );
+            g.set_controller(o, chooser);
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            let ts = g.next_timestamp();
+            g.set_obj_timestamp(o, ts);
+            mtg_core::rules::on_permanent_entered(g, o);
+        }
+        mtg_core::rules::shuffle_library(g, chooser);
         Resolution::Done
     }
 }
@@ -4169,6 +4244,38 @@ mod tests {
         assert!(matches!(r, Resolution::Done));
         assert_eq!(g.zone_of(f), ZoneKind::Hand);
         assert_eq!(g.library(PlayerId::P0).len(), 2, "rest shuffled back");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sandworm_gives_the_victim_the_pick() {
+        let set = fin();
+        let mut g = game(&set);
+        let worm = put(&mut g, &set, "Sandworm", PlayerId::P0);
+        let land = put(&mut g, &set, "Treno, Dark City", PlayerId::P1);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        let f = g.create_object(forest, PlayerId::P1, ZoneKey::new(ZoneKind::Library, PlayerId::P1), false);
+
+        let id = set.db.find_by_name("Sandworm").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx {
+            source: worm,
+            controller: PlayerId::P0,
+            targets: vec![Target::Object(land)],
+            x: 0,
+        };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::EntersBattlefield, worm, &ctx);
+        assert!(!g.on_battlefield(land), "land destroyed");
+        assert!(
+            matches!(r, Resolution::NeedsChoice { player: PlayerId(1), .. }),
+            "the land's controller chooses"
+        );
+        let picks = b.choice_options(&g, worm, 1);
+        assert!(picks.contains(&Pick::Object(f)) && picks.contains(&Pick::Decline));
+        b.resume(&mut g, &ctx, 1, Pick::Object(f));
+        assert!(g.on_battlefield(f));
+        assert!(g.has_flag(f, mtg_core::state::ObjFlags::TAPPED), "enters tapped");
+        assert_eq!(g.controller(f), PlayerId::P1);
         g.assert_hash_consistent();
     }
 
