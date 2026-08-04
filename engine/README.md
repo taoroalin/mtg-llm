@@ -88,7 +88,7 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 307 cards imported, 33 verified (10.5%).**
+**Final Fantasy (FIN) status: all 334 faces imported, 105 verified (30.3%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`). The Town dual-land cycle and other plain
 mana producers verify from data alone via `enters_tapped` and mana-line
@@ -101,9 +101,19 @@ cargo run --release -p mtg-cli -- fin           # coverage + a 20-game smoke mat
 cargo run --release -p mtg-cli -- watch fin-heroes fin-dominion
 ```
 
-The other 280 cards import unverified and `build_deck` refuses them; FIN is
-dense with sagas, transforms, melds and equipment, which the engine does not
-model yet. Coverage grows card by card, and only through the verified gate.
+The engine grew seven capability passes for this set: activated abilities
+(CR 602) with tap/sacrifice/life costs, equipment with attach and static
+P/T/keyword/subtype grants, sagas with lore counters and chapter triggers
+(CR 714), transforming DFCs with a journaled card swap (CR 712), cast
+triggers carrying mana spent (with prowess implemented generically at the
+same hook), observed-event triggers (landfall, creature/artifact watch, life
+gain, deaths, combat damage to players), and Treasure on the mana-solver
+fast path. The remaining 241 cards import unverified and `build_deck`
+refuses them — what is left genuinely needs machinery that does not exist
+yet: player choices mid-resolution (discard, modal, scry/surveil, tutors),
+alternative and variable costs (X, kicker, cycling, affinity), copy effects,
+counters-as-keywords, vehicles, adventures, and meld. Coverage grows card by
+card, and only through the verified gate.
 
 ## Measured results
 

@@ -786,6 +786,48 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Dark Confidant",
         make: || Box::new(DarkConfidant),
     },
+    // "Create four 1/1 colorless Hero creature tokens. Then put a +1/+1
+    // counter on each creature you control."
+    NamedBehavior {
+        name: "The Crystal's Chosen",
+        make: || Box::new(CrystalsChosen),
+    },
+    // "Trample / Landfall — Whenever a land you control enters, double Tifa
+    // Lockhart's power until end of turn."
+    NamedBehavior {
+        name: "Tifa Lockhart",
+        make: || Box::new(TifaLockhart),
+    },
+    // "Haste / Selfie Shot — Whenever you cast a noncreature spell, if at
+    // least four mana was spent to cast it, create a Treasure token."
+    NamedBehavior {
+        name: "Prompto Argentum",
+        make: || Box::new(Prompto),
+    },
+    // "Target creature gets +2/+2 until end of turn. If you control three or
+    // more creatures, it gets +4/+4 until end of turn instead."
+    NamedBehavior {
+        name: "You're Not Alone",
+        make: || Box::new(YoureNotAlone),
+    },
+    // "Reach / Whenever Barret Wallace attacks, it deals damage equal to the
+    // number of equipped creatures you control to defending player."
+    NamedBehavior {
+        name: "Barret Wallace",
+        make: || Box::new(BarretWallace),
+    },
+    // "Flash / When this artifact enters, draw a card. / {2}, {T}, Sacrifice
+    // this artifact: You gain 3 life."
+    NamedBehavior {
+        name: "Instant Ramen",
+        make: || Box::new(InstantRamen),
+    },
+    // "Trample / At the beginning of your end step, if this creature didn't
+    // enter the battlefield this turn, return it to its owner's hand."
+    NamedBehavior {
+        name: "Cactuar",
+        make: || Box::new(Cactuar),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -1109,6 +1151,126 @@ impl CardBehavior for SelfBuff {
                     .count() as i16;
                 (n, 0)
             }
+        }
+    }
+}
+
+/// The Crystal's Chosen: four Heroes, then a counter on everything.
+struct CrystalsChosen;
+
+impl CardBehavior for CrystalsChosen {
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Hero", count: 4, who: Scope::You });
+        apply_effect(g, ctx, &Effect::PutPlusCounters { count: 1, what: Scope::CreaturesYouControl });
+    }
+}
+
+/// Tifa: landfall doubles her power for the turn.
+struct TifaLockhart;
+
+impl CardBehavior for TifaLockhart {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourLandEnters
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind == TriggerKind::YourLandEnters && g.on_battlefield(source) {
+            let (p, _) = mtg_core::rules::derived_pt(g, source);
+            g.pump_until_eot(source, p, 0);
+        }
+    }
+}
+
+/// Prompto: big casts pay out in Treasure.
+struct Prompto;
+
+impl CardBehavior for Prompto {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && ctx.x >= 4 {
+            apply_effect(g, ctx, &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You });
+        }
+    }
+}
+
+/// You're Not Alone: bigger with a board.
+struct YoureNotAlone;
+
+impl CardBehavior for YoureNotAlone {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let creatures = count_of(g, ctx.controller, |g, o| g.card(o).types.has(TypeSet::CREATURE));
+        let n = if creatures >= 3 { 4 } else { 2 };
+        apply_effect(g, ctx, &Effect::PumpUntilEndOfTurn { power: n, toughness: n, what: Scope::Target(0) });
+    }
+}
+
+/// Barret: attack damage scaled by equipped creatures.
+struct BarretWallace;
+
+impl CardBehavior for BarretWallace {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks {
+            return;
+        }
+        let equipped = count_of(g, ctx.controller, |g, o| {
+            g.card(o).types.has(TypeSet::CREATURE)
+                && g.battlefield().iter().any(|&e| {
+                    g.objects.attached_to[e.idx()] == o && has_subtype(g, e, "Equipment")
+                })
+        });
+        if equipped > 0 {
+            // The defending player is the non-active player in a two-player
+            // game; Barret attacks on his controller's turn.
+            g.lose_life(ctx.controller.opponent(), equipped as i32);
+        }
+    }
+}
+
+/// Instant Ramen: comfort food. Flash is data; the rest is here.
+struct InstantRamen;
+
+impl CardBehavior for InstantRamen {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::EntersBattlefield {
+            apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}")
+            .tap()
+            .sac_self()
+            .effect(Effect::GainLife { amount: 3, to: Scope::You })]
+    }
+}
+
+/// Cactuar: scurries home unless it just arrived. "Didn't enter this turn" is
+/// exactly the summoning-sickness flag on the controller's own end step.
+struct Cactuar;
+
+impl CardBehavior for Cactuar {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EndStep || g.active != ctx.controller {
+            return;
+        }
+        if g.on_battlefield(source) && !g.has_flag(source, mtg_core::state::ObjFlags::SUMMONING_SICK) {
+            let owner = g.objects.owner[source.idx()];
+            g.move_to_zone(
+                source,
+                mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner),
+            );
         }
     }
 }
@@ -3369,6 +3531,72 @@ mod tests {
         );
         assert_eq!(g.hand(PlayerId::P0).len(), 1);
         assert_eq!(g.players[PlayerId::P0.idx()].life, before - 7);
+    }
+
+    #[test]
+    fn tifa_doubles_and_cactuar_bounces() {
+        let set = fin();
+        let mut g = game(&set);
+        let tifa = put(&mut g, &set, "Tifa Lockhart", PlayerId::P0);
+        let id = set.db.find_by_name("Tifa Lockhart").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: tifa, controller: PlayerId::P0, targets: vec![], x: 0 };
+        b.resolve_trigger(&mut g, TriggerKind::YourLandEnters, tifa, &ctx);
+        assert_eq!(mtg_core::rules::derived_pt(&g, tifa).0, 2, "1 doubled");
+        b.resolve_trigger(&mut g, TriggerKind::YourLandEnters, tifa, &ctx);
+        assert_eq!(mtg_core::rules::derived_pt(&g, tifa).0, 4, "2 doubled again");
+
+        // Cactuar: sick means it stays, unsick means it bounces.
+        let cactuar = {
+            let cid = set.db.find_by_name("Cactuar").unwrap();
+            let o = g.create_object(cid, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            o
+        };
+        let cb = set.behaviors.get(set.db.get(set.db.find_by_name("Cactuar").unwrap()).behavior).unwrap();
+        g.set_active(PlayerId::P0);
+        let cctx = ResolveCtx { source: cactuar, controller: PlayerId::P0, targets: vec![], x: 0 };
+        cb.resolve_trigger(&mut g, TriggerKind::EndStep, cactuar, &cctx);
+        assert!(g.on_battlefield(cactuar), "entered this turn: stays");
+        g.clear_flag(cactuar, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        cb.resolve_trigger(&mut g, TriggerKind::EndStep, cactuar, &cctx);
+        assert_eq!(g.zone_of(cactuar), ZoneKind::Hand, "older Cactuar goes home");
+    }
+
+    #[test]
+    fn youre_not_alone_scales_with_board() {
+        let set = fin();
+        let mut g = game(&set);
+        let target = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        resolve_spell(&mut g, &set, "You're Not Alone", vec![Target::Object(target)]);
+        assert_eq!(mtg_core::rules::derived_pt(&g, target), (6, 6), "+2/+2 with one creature");
+        put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        resolve_spell(&mut g, &set, "You're Not Alone", vec![Target::Object(target)]);
+        assert_eq!(mtg_core::rules::derived_pt(&g, target), (10, 10), "+4/+4 with three");
+    }
+
+    #[test]
+    fn instant_ramen_full_card() {
+        let set = fin();
+        assert!(set.db.get(set.db.find_by_name("Instant Ramen").unwrap()).keywords.has(Keywords::FLASH));
+        let mut g = game(&set);
+        let ramen = put(&mut g, &set, "Instant Ramen", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let before = g.players[PlayerId::P0.idx()].life;
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == ramen))
+            .expect("sac ability available")
+            .clone();
+        apply_action(&mut g, &act);
+        assert!(!g.on_battlefield(ramen));
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before + 3);
     }
 
     #[test]
