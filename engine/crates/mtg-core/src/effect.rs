@@ -34,15 +34,19 @@ pub enum TriggerKind {
     Upkeep = 3,
     Attacks = 4,
     EndStep = 5,
+    /// The controller cast a noncreature spell. `ResolveCtx::x` carries the
+    /// mana spent to cast it, for the "if at least four mana was spent" family.
+    CastNoncreature = 6,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 5] = [
+    pub const ALL: [TriggerKind; 6] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
         TriggerKind::Attacks,
         TriggerKind::EndStep,
+        TriggerKind::CastNoncreature,
     ];
 
     #[inline(always)]
@@ -53,6 +57,7 @@ impl TriggerKind {
             3 => Some(TriggerKind::Upkeep),
             4 => Some(TriggerKind::Attacks),
             5 => Some(TriggerKind::EndStep),
+            6 => Some(TriggerKind::CastNoncreature),
             _ => None,
         }
     }
@@ -64,6 +69,7 @@ impl TriggerKind {
             TriggerKind::Upkeep => "at upkeep",
             TriggerKind::Attacks => "attacks",
             TriggerKind::EndStep => "at end step",
+            TriggerKind::CastNoncreature => "cast a noncreature spell",
         }
     }
 }

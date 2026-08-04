@@ -90,6 +90,13 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         darkstar.verified = true;
         db.add(darkstar);
 
+        let wizard_subtype = db.intern_subtype("Wizard");
+        let mut wizard = mtg_core::card::CardData::creature("Wizard", "", 0, 1);
+        wizard.colors = mtg_core::mana::ColorSet::of(Color::Black);
+        wizard.subtypes = vec![wizard_subtype];
+        wizard.verified = true;
+        db.add(wizard);
+
         let moogle_subtype = db.intern_subtype("Moogle");
         let mut moogle = mtg_core::card::CardData::creature("Moogle", "", 1, 2)
             .with_keywords(Keywords::LIFELINK);
@@ -414,6 +421,72 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Rufus Shinra",
         make: || Box::new(RufusShinra),
+    },
+    // The 0/1 black Wizard token's own text: "Whenever you cast a noncreature
+    // spell, this token deals 1 damage to each opponent."
+    NamedBehavior {
+        name: "Wizard",
+        make: || {
+            Triggered::on(
+                TriggerKind::CastNoncreature,
+                vec![Effect::DealDamage { amount: 1, to: Scope::Opponent }],
+            )
+        },
+    },
+    // "Prowess / Whenever Queen Brahne attacks, create a 0/1 black Wizard
+    // creature token with ..." (prowess itself is generic engine data)
+    NamedBehavior {
+        name: "Queen Brahne",
+        make: || {
+            Triggered::on(
+                TriggerKind::Attacks,
+                vec![Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You }],
+            )
+        },
+    },
+    // "When this creature enters, create a 0/1 black Wizard creature token
+    // with ..."
+    NamedBehavior {
+        name: "Mysidian Elder",
+        make: || {
+            Triggered::on(
+                TriggerKind::EntersBattlefield,
+                vec![Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You }],
+            )
+        },
+    },
+    // "Flying, deathtouch / Whenever you cast a noncreature spell, Black Waltz
+    // No. 3 deals 2 damage to each opponent."
+    NamedBehavior {
+        name: "Black Waltz No. 3",
+        make: || {
+            Triggered::on(
+                TriggerKind::CastNoncreature,
+                vec![Effect::DealDamage { amount: 2, to: Scope::Opponent }],
+            )
+        },
+    },
+    // "You draw two cards and you lose 2 life. Create a 0/1 black Wizard
+    // creature token with ... / Wizards you control get +1/+0 and gain lifelink
+    // until end of turn."
+    NamedBehavior {
+        name: "Circle of Power",
+        make: || Box::new(CircleOfPower),
+    },
+    // "Whenever you cast a noncreature spell, create a 1/1 colorless Hero
+    // creature token. If four or more mana was spent to cast that spell, draw
+    // two cards. If eight or more, sacrifice Tellah and it deals that much
+    // damage to each opponent."
+    NamedBehavior {
+        name: "Tellah, Great Sage",
+        make: || Box::new(Tellah),
+    },
+    // "Whenever you cast a noncreature spell, Shantotto gets +X/+0 until end of
+    // turn, where X is the amount of mana spent to cast that spell. If X is 4
+    // or more, draw a card."
+    NamedBehavior {
+        name: "Shantotto, Tactician Magician",
+        make: || Box::new(Shantotto),
     },
 ];
 
@@ -795,6 +868,77 @@ fn count_of(g: &Game, p: PlayerId, pred: impl Fn(&Game, ObjId) -> bool) -> usize
     g.permanents_of(p).filter(|o| pred(g, *o)).count()
 }
 
+fn has_subtype(g: &Game, o: ObjId, name: &str) -> bool {
+    g.card(o).subtypes.iter().any(|s| g.db.subtype_name(*s) == name)
+}
+
+/// Circle of Power: draw 2, lose 2, Wizard token, then Wizards get +1/+0 and
+/// lifelink until end of turn.
+struct CircleOfPower;
+
+impl CardBehavior for CircleOfPower {
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::DrawCards { count: 2, who: Scope::You });
+        apply_effect(g, ctx, &Effect::LoseLife { amount: 2, to: Scope::You });
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You });
+        let wizards: Vec<ObjId> = g
+            .permanents_of(ctx.controller)
+            .filter(|o| has_subtype(g, *o, "Wizard"))
+            .collect();
+        for o in wizards {
+            g.pump_until_eot(o, 1, 0);
+            g.grant_keywords_until_eot(o, Keywords::LIFELINK);
+        }
+    }
+}
+
+/// Tellah, Great Sage: escalating rewards by mana spent on the cast.
+struct Tellah;
+
+impl CardBehavior for Tellah {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::CastNoncreature {
+            return;
+        }
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Hero", count: 1, who: Scope::You });
+        if ctx.x >= 4 {
+            apply_effect(g, ctx, &Effect::DrawCards { count: 2, who: Scope::You });
+        }
+        if ctx.x >= 8 && g.on_battlefield(source) {
+            // Sacrifice bypasses indestructible (it is not destruction).
+            mtg_core::rules::move_to_graveyard(g, source);
+            apply_effect(
+                g,
+                ctx,
+                &Effect::DealDamage { amount: ctx.x as i32, to: Scope::Opponent },
+            );
+        }
+    }
+}
+
+/// Shantotto: +X/+0 until end of turn per cast, X = mana spent; X >= 4 draws.
+struct Shantotto;
+
+impl CardBehavior for Shantotto {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::CastNoncreature {
+            return;
+        }
+        if g.on_battlefield(source) {
+            g.pump_until_eot(source, ctx.x as i16, 0);
+        }
+        if ctx.x >= 4 {
+            apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,8 +975,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 imported + 5 basics + Hero, Darkstar and Moogle tokens.
-        assert_eq!(c.total, 315);
+        // 307 imported + 5 basics + Hero, Darkstar, Wizard and Moogle tokens.
+        assert_eq!(c.total, 316);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -1218,6 +1362,115 @@ mod tests {
             .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Darkstar")
             .count();
         assert_eq!(darkstars, 1, "the intervening 'if' stops a second Darkstar");
+    }
+
+    #[test]
+    fn casting_a_noncreature_spell_fires_prowess_and_watchers() {
+        let set = fin();
+        let mut g = game(&set);
+        // Queen Brahne has printed prowess; the Wizard token watches casts.
+        let brahne = put(&mut g, &set, "Queen Brahne", PlayerId::P0);
+        let wizard_id = set.db.find_by_name("Wizard").unwrap();
+        let wizard = g.create_object(
+            wizard_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            true,
+        );
+        // Mana to pay for Overkill ({2}{B}).
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let overkill = set.db.find_by_name("Overkill").unwrap();
+        let spell =
+            g.create_object(overkill, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .expect("Overkill should be castable at the opposing creature")
+            .clone();
+        let p1_life = g.players[PlayerId::P1.idx()].life;
+        apply_action(&mut g, &cast);
+
+        // Prowess applied immediately on cast.
+        assert_eq!(mtg_core::rules::derived_pt(&g, brahne), (3, 2), "prowess +1/+1");
+        // The Wizard's trigger is queued, and resolves after the spell.
+        settle(&mut g);
+        assert_eq!(
+            g.players[PlayerId::P1.idx()].life,
+            p1_life - 1,
+            "Wizard token pinged the opponent"
+        );
+        assert!(!g.on_battlefield(victim), "Overkill resolved too");
+        let _ = wizard;
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn tellah_scales_with_mana_spent() {
+        let set = fin();
+        let mut g = game(&set);
+        let tellah = put(&mut g, &set, "Tellah, Great Sage", PlayerId::P0);
+        let id = set.db.find_by_name("Tellah, Great Sage").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let p1_life = g.players[PlayerId::P1.idx()].life;
+
+        // A cheap spell: token only.
+        let ctx1 = ResolveCtx { source: tellah, controller: PlayerId::P0, targets: vec![], x: 2 };
+        b.resolve_trigger(&mut g, TriggerKind::CastNoncreature, tellah, &ctx1);
+        assert!(g.on_battlefield(tellah));
+
+        // An eight-mana spell: sacrifice and burn for eight.
+        let ctx8 = ResolveCtx { source: tellah, controller: PlayerId::P0, targets: vec![], x: 8 };
+        b.resolve_trigger(&mut g, TriggerKind::CastNoncreature, tellah, &ctx8);
+        assert!(!g.on_battlefield(tellah), "Tellah is sacrificed at eight mana");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1_life - 8);
+        let heroes = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Hero")
+            .count();
+        assert_eq!(heroes, 2, "one Hero per trigger");
+    }
+
+    #[test]
+    fn shantotto_pumps_by_mana_spent() {
+        let set = fin();
+        let mut g = game(&set);
+        let shantotto = put(&mut g, &set, "Shantotto, Tactician Magician", PlayerId::P0);
+        let id = set.db.find_by_name("Shantotto, Tactician Magician").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: shantotto, controller: PlayerId::P0, targets: vec![], x: 5 };
+        b.resolve_trigger(&mut g, TriggerKind::CastNoncreature, shantotto, &ctx);
+        assert_eq!(mtg_core::rules::derived_pt(&g, shantotto), (5, 4), "0/4 plus +5/+0");
+    }
+
+    #[test]
+    fn circle_of_power_buffs_wizards_only() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for _ in 0..4 {
+            g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let before = g.players[PlayerId::P0.idx()].life;
+        resolve_spell(&mut g, &set, "Circle of Power", vec![]);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before - 2);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2);
+        let wizard = g
+            .permanents_of(PlayerId::P0)
+            .find(|o| set.db.get(g.objects.card[o.idx()]).name == "Wizard")
+            .expect("token created");
+        assert_eq!(mtg_core::rules::derived_pt(&g, wizard), (1, 1), "0/1 plus +1/+0");
+        assert!(g.keywords(wizard).has(Keywords::LIFELINK));
+        assert!(!g.keywords(toad).has(Keywords::LIFELINK), "non-Wizards untouched");
     }
 
     #[test]

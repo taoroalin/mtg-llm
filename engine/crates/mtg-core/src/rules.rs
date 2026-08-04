@@ -79,15 +79,13 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
 /// player would receive priority (CR 603.3). It does **not** run here: between
 /// the event and the ability resolving, players get priority and the board can
 /// change, which is exactly what makes running triggers inline wrong.
-pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) {
+pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<ObjId> {
     let card = g.objects.card[source.idx()];
     let behavior = g.db.get(card).behavior;
     let registry = g.behaviors.clone();
-    let Some(b) = registry.get(behavior) else {
-        return;
-    };
+    let b = registry.get(behavior)?;
     if !b.triggers_on(kind) {
-        return;
+        return None;
     }
 
     let controller = g.objects.controller[source.idx()];
@@ -109,6 +107,30 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) {
         let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
         if opts.len() == 1 {
             g.set_stack_targets(ability, &opts);
+        }
+    }
+    Some(ability)
+}
+
+/// Fire everything that watches "you cast a noncreature spell" (CR 603.2).
+///
+/// Called from the cast action itself. Prowess is implemented here generically —
+/// it is the same event, and doing it per-card would mean a behavior for every
+/// prowess creature in every set.
+pub fn on_cast_noncreature(g: &mut Game, caster: PlayerId, spell: ObjId) {
+    if !g.profile.has_prowess && !g.profile.has_custom_behavior {
+        return;
+    }
+    let mana_spent = g.card(spell).mana_cost.mana_value() as u16;
+    let watchers: Vec<ObjId> = g.permanents_of(caster).collect();
+    for o in watchers {
+        if g.keywords(o).has(Keywords::PROWESS) {
+            g.pump_until_eot(o, 1, 1);
+        }
+        if let Some(ability) = queue_trigger(g, o, TriggerKind::CastNoncreature) {
+            // Carry the mana spent so "if at least four mana was spent to cast
+            // it" conditions can be checked at resolution.
+            g.set_x_value(ability, mana_spent);
         }
     }
 }

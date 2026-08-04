@@ -711,6 +711,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);
+            if !g.card(*card).types.has(TypeSet::CREATURE) {
+                rules::on_cast_noncreature(g, p, *card);
+            }
             g.set_passes(0);
             g.set_priority(p);
         }

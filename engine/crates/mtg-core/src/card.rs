@@ -334,6 +334,9 @@ impl CardDb {
             if c.keywords.0 & Keywords::EVASION.0 != 0 {
                 p.has_evasion = true;
             }
+            if c.keywords.has(Keywords::PROWESS) {
+                p.has_prowess = true;
+            }
             if c.types.has(TypeSet::PLANESWALKER) {
                 p.has_planeswalkers = true;
             }
@@ -370,6 +373,9 @@ pub struct MatchProfile {
     pub has_evasion: bool,
     pub has_planeswalkers: bool,
     pub has_custom_behavior: bool,
+    /// Any prowess in the pool. Prowess is implemented generically at the
+    /// cast-a-noncreature-spell hook, so this gates that sweep.
+    pub has_prowess: bool,
     /// Any legendary card in the pool. Off → the legend-rule scan in
     /// state-based actions is provably dead work.
     pub has_legendary: bool,
