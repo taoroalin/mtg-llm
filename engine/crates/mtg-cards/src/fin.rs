@@ -870,6 +870,12 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Lunatic Pandora",
         make: || Box::new(LunaticPandora),
     },
+    // "{1}, {T}, Sacrifice: search your library for a basic land card, reveal
+    // it, put it into your hand, then shuffle. / {3}, ...: any land card."
+    NamedBehavior {
+        name: "World Map",
+        make: || Box::new(WorldMap),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -2260,6 +2266,63 @@ impl CardBehavior for LunaticPandora {
     }
     fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
         surveil1_apply(g, ctx.controller, pick);
+        Resolution::Done
+    }
+}
+
+/// World Map: two tutors differing in cost and how wide they search. The
+/// pick is which matching library card to take (or Decline — a search "may"
+/// fail to find); the shuffle afterward is deterministic, keyed on state.
+struct WorldMap;
+
+impl WorldMap {
+    fn matches(g: &Game, o: ObjId, basic_only: bool) -> bool {
+        let card = g.card(o);
+        card.types.has(TypeSet::LAND)
+            && (!basic_only || card.supertypes.has(mtg_core::card::SuperTypes::BASIC))
+    }
+    fn picks(g: &Game, p: PlayerId, basic_only: bool) -> Vec<Pick> {
+        let mut picks: Vec<Pick> = g
+            .zone(mtg_core::ids::ZoneKind::Library, p)
+            .iter()
+            .copied()
+            .filter(|&o| Self::matches(g, o, basic_only))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+}
+
+impl CardBehavior for WorldMap {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![
+            AbilitySpec::new("{1}").tap().sac_self(),
+            AbilitySpec::new("{3}").tap().sac_self(),
+        ]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        // Stage doubles as "which ability": 0 = basics only, 1 = any land.
+        let _ = g;
+        Resolution::NeedsChoice { player: ctx.controller, stage: index as u16 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        Self::picks(g, g.controller(source), stage == 0)
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(
+                o,
+                mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, ctx.controller),
+            );
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
         Resolution::Done
     }
 }
@@ -4077,6 +4140,36 @@ mod tests {
         // Keep the next one (empty library now: trigger is a no-op).
         let r = b.resolve_trigger_staged(&mut g, TriggerKind::Attacks, pixie, &ctx);
         assert!(matches!(r, Resolution::Done), "empty library: nothing to surveil");
+    }
+
+    #[test]
+    fn world_map_tutors_and_shuffles() {
+        let set = fin();
+        let mut g = game(&set);
+        let map = put(&mut g, &set, "World Map", PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        let town = set.db.find_by_name("Treno, Dark City").unwrap();
+        let giant = set.db.find_by_name("Iron Giant").unwrap();
+        let f = g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let t = g.create_object(town, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        g.create_object(giant, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+
+        let id = set.db.find_by_name("World Map").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        // Basic-only search: Forest and Decline, not the Town.
+        let picks0 = b.choice_options(&g, map, 0);
+        assert!(picks0.contains(&Pick::Object(f)));
+        assert!(!picks0.contains(&Pick::Object(t)), "Towns are not basic");
+        assert!(picks0.contains(&Pick::Decline), "a search may fail to find");
+        // Any-land search sees both.
+        assert!(b.choice_options(&g, map, 1).contains(&Pick::Object(t)));
+
+        let ctx = ResolveCtx { source: map, controller: PlayerId::P0, targets: vec![], x: 0 };
+        let r = b.resume(&mut g, &ctx, 0, Pick::Object(f));
+        assert!(matches!(r, Resolution::Done));
+        assert_eq!(g.zone_of(f), ZoneKind::Hand);
+        assert_eq!(g.library(PlayerId::P0).len(), 2, "rest shuffled back");
+        g.assert_hash_consistent();
     }
 
     #[test]

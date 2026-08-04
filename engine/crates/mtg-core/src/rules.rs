@@ -183,6 +183,34 @@ pub fn transform(g: &mut Game, o: ObjId) -> bool {
     true
 }
 
+/// Shuffle a library deterministically, keyed on the current state hash.
+///
+/// The engine is a perfect-information solver: a shuffle only has to produce
+/// *some* well-defined order, reproducibly, so search results are stable. A
+/// state-keyed xorshift permutation does that without carrying an RNG in the
+/// game state.
+pub fn shuffle_library(g: &mut Game, p: PlayerId) {
+    let n = g.library(p).len();
+    if n < 2 {
+        return;
+    }
+    let mut seed = g.hash | 1;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Fisher-Yates over zone positions, expressed as journaled re-appends:
+    // draw out a random card and push it to the back, n times.
+    for _ in 0..n {
+        let lib = g.zone(ZoneKind::Library, p);
+        let idx = (next() % lib.len() as u64) as usize;
+        let card = lib[idx];
+        g.move_to_zone(card, ZoneKey::new(ZoneKind::Library, p));
+    }
+}
+
 /// Gain life and notify "whenever you gain life" watchers (CR 603.2, 118.16).
 pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
     g.gain_life(p, amount);
