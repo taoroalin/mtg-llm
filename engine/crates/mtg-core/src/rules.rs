@@ -132,6 +132,17 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<O
 /// entry through one door.
 pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     queue_trigger(g, o, TriggerKind::EntersBattlefield);
+    // A saga enters with its first lore counter (CR 714.3). Lore lives in the
+    // x_value column, which permanents otherwise never use — the +1/+1 counter
+    // column is taken, since these sagas are also creatures.
+    if let Some(b) = g.behaviors.clone().get(g.card(o).behavior) {
+        if b.saga_chapters() > 0 {
+            g.set_x_value(o, 1);
+            if let Some(a) = queue_trigger(g, o, TriggerKind::Chapter) {
+                g.set_x_value(a, 1);
+            }
+        }
+    }
     if !g.profile.has_custom_behavior {
         return;
     }
@@ -442,6 +453,40 @@ pub fn state_based_actions(g: &mut Game) -> bool {
             for o in doomed {
                 move_to_graveyard(g, o);
                 changed = true;
+            }
+        }
+
+        // Sagas with their final chapter done are sacrificed (CR 714.4),
+        // once no chapter ability of theirs is still pending or on the stack.
+        if g.profile.has_custom_behavior {
+            let sagas: Vec<(ObjId, u8)> = g
+                .battlefield()
+                .iter()
+                .filter_map(|&o| {
+                    g.behaviors
+                        .get(g.card(o).behavior)
+                        .map(|b| (o, b.saga_chapters()))
+                        .filter(|(_, n)| *n > 0)
+                })
+                .collect();
+            for (saga, chapters) in sagas {
+                if g.objects.x_value[saga.idx()] < chapters as u16 {
+                    continue;
+                }
+                let chapter_pending = (0..g.objects.card.len()).any(|i| {
+                    let o = ObjId(i as u16);
+                    g.has_flag(o, ObjFlags::IS_ABILITY)
+                        && g.objects.ability_source[i] == saga
+                        && g.objects.ability_kind[i] == TriggerKind::Chapter as u8
+                        && matches!(
+                            g.zone_of(o),
+                            ZoneKind::Stack | ZoneKind::PendingTrigger
+                        )
+                });
+                if !chapter_pending {
+                    move_to_graveyard(g, saga);
+                    changed = true;
+                }
             }
         }
 
@@ -829,6 +874,28 @@ fn begin_step(g: &mut Game) {
             }
         }
         Step::Draw => {
+            // Sagas add a lore counter after their controller's draw step
+            // begins (CR 714.3b), each queuing its next chapter.
+            if g.profile.has_custom_behavior {
+                let sagas: Vec<(ObjId, u8)> = g
+                    .permanents_of(g.active)
+                    .filter_map(|o| {
+                        g.behaviors
+                            .get(g.card(o).behavior)
+                            .map(|b| (o, b.saga_chapters()))
+                            .filter(|(_, n)| *n > 0)
+                    })
+                    .collect();
+                for (saga, chapters) in sagas {
+                    let lore = g.objects.x_value[saga.idx()] + 1;
+                    g.set_x_value(saga, lore);
+                    if lore <= chapters as u16 {
+                        if let Some(a) = queue_trigger(g, saga, TriggerKind::Chapter) {
+                            g.set_x_value(a, lore);
+                        }
+                    }
+                }
+            }
             // The player who takes the first turn skips their first draw
             // (CR 103.7a) — *whoever* that is. This was hardcoded to P0, which
             // handed P0 every decking race in both orientations: under

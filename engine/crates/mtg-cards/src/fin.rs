@@ -110,6 +110,23 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         treasure.verified = true;
         db.add(treasure);
 
+        let knight_subtype = db.intern_subtype("Knight");
+        let mut knight = mtg_core::card::CardData::creature("Knight", "", 2, 2);
+        knight.colors = mtg_core::mana::ColorSet::of(Color::White);
+        knight.subtypes = vec![knight_subtype];
+        knight.verified = true;
+        db.add(knight);
+
+        // "2/2 green Bird ... 'Whenever a land you control enters, this token
+        // gets +1/+0 until end of turn.'" — shared by Fat Chocobo, Choco-Comet
+        // and Gysahl Greens.
+        let bird_subtype = db.intern_subtype("Bird");
+        let mut bird = mtg_core::card::CardData::creature("Bird", "", 2, 2);
+        bird.colors = mtg_core::mana::ColorSet::of(Color::Green);
+        bird.subtypes = vec![bird_subtype];
+        bird.verified = true;
+        db.add(bird);
+
         let moogle_subtype = db.intern_subtype("Moogle");
         let mut moogle = mtg_core::card::CardData::creature("Moogle", "", 1, 2)
             .with_keywords(Keywords::LIFELINK);
@@ -709,6 +726,46 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Thief's Knife",
         make: || Box::new(ThiefsKnife),
+    },
+    // The landfall Bird token's own text.
+    NamedBehavior {
+        name: "Bird",
+        make: || Box::new(BirdToken),
+    },
+    // Summon: Primal Odin — I destroy; II win-on-damage; III draw 2, drain 2.
+    NamedBehavior {
+        name: "Summon: Primal Odin",
+        make: || Box::new(SummonOdin),
+    },
+    // Summon: Esper Ramuh — I graveyard-scaled bolt; II,III Wizards +1/+0.
+    NamedBehavior {
+        name: "Summon: Esper Ramuh",
+        make: || Box::new(SummonRamuh),
+    },
+    // Summon: Titan — I mill 5; II mass land reanimation; III pump by lands.
+    NamedBehavior {
+        name: "Summon: Titan",
+        make: || Box::new(SummonTitan),
+    },
+    // Summon: Choco/Mog — I-IV other creatures +1/+0 until end of turn.
+    NamedBehavior {
+        name: "Summon: Choco/Mog",
+        make: || Box::new(SummonChocoMog),
+    },
+    // Summon: Primal Garuda — I 4 damage to tapped; II,III pump + flying.
+    NamedBehavior {
+        name: "Summon: Primal Garuda",
+        make: || Box::new(SummonGaruda),
+    },
+    // Summon: Fat Chocobo — I Bird token; II-IV mass trample.
+    NamedBehavior {
+        name: "Summon: Fat Chocobo",
+        make: || Box::new(SummonFatChocobo),
+    },
+    // Summon: Bahamut — I,II destroy up to one; III draw 2; IV Mega Flare.
+    NamedBehavior {
+        name: "Summon: Bahamut",
+        make: || Box::new(SummonBahamut),
     },
 ];
 
@@ -1605,6 +1662,306 @@ impl CardBehavior for ThiefsKnife {
     }
 }
 
+/// The 2/2 Bird token: landfall pump.
+struct BirdToken;
+
+impl CardBehavior for BirdToken {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourLandEnters
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind == TriggerKind::YourLandEnters && g.on_battlefield(source) {
+            g.pump_until_eot(source, 1, 0);
+        }
+    }
+}
+
+/// Shared saga skeleton: chapter dispatch with the chapter number in ctx.x.
+macro_rules! saga {
+    ($name:ident, $chapters:expr, |$g:ident, $source:ident, $ctx:ident, $ch:ident| $body:block) => {
+        struct $name;
+        impl CardBehavior for $name {
+            fn saga_chapters(&self) -> u8 {
+                $chapters
+            }
+            fn triggers_on(&self, kind: TriggerKind) -> bool {
+                kind == TriggerKind::Chapter
+            }
+            fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+                if kind == TriggerKind::Chapter {
+                    // The chapter about to be queued is lore as it stands.
+                    Self::chapter_targets(g, source, g.objects.x_value[source.idx()])
+                } else {
+                    Vec::new()
+                }
+            }
+            fn resolve_trigger(&self, $g: &mut Game, kind: TriggerKind, $source: ObjId, $ctx: &ResolveCtx) {
+                if kind != TriggerKind::Chapter {
+                    return;
+                }
+                let $ch = $ctx.x as u16;
+                $body
+            }
+        }
+    };
+}
+
+/// Summon: Primal Odin. Bespoke rather than via the saga macro: chapter II
+/// grants an ability that has to keep watching combat afterward.
+struct SummonOdin;
+
+impl CardBehavior for SummonOdin {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::Chapter | TriggerKind::CombatDamageToPlayer)
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Chapter && g.objects.x_value[source.idx()] == 1 {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::Chapter => match ctx.x {
+                1 => {
+                    if let Some(t) = ctx.target(0).object() {
+                        if g.on_battlefield(t) {
+                            mtg_core::rules::destroy_permanent(g, t);
+                        }
+                    }
+                }
+                // II is the Zantetsuken grant, handled below as a watcher.
+                3 => {
+                    apply_effect(g, ctx, &Effect::DrawCards { count: 2, who: Scope::You });
+                    apply_effect(g, ctx, &Effect::LoseLife { amount: 2, to: Scope::EachPlayer });
+                }
+                _ => {}
+            },
+            TriggerKind::CombatDamageToPlayer => {
+                // "Whenever this creature deals combat damage to a player,
+                // that player loses the game" — live once chapter II resolved
+                // (lore >= 2) and only for Odin's own damage.
+                let dealer = ObjId(ctx.x as u16);
+                if dealer == source
+                    && g.on_battlefield(source)
+                    && g.objects.x_value[source.idx()] >= 2
+                {
+                    let loser = ctx.controller.opponent();
+                    g.set_lost(loser, true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+saga!(SummonRamuh, 3, |g, source, ctx, ch| {
+    match ch {
+        1 => {
+            let n = g
+                .zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller)
+                .iter()
+                .filter(|o| {
+                    let ty = g.card(**o).types;
+                    !ty.has(TypeSet::CREATURE) && !ty.has(TypeSet::LAND)
+                })
+                .count() as i32;
+            apply_effect(g, ctx, &Effect::DealDamage { amount: n, to: Scope::Target(0) });
+            let _ = source;
+        }
+        2 | 3 => {
+            let wizards: Vec<ObjId> = g
+                .permanents_of(ctx.controller)
+                .filter(|&o| g.card(o).types.has(TypeSet::CREATURE) && has_subtype(g, o, "Wizard"))
+                .collect();
+            for w in wizards {
+                g.pump_until_eot(w, 1, 0);
+            }
+        }
+        _ => {}
+    }
+});
+
+impl SummonRamuh {
+    fn chapter_targets(_g: &Game, _source: ObjId, lore: u16) -> Vec<TargetRequirement> {
+        if lore == 1 {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+saga!(SummonTitan, 3, |g, source, ctx, ch| {
+    match ch {
+        1 => apply_effect(g, ctx, &Effect::Mill { count: 5, who: Scope::You }),
+        2 => {
+            let lands: Vec<ObjId> = g
+                .zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller)
+                .iter()
+                .copied()
+                .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+                .collect();
+            for land in lands {
+                let owner = g.objects.owner[land.idx()];
+                g.move_to_zone(
+                    land,
+                    mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner),
+                );
+                g.set_controller(land, ctx.controller);
+                g.add_flag(land, mtg_core::state::ObjFlags::TAPPED);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(land, ts);
+                mtg_core::rules::on_permanent_entered(g, land);
+            }
+        }
+        3 => {
+            if let Some(t) = ctx.target(0).object() {
+                if g.on_battlefield(t) {
+                    let x = count_of(g, ctx.controller, |g, o| g.card(o).types.has(TypeSet::LAND))
+                        as i16;
+                    g.pump_until_eot(t, x, x);
+                    g.grant_keywords_until_eot(t, Keywords::TRAMPLE);
+                }
+            }
+            let _ = source;
+        }
+        _ => {}
+    }
+});
+
+impl SummonTitan {
+    fn chapter_targets(_g: &Game, source: ObjId, lore: u16) -> Vec<TargetRequirement> {
+        if lore == 3 {
+            // "another target creature you control"
+            let _ = source;
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+saga!(SummonChocoMog, 4, |g, source, ctx, ch| {
+    if (1..=4).contains(&ch) {
+        let others: Vec<ObjId> = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| o != source && g.card(o).types.has(TypeSet::CREATURE))
+            .collect();
+        for o in others {
+            g.pump_until_eot(o, 1, 0);
+        }
+    }
+});
+
+impl SummonChocoMog {
+    fn chapter_targets(_g: &Game, _source: ObjId, _lore: u16) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
+}
+
+saga!(SummonGaruda, 3, |g, source, ctx, ch| {
+    match ch {
+        1 => {
+            if let Some(t) = ctx.target(0).object() {
+                if g.on_battlefield(t) {
+                    g.add_damage(t, 4);
+                    mtg_core::rules::state_based_actions(g);
+                }
+            }
+            let _ = source;
+        }
+        2 | 3 => {
+            if let Some(t) = ctx.target(0).object() {
+                if g.on_battlefield(t) {
+                    g.pump_until_eot(t, 1, 0);
+                    g.grant_keywords_until_eot(t, Keywords::FLYING);
+                }
+            }
+        }
+        _ => {}
+    }
+});
+
+impl SummonGaruda {
+    fn chapter_targets(g: &Game, source: ObjId, lore: u16) -> Vec<TargetRequirement> {
+        match lore {
+            1 => vec![TargetRequirement::new(TargetKind::Creature).opponent()],
+            2 | 3 => {
+                let _ = (g, source);
+                vec![TargetRequirement::new(TargetKind::Creature).yours()]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+saga!(SummonFatChocobo, 4, |g, source, ctx, ch| {
+    match ch {
+        1 => {
+            apply_effect(g, ctx, &Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You });
+            let _ = source;
+        }
+        2..=4 => {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::GrantKeywordsUntilEndOfTurn {
+                    keywords: Keywords::TRAMPLE,
+                    what: Scope::CreaturesYouControl,
+                },
+            );
+        }
+        _ => {}
+    }
+});
+
+impl SummonFatChocobo {
+    fn chapter_targets(_g: &Game, _source: ObjId, _lore: u16) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
+}
+
+saga!(SummonBahamut, 4, |g, source, ctx, ch| {
+    match ch {
+        1 | 2 => {
+            if let Some(t) = ctx.target(0).object() {
+                if g.on_battlefield(t) {
+                    mtg_core::rules::destroy_permanent(g, t);
+                }
+            }
+        }
+        3 => apply_effect(g, ctx, &Effect::DrawCards { count: 2, who: Scope::You }),
+        4 => {
+            let total: u32 = g
+                .permanents_of(ctx.controller)
+                .filter(|&o| o != source)
+                .map(|o| g.card(o).mana_cost.mana_value() as u32)
+                .sum();
+            apply_effect(
+                g,
+                ctx,
+                &Effect::DealDamage { amount: total as i32, to: Scope::Opponent },
+            );
+        }
+        _ => {}
+    }
+});
+
+impl SummonBahamut {
+    fn chapter_targets(_g: &Game, _source: ObjId, lore: u16) -> Vec<TargetRequirement> {
+        if lore <= 2 {
+            vec![TargetRequirement::new(TargetKind::NonlandPermanent).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Lion Heart: ETB Shock plus a plain +2/+1 stick.
 struct LionHeart;
 
@@ -1812,8 +2169,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 imported + 5 basics + Hero, Darkstar, Wizard, Moogle, Treasure tokens.
-        assert_eq!(c.total, 317);
+        // 307 imported + 5 basics + 7 token cards.
+        assert_eq!(c.total, 319);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -2760,6 +3117,123 @@ mod tests {
         // Two players hits: Ultimecia draws once per damaging creature (two),
         // the knife draws once (its bearer only): 3 cards.
         assert_eq!(g.hand(PlayerId::P0).len(), 3);
+    }
+
+    /// Walk a saga through its chapters by cycling whole turns.
+    fn pass_turn(g: &mut Game) {
+        let c = ConstraintSet::new();
+        let start_turn = g.turn;
+        let mut fuel = 400;
+        while g.turn == start_turn && !g.is_game_over() && fuel > 0 {
+            if !mtg_core::rules::advance_to_decision(g, &c) {
+                return;
+            }
+            let actions = legal_actions(g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::OrderTriggers(_) | Action::Discard(_)))
+                .cloned()
+                .unwrap_or(Action::PassPriority);
+            apply_action(g, &choice);
+            fuel -= 1;
+        }
+    }
+
+    #[test]
+    fn saga_walks_chapters_and_sacrifices_itself() {
+        let set = fin();
+        let mut g = game(&set);
+        // Libraries so draw steps do not deck anyone.
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..10 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let others = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+
+        // Enter Choco/Mog during a main phase — past this turn's draw step —
+        // through the real door so chapter I queues.
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let id = set.db.find_by_name("Summon: Choco/Mog").unwrap();
+        let saga = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), false);
+        g.add_flag(saga, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(&mut g, saga);
+        assert_eq!(g.objects.x_value[saga.idx()], 1, "enters with one lore counter");
+        resolve_stack(&mut g);
+        let (p, _) = mtg_core::rules::derived_pt(&g, others);
+        assert_eq!(p, 5, "chapter I: other creatures +1/+0");
+
+        // Chapters II..IV tick on P0's draw steps; after IV it is sacrificed.
+        for _ in 0..2 {
+            pass_turn(&mut g); // P1's turn
+            pass_turn(&mut g); // P0's turn (draw -> lore)
+        }
+        assert!(g.on_battlefield(saga), "three lore: still around");
+        pass_turn(&mut g);
+        pass_turn(&mut g);
+        assert!(!g.on_battlefield(saga), "after chapter IV it is sacrificed");
+        assert_eq!(g.zone_of(saga), ZoneKind::Graveyard);
+    }
+
+    #[test]
+    fn odin_zantetsuken_wins_after_chapter_two() {
+        let set = fin();
+        let mut g = game(&set);
+        let id = set.db.find_by_name("Summon: Primal Odin").unwrap();
+        let odin = put(&mut g, &set, "Summon: Primal Odin", PlayerId::P0);
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: odin, controller: PlayerId::P0, targets: vec![], x: odin.0 as u32 };
+
+        // Lore 1: combat damage is ordinary.
+        g.set_x_value(odin, 1);
+        b.resolve_trigger(&mut g, TriggerKind::CombatDamageToPlayer, odin, &ctx);
+        assert!(!g.players[PlayerId::P1.idx()].lost);
+
+        // Lore 2: Zantetsuken.
+        g.set_x_value(odin, 2);
+        b.resolve_trigger(&mut g, TriggerKind::CombatDamageToPlayer, odin, &ctx);
+        assert!(g.players[PlayerId::P1.idx()].lost, "that player loses the game");
+    }
+
+    #[test]
+    fn bahamut_mega_flare_counts_other_permanents() {
+        let set = fin();
+        let mut g = game(&set);
+        let id = set.db.find_by_name("Summon: Bahamut").unwrap();
+        let bahamut = put(&mut g, &set, "Summon: Bahamut", PlayerId::P0);
+        put(&mut g, &set, "Iron Giant", PlayerId::P0); // mv 7
+        put(&mut g, &set, "Gigantoad", PlayerId::P0); // mv 4
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let before = g.players[PlayerId::P1.idx()].life;
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::Chapter,
+            bahamut,
+            &ResolveCtx { source: bahamut, controller: PlayerId::P0, targets: vec![], x: 4 },
+        );
+        assert_eq!(g.players[PlayerId::P1.idx()].life, before - 11, "7 + 4, not Bahamut's own 9");
+    }
+
+    #[test]
+    fn titan_reanimates_lands_tapped() {
+        let set = fin();
+        let mut g = game(&set);
+        let id = set.db.find_by_name("Summon: Titan").unwrap();
+        let titan = put(&mut g, &set, "Summon: Titan", PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        let dead_land =
+            g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::Chapter,
+            titan,
+            &ResolveCtx { source: titan, controller: PlayerId::P0, targets: vec![], x: 2 },
+        );
+        assert!(g.on_battlefield(dead_land));
+        assert!(g.has_flag(dead_land, mtg_core::state::ObjFlags::TAPPED));
     }
 
     #[test]

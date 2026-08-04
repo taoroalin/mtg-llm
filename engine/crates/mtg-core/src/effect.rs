@@ -52,10 +52,12 @@ pub enum TriggerKind {
     /// A creature of the watcher's controller dealt combat damage to a player.
     /// `ResolveCtx::x` carries the dealing creature's id.
     CombatDamageToPlayer = 11,
+    /// A saga chapter (CR 714). `ResolveCtx::x` is the chapter number.
+    Chapter = 12,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 11] = [
+    pub const ALL: [TriggerKind; 12] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -67,6 +69,7 @@ impl TriggerKind {
         TriggerKind::YouGainLife,
         TriggerKind::SomethingDied,
         TriggerKind::CombatDamageToPlayer,
+        TriggerKind::Chapter,
     ];
 
     #[inline(always)]
@@ -83,6 +86,7 @@ impl TriggerKind {
             9 => Some(TriggerKind::YouGainLife),
             10 => Some(TriggerKind::SomethingDied),
             11 => Some(TriggerKind::CombatDamageToPlayer),
+            12 => Some(TriggerKind::Chapter),
             _ => None,
         }
     }
@@ -100,6 +104,7 @@ impl TriggerKind {
             TriggerKind::YouGainLife => "gained life",
             TriggerKind::SomethingDied => "a permanent died",
             TriggerKind::CombatDamageToPlayer => "dealt combat damage to a player",
+            TriggerKind::Chapter => "chapter",
         }
     }
 }
@@ -617,6 +622,12 @@ pub trait CardBehavior: Send + Sync {
         _other: ObjId,
     ) -> crate::card::Keywords {
         crate::card::Keywords::EMPTY
+    }
+
+    /// Number of chapters if this card is a Saga (CR 714); zero otherwise.
+    /// Nonzero is what marks a permanent for lore-counter bookkeeping.
+    fn saga_chapters(&self) -> u8 {
+        0
     }
 
     /// Subtypes this permanent grants to another ("... is a Wizard in
