@@ -90,11 +90,10 @@ evergreen keywords, and `build_deck` refuses unverified cards.
 
 **Final Fantasy (FIN) status: all 334 faces imported, 105 verified (30.3%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
-see `crates/mtg-cards/src/fin.rs`). The Town dual-land cycle and other plain
-mana producers verify from data alone via `enters_tapped` and mana-line
-absorption in the importer; eleven cards have hand-confirmed behaviors, each
-pinned by a test. Two all-verified decks ship — `fin-heroes` (GW) and
-`fin-dominion` (UB) — and work in `watch`, `winrate` and the harness:
+see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
+included. Data-only cards verify at import; 60+ cards carry hand-confirmed
+behaviors, each pinned by a test. Two all-verified decks ship — `fin-heroes`
+(GW) and `fin-dominion` (UB) — and work in `watch`, `winrate` and the harness:
 
 ```text
 cargo run --release -p mtg-cli -- fin           # coverage + a 20-game smoke match
