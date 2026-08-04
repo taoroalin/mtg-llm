@@ -587,6 +587,13 @@ pub trait CardBehavior: Send + Sync {
     ) -> crate::card::Keywords {
         crate::card::Keywords::EMPTY
     }
+
+    /// Subtypes this permanent grants to another ("... is a Wizard in
+    /// addition to its other types"). Layer 4 in miniature — enough for
+    /// equipment-granted classes, which is what modern sets actually print.
+    fn granted_subtypes(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> Vec<crate::card::SubtypeId> {
+        Vec::new()
+    }
 }
 
 /// Blanket behavior for a purely data-described card.

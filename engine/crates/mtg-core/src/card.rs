@@ -312,6 +312,13 @@ impl CardDb {
         &self.subtype_names[id.0 as usize]
     }
 
+    pub fn find_subtype(&self, name: &str) -> Option<SubtypeId> {
+        self.subtype_names
+            .iter()
+            .position(|s| s == name)
+            .map(|i| SubtypeId(i as u16))
+    }
+
     /// Analyze the closed world of this match and record what the rules engine
     /// can skip.
     ///

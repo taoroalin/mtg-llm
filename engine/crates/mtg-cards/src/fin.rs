@@ -547,6 +547,112 @@ const BEHAVIORS: &[NamedBehavior] = &[
             )
         },
     },
+    // The Job cycle: "Job select / Equipped creature gets ... and is a <class>
+    // in addition to its other types. / Equip {N}".
+    NamedBehavior {
+        name: "Monk's Fist",
+        make: || Box::new(Equipment::job("{2}", (1, 0), "Monk")),
+    },
+    NamedBehavior {
+        name: "Warrior's Sword",
+        make: || Box::new(Equipment::job("{5}", (3, 2), "Warrior")),
+    },
+    NamedBehavior {
+        name: "Bard's Bow",
+        make: || {
+            let mut e = Equipment::job("{6}", (2, 2), "Bard");
+            e.grants = Keywords::REACH;
+            Box::new(e)
+        },
+    },
+    NamedBehavior {
+        name: "Samurai's Katana",
+        make: || {
+            let mut e = Equipment::job("{5}", (2, 2), "Samurai");
+            e.grants = Keywords::TRAMPLE.union(Keywords::HASTE);
+            Box::new(e)
+        },
+    },
+    // "+1/+0, Knight; During your turn, equipped creature has flying."
+    NamedBehavior {
+        name: "Dragoon's Lance",
+        make: || {
+            let mut e = Equipment::job("{4}", (1, 0), "Knight");
+            e.grants_your_turn = Keywords::FLYING;
+            Box::new(e)
+        },
+    },
+    // "+2/+2 for each artifact you control, Artificer."
+    NamedBehavior {
+        name: "Machinist's Arsenal",
+        make: || {
+            let mut e = Equipment::job("{4}", (0, 0), "Artificer");
+            e.pt_per_your_artifact = (2, 2);
+            Box::new(e)
+        },
+    },
+    // "has 'Whenever you cast a noncreature spell, this creature gets +2/+0
+    // until end of turn' and is a Wizard".
+    NamedBehavior {
+        name: "Red Mage's Rapier",
+        make: || {
+            let mut e = Equipment::job("{3}", (0, 0), "Wizard");
+            e.cast_pump = (2, 0);
+            Box::new(e)
+        },
+    },
+    // "+1/+0, 'Whenever you cast a noncreature spell, this creature deals 1
+    // damage to each opponent,' Wizard".
+    NamedBehavior {
+        name: "Black Mage's Rod",
+        make: || {
+            let mut e = Equipment::job("{3}", (1, 0), "Wizard");
+            e.cast_ping = 1;
+            Box::new(e)
+        },
+    },
+    // "+1/+1, 'Whenever this creature attacks, you gain 1 life,' Cleric".
+    NamedBehavior {
+        name: "White Mage's Staff",
+        make: || {
+            let mut e = Equipment::job("{3}", (1, 1), "Cleric");
+            e.attack = AttackRider::GainLife(1);
+            Box::new(e)
+        },
+    },
+    // "+1/+0, 'Whenever this creature attacks, untap target attacking
+    // creature,' Cleric".
+    NamedBehavior {
+        name: "Sage's Nouliths",
+        make: || {
+            let mut e = Equipment::job("{3}", (1, 0), "Cleric");
+            e.attack = AttackRider::UntapTargetAttacker;
+            Box::new(e)
+        },
+    },
+    // "Whenever equipped creature attacks, destroy target creature an opponent
+    // controls. / Equipped creature gets +7/+7. / Equip {7}".
+    NamedBehavior {
+        name: "Ultima Weapon",
+        make: || {
+            let mut e = Equipment::plain("{7}", (7, 7));
+            e.attack = AttackRider::DestroyTargetOppCreature;
+            Box::new(e)
+        },
+    },
+    // "When this Equipment enters, it deals 2 damage to any target. / +2/+1 /
+    // Equip {2}".
+    NamedBehavior {
+        name: "Lion Heart",
+        make: || Box::new(LionHeart),
+    },
+    // "Flash / When this Equipment enters, attach it to target creature you
+    // control. That creature gains first strike until end of turn. / +1/+0 /
+    // Equip {1}".
+    NamedBehavior {
+        name: "Coral Sword",
+        make: || Box::new(CoralSword),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -1037,7 +1143,261 @@ impl CardBehavior for RingOfTheLucii {
 }
 
 fn has_subtype(g: &Game, o: ObjId, name: &str) -> bool {
-    g.card(o).subtypes.iter().any(|s| g.db.subtype_name(*s) == name)
+    mtg_core::rules::has_subtype_derived(g, o, name)
+}
+
+/// What happens when the equipped creature attacks.
+enum AttackRider {
+    None,
+    GainLife(i32),
+    /// "untap target attacking creature" (Sage's Nouliths).
+    UntapTargetAttacker,
+    /// "destroy target creature an opponent controls" (Ultima Weapon).
+    DestroyTargetOppCreature,
+}
+
+/// A generic Equipment: equip cost, static grants to the equipped creature,
+/// and the FIN riders that recur across the Job cycle.
+struct Equipment {
+    equip: &'static str,
+    pt: (i16, i16),
+    grants: Keywords,
+    /// "During your turn, equipped creature has ..." (Dragoon's Lance).
+    grants_your_turn: Keywords,
+    /// "... is a <class> in addition to its other types."
+    grants_subtype: Option<&'static str>,
+    /// Job select: enters with a Hero token and attaches to it.
+    job_select: bool,
+    /// "+P/+T for each artifact you control" (Machinist's Arsenal).
+    pt_per_your_artifact: (i16, i16),
+    /// "Whenever you cast a noncreature spell, this creature gets +P/+0 until
+    /// end of turn" granted to the equipped creature (Red Mage's Rapier).
+    cast_pump: (i16, i16),
+    /// "...this creature deals N damage to each opponent" (Black Mage's Rod).
+    cast_ping: i32,
+    attack: AttackRider,
+}
+
+impl Equipment {
+    fn job(equip: &'static str, pt: (i16, i16), subtype: &'static str) -> Self {
+        Equipment {
+            equip,
+            pt,
+            grants: Keywords::EMPTY,
+            grants_your_turn: Keywords::EMPTY,
+            grants_subtype: Some(subtype),
+            job_select: true,
+            pt_per_your_artifact: (0, 0),
+            cast_pump: (0, 0),
+            cast_ping: 0,
+            attack: AttackRider::None,
+        }
+    }
+    fn plain(equip: &'static str, pt: (i16, i16)) -> Self {
+        Equipment {
+            equip,
+            pt,
+            grants: Keywords::EMPTY,
+            grants_your_turn: Keywords::EMPTY,
+            grants_subtype: None,
+            job_select: false,
+            pt_per_your_artifact: (0, 0),
+            cast_pump: (0, 0),
+            cast_ping: 0,
+            attack: AttackRider::None,
+        }
+    }
+    fn equipped_to(&self, g: &Game, self_obj: ObjId) -> Option<ObjId> {
+        let to = g.objects.attached_to[self_obj.idx()];
+        (to.is_some() && g.on_battlefield(self_obj)).then_some(to)
+    }
+}
+
+impl CardBehavior for Equipment {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new(self.equip)
+            .sorcery()
+            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 || !g.on_battlefield(source) {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                g.set_attached_to(source, t);
+            }
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        match kind {
+            TriggerKind::EntersBattlefield => self.job_select,
+            TriggerKind::CastNoncreature => self.cast_pump != (0, 0) || self.cast_ping > 0,
+            TriggerKind::Attacks => !matches!(self.attack, AttackRider::None),
+            _ => false,
+        }
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        match (kind, &self.attack) {
+            (TriggerKind::Attacks, AttackRider::UntapTargetAttacker) => {
+                vec![TargetRequirement::new(TargetKind::Creature)]
+            }
+            (TriggerKind::Attacks, AttackRider::DestroyTargetOppCreature) => {
+                vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield if self.job_select => {
+                let Some(hero_card) = g.db.find_by_name("Hero") else { return };
+                let hero = g.create_object(
+                    hero_card,
+                    ctx.controller,
+                    mtg_core::ids::ZoneKey::new(
+                        mtg_core::ids::ZoneKind::Battlefield,
+                        ctx.controller,
+                    ),
+                    true,
+                );
+                g.add_flag(hero, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                if g.on_battlefield(source) {
+                    g.set_attached_to(source, hero);
+                }
+            }
+            TriggerKind::CastNoncreature => {
+                if let Some(creature) = self.equipped_to(g, source) {
+                    if self.cast_pump != (0, 0) {
+                        g.pump_until_eot(creature, self.cast_pump.0, self.cast_pump.1);
+                    }
+                    if self.cast_ping > 0 {
+                        apply_effect(
+                            g,
+                            ctx,
+                            &Effect::DealDamage { amount: self.cast_ping, to: Scope::Opponent },
+                        );
+                    }
+                }
+            }
+            TriggerKind::Attacks => match self.attack {
+                AttackRider::GainLife(n) => g.gain_life(ctx.controller, n),
+                AttackRider::UntapTargetAttacker | AttackRider::DestroyTargetOppCreature => {
+                    if let Some(t) = ctx.target(0).object() {
+                        if g.on_battlefield(t) {
+                            match self.attack {
+                                AttackRider::UntapTargetAttacker => {
+                                    g.clear_flag(t, mtg_core::state::ObjFlags::TAPPED)
+                                }
+                                _ => mtg_core::rules::destroy_permanent(g, t),
+                            }
+                        }
+                    }
+                }
+                AttackRider::None => {}
+            },
+            _ => {}
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if self.equipped_to(g, self_obj) != Some(other) {
+            return (0, 0);
+        }
+        let mut bonus = self.pt;
+        if self.pt_per_your_artifact != (0, 0) {
+            let n = count_of(g, g.controller(self_obj), |g, o| {
+                g.card(o).types.has(TypeSet::ARTIFACT)
+            }) as i16;
+            bonus.0 += self.pt_per_your_artifact.0 * n;
+            bonus.1 += self.pt_per_your_artifact.1 * n;
+        }
+        bonus
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if self.equipped_to(g, self_obj) != Some(other) {
+            return Keywords::EMPTY;
+        }
+        let mut k = self.grants;
+        if g.active == g.controller(self_obj) {
+            k = k.union(self.grants_your_turn);
+        }
+        k
+    }
+    fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
+        if self.equipped_to(g, self_obj) != Some(other) {
+            return Vec::new();
+        }
+        self.grants_subtype
+            .and_then(|n| g.db.find_subtype(n))
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Lion Heart: ETB Shock plus a plain +2/+1 stick.
+struct LionHeart;
+
+impl CardBehavior for LionHeart {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        Equipment::plain("{2}", (2, 1)).abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        Equipment::plain("{2}", (2, 1)).resolve_activated(g, index, source, ctx);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::AnyTarget)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::EntersBattlefield {
+            apply_effect(g, ctx, &Effect::DealDamage { amount: 2, to: Scope::Target(0) });
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        Equipment::plain("{2}", (2, 1)).static_pt_bonus(g, self_obj, other)
+    }
+}
+
+/// Coral Sword: flash (data), ETB attach to your creature + first strike EOT.
+struct CoralSword;
+
+impl CardBehavior for CoralSword {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        Equipment::plain("{1}", (1, 0)).abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        Equipment::plain("{1}", (1, 0)).resolve_activated(g, index, source, ctx);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) && g.on_battlefield(source) {
+                g.set_attached_to(source, t);
+                g.grant_keywords_until_eot(t, Keywords::FIRST_STRIKE);
+            }
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        Equipment::plain("{1}", (1, 0)).static_pt_bonus(g, self_obj, other)
+    }
 }
 
 /// Circle of Power: draw 2, lose 2, Wizard token, then Wizards get +1/+0 and
@@ -1840,6 +2200,114 @@ mod tests {
             .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Treasure")
             .count();
         assert_eq!(treasures, 1);
+    }
+
+    #[test]
+    fn job_select_equipment_enters_with_a_hero_attached() {
+        let set = fin();
+        let mut g = game(&set);
+        let rod = put(&mut g, &set, "Black Mage's Rod", PlayerId::P0);
+        let id = set.db.find_by_name("Black Mage's Rod").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::EntersBattlefield,
+            rod,
+            &ResolveCtx { source: rod, controller: PlayerId::P0, targets: vec![], x: 0 },
+        );
+        let hero = g
+            .permanents_of(PlayerId::P0)
+            .find(|o| set.db.get(g.objects.card[o.idx()]).name == "Hero")
+            .expect("Job select made a Hero");
+        assert_eq!(g.objects.attached_to[rod.idx()], hero);
+        // +1/+0 and Wizard-ness flow to the Hero.
+        assert_eq!(mtg_core::rules::derived_pt(&g, hero), (2, 1));
+        assert!(has_subtype(&g, hero, "Wizard"), "granted class subtype");
+        // The rod's cast trigger pings through the equipped creature.
+        let p1 = g.players[PlayerId::P1.idx()].life;
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::CastNoncreature,
+            rod,
+            &ResolveCtx { source: rod, controller: PlayerId::P0, targets: vec![], x: 2 },
+        );
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1 - 1);
+    }
+
+    #[test]
+    fn equip_moves_the_equipment_at_sorcery_speed() {
+        let set = fin();
+        let mut g = game(&set);
+        let sword = put(&mut g, &set, "Warrior's Sword", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let equip = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == sword && targets.as_slice() == [Target::Object(toad)]))
+            .expect("equip available")
+            .clone();
+        apply_action(&mut g, &equip);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.attached_to[sword.idx()], toad);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (7, 6), "4/4 plus +3/+2");
+        assert!(has_subtype(&g, toad, "Warrior"));
+
+        // Equipment coming unattached when the creature dies.
+        mtg_core::rules::destroy_permanent(&mut g, toad);
+        mtg_core::rules::state_based_actions(&mut g);
+        assert!(g.on_battlefield(sword), "equipment survives its bearer");
+        assert!(g.objects.attached_to[sword.idx()].is_none(), "and unattaches");
+    }
+
+    #[test]
+    fn dragoons_lance_grants_flying_only_on_your_turn() {
+        let set = fin();
+        let mut g = game(&set);
+        let lance = put(&mut g, &set, "Dragoon's Lance", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_attached_to(lance, toad);
+        g.set_active(PlayerId::P0);
+        assert!(mtg_core::rules::derived_keywords(&g, toad).has(Keywords::FLYING));
+        g.set_active(PlayerId::P1);
+        assert!(!mtg_core::rules::derived_keywords(&g, toad).has(Keywords::FLYING));
+    }
+
+    #[test]
+    fn ultima_weapon_attack_trigger_fires_from_the_equipment() {
+        let set = fin();
+        let mut g = game(&set);
+        let weapon = put(&mut g, &set, "Ultima Weapon", PlayerId::P0);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        g.set_attached_to(weapon, bearer);
+        assert_eq!(mtg_core::rules::derived_pt(&g, bearer), (11, 11));
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer]));
+        settle(&mut g);
+        assert!(!g.on_battlefield(victim), "the weapon's trigger destroyed it");
+    }
+
+    #[test]
+    fn machinists_arsenal_counts_artifacts() {
+        let set = fin();
+        let mut g = game(&set);
+        let arsenal = put(&mut g, &set, "Machinist's Arsenal", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_attached_to(arsenal, toad);
+        // The arsenal itself is an artifact: 4/4 + 2/2.
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (6, 6));
+        put(&mut g, &set, "Ring of the Lucii", PlayerId::P0);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (8, 8));
     }
 
     #[test]

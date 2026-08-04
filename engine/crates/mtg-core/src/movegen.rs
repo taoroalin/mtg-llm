@@ -911,6 +911,17 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                     g.add_flag(o, ObjFlags::TAPPED);
                 }
                 rules::queue_trigger(g, o, crate::effect::TriggerKind::Attacks);
+                // "Whenever equipped creature attacks" lives on the equipment;
+                // fire it for everything attached to the attacker.
+                let attached: Vec<ObjId> = g
+                    .battlefield()
+                    .iter()
+                    .copied()
+                    .filter(|&e| g.objects.attached_to[e.idx()] == o)
+                    .collect();
+                for e in attached {
+                    rules::queue_trigger(g, e, crate::effect::TriggerKind::Attacks);
+                }
             }
             // Declaring attackers is not a priority action; the active player
             // then receives priority in the same step.

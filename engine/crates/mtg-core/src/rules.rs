@@ -255,6 +255,26 @@ pub fn derived_pt(g: &Game, o: ObjId) -> (i16, i16) {
     (p + dp, t + dt)
 }
 
+/// Whether an object has a subtype, printed or granted (CR 613, layer 4).
+pub fn has_subtype_derived(g: &Game, o: ObjId, name: &str) -> bool {
+    let Some(id) = g.db.find_subtype(name) else {
+        return false;
+    };
+    if g.card(o).subtypes.contains(&id) {
+        return true;
+    }
+    if g.profile.has_custom_behavior {
+        for other in g.battlefield() {
+            if let Some(b) = g.behaviors.get(g.card(*other).behavior) {
+                if b.granted_subtypes(g, *other, o).contains(&id) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Full derived keywords including grants from other permanents.
 pub fn derived_keywords(g: &Game, o: ObjId) -> Keywords {
     let mut k = g.keywords(o);
