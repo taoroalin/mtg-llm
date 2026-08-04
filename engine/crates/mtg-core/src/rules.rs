@@ -167,6 +167,22 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     }
 }
 
+/// Transform a double-faced permanent to its other face (CR 712.8).
+///
+/// The object keeps counters, damage, attachments and tapped state; the card
+/// it refers to and its printed base P/T change. Returns false if the card has
+/// no back face.
+pub fn transform(g: &mut Game, o: ObjId) -> bool {
+    let Some(back) = g.card(o).transforms_into else {
+        return false;
+    };
+    g.set_card(o, back);
+    let card = g.db.get(back);
+    let (p, t) = (card.power, card.toughness);
+    g.set_base_pt(o, p, t);
+    true
+}
+
 /// Gain life and notify "whenever you gain life" watchers (CR 603.2, 118.16).
 pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
     g.gain_life(p, amount);

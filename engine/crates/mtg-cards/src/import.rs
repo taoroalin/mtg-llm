@@ -57,19 +57,23 @@ pub fn import(text: &str, db: &mut CardDb) -> ImportReport {
         errors: Vec::new(),
     };
 
+    let mut links: Vec<(mtg_core::ids::CardId, String)> = Vec::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         match parse_line(line, db) {
-            Ok(card) => {
+            Ok((card, back_name)) => {
                 if card.verified {
                     report.auto_verified += 1;
                 } else {
                     report.needs_behavior.push(card.name.clone());
                 }
-                db.add(card);
+                let id = db.add(card);
+                if let Some(back) = back_name {
+                    links.push((id, back));
+                }
                 report.imported += 1;
             }
             Err(e) => report
@@ -77,10 +81,20 @@ pub fn import(text: &str, db: &mut CardDb) -> ImportReport {
                 .push(format!("line {}: {e} ({raw:?})", lineno + 1)),
         }
     }
+    // Transform links resolve after every face exists; a dangling link is an
+    // error, not a silently un-transformable card.
+    for (front, back_name) in links {
+        match db.find_by_name(&back_name) {
+            Some(back) => db.get_mut(front).transforms_into = Some(back),
+            None => report
+                .errors
+                .push(format!("transform back face not found: {back_name}")),
+        }
+    }
     report
 }
 
-fn parse_line(line: &str, db: &mut CardDb) -> Result<CardData, String> {
+fn parse_line(line: &str, db: &mut CardDb) -> Result<(CardData, Option<String>), String> {
     let f: Vec<&str> = line.split('|').map(|s| s.trim()).collect();
     if f.len() < 3 {
         return Err("expected at least name|cost|type_line".into());
@@ -89,6 +103,7 @@ fn parse_line(line: &str, db: &mut CardDb) -> Result<CardData, String> {
     let pt = f.get(3).copied().unwrap_or("");
     let kw_field = f.get(4).copied().unwrap_or("");
     let oracle = f.get(5).copied().unwrap_or("");
+    let back = f.get(6).copied().filter(|s| !s.is_empty()).map(String::from);
 
     if name.is_empty() {
         return Err("empty card name".into());
@@ -138,7 +153,7 @@ fn parse_line(line: &str, db: &mut CardDb) -> Result<CardData, String> {
 
     card.verified =
         unknown_keywords.is_empty() && text_is_fully_covered(oracle, keywords, &card, db);
-    Ok(card)
+    Ok((card, back))
 }
 
 /// If `clause` states a fact the data model has a field for, set the field and

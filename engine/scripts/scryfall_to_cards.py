@@ -43,21 +43,24 @@ def clean(s):
 
 
 def card_faces(card):
-    """Yield (name, mana_cost, type_line, pt, keywords, oracle) per face.
+    """Yield (name, face, parent, transforms_into) per face.
 
-    Double-faced cards emit their front face only; the back face needs a
-    hand-written behavior anyway, and emitting both would create two cards with
-    no link between them.
+    Transforming cards emit BOTH faces as separate rows; the front face's
+    seventh column names the back face so the importer can link them.
     """
     if "card_faces" in card and card.get("layout") in (
         "transform",
         "modal_dfc",
         "double_faced_token",
     ):
-        face = card["card_faces"][0]
-        name = card.get("name", "").split(" // ")[0]
-        return [(name, face, card)]
-    return [(card.get("name", ""), card, card)]
+        faces = card["card_faces"]
+        names = [f.get("name", "") for f in faces]
+        rows = []
+        for i, face in enumerate(faces):
+            link = names[1] if i == 0 and card.get("layout") == "transform" else ""
+            rows.append((names[i], face, card, link))
+        return rows
+    return [(card.get("name", ""), card, card, "")]
 
 
 def main():
@@ -83,12 +86,12 @@ def main():
 
     seen = set()
     emitted = 0
-    print("# name | mana_cost | type_line | P/T | keywords | oracle_text")
+    print("# name | mana_cost | type_line | P/T | keywords | oracle_text | transforms_into")
     for doc in docs:
         for card in flatten(doc):
             # Scryfall returns one object per printing; the engine wants one per
             # distinct card.
-            for name, face, parent in card_faces(card):
+            for name, face, parent, link in card_faces(card):
                 if not name or name in seen:
                     continue
                 seen.add(name)
@@ -107,6 +110,7 @@ def main():
                         clean(pt),
                         clean(keywords),
                         clean(face.get("oracle_text", "")),
+                        clean(link),
                     ]
                 )
                 print(row)

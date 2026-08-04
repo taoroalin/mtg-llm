@@ -211,6 +211,8 @@ pub struct CardData {
     pub behavior: BehaviorId,
     /// "This spell can't be countered."
     pub cant_be_countered: bool,
+    /// The back face this card transforms into, if it is a transforming DFC.
+    pub transforms_into: Option<CardId>,
     /// Sacrificed as part of tapping for mana — Treasure and its relatives.
     /// Folding the sacrifice into the tap keeps these on the mana-solver fast
     /// path instead of forcing a stack round-trip for every cost payment.
@@ -475,6 +477,7 @@ impl CardData {
             produces_amount: 0,
             behavior: BehaviorId::NONE,
             cant_be_countered: false,
+            transforms_into: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: false,

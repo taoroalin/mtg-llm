@@ -767,6 +767,25 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Summon: Bahamut",
         make: || Box::new(SummonBahamut),
     },
+    // "When Exdeath enters, you gain 3 life. / At the beginning of your end
+    // step, if there are six or more permanent cards in your graveyard,
+    // transform Exdeath."
+    NamedBehavior {
+        name: "Exdeath, Void Warlock",
+        make: || Box::new(Exdeath),
+    },
+    // Back face: "Trample / Neo Exdeath's power is equal to the number of
+    // permanent cards in your graveyard."
+    NamedBehavior {
+        name: "Neo Exdeath, Dimension's End",
+        make: || Box::new(SelfBuff(SelfBuffKind::PowerPerGravePermanent)),
+    },
+    // "At the beginning of your upkeep, reveal the top card of your library
+    // and put that card into your hand. You lose life equal to its mana value."
+    NamedBehavior {
+        name: "Dark Confidant",
+        make: || Box::new(DarkConfidant),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -1032,6 +1051,8 @@ enum SelfBuffKind {
     PerYourEquipment,
     /// "+1/+1 for each noncreature, nonland card in your graveyard."
     PerGraveNoncreatureNonland,
+    /// "Power is equal to the number of permanent cards in your graveyard."
+    PowerPerGravePermanent,
 }
 
 struct SelfBuff(SelfBuffKind);
@@ -1080,7 +1101,68 @@ impl CardBehavior for SelfBuff {
                     .count() as i16;
                 (n, n)
             }
+            SelfBuffKind::PowerPerGravePermanent => {
+                let n = g
+                    .zone(mtg_core::ids::ZoneKind::Graveyard, you)
+                    .iter()
+                    .filter(|o| g.card(**o).types.is_permanent())
+                    .count() as i16;
+                (n, 0)
+            }
         }
+    }
+}
+
+/// Exdeath, Void Warlock: ETB life, end-step transform check.
+struct Exdeath;
+
+impl CardBehavior for Exdeath {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::EndStep)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                mtg_core::rules::gain_life(g, ctx.controller, 3);
+            }
+            TriggerKind::EndStep => {
+                // "your end step" — the trigger is offered on every end step;
+                // the condition selects the controller's own.
+                if g.active != ctx.controller || !g.on_battlefield(source) {
+                    return;
+                }
+                let grave_permanents = g
+                    .zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller)
+                    .iter()
+                    .filter(|o| g.card(**o).types.is_permanent())
+                    .count();
+                if grave_permanents >= 6 {
+                    mtg_core::rules::transform(g, source);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dark Confidant: upkeep card at a price. The reveal carries no choice, so
+/// the whole trigger is deterministic.
+struct DarkConfidant;
+
+impl CardBehavior for DarkConfidant {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Upkeep
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Upkeep || g.active != ctx.controller {
+            return;
+        }
+        let Some(&top) = g.library(ctx.controller).last() else {
+            return;
+        };
+        let mv = g.card(top).mana_cost.mana_value() as i32;
+        mtg_core::rules::draw_card(g, ctx.controller);
+        g.lose_life(ctx.controller, mv);
     }
 }
 
@@ -2169,8 +2251,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 imported + 5 basics + 7 token cards.
-        assert_eq!(c.total, 319);
+        // 307 fronts + 27 transform backs + 5 basics + 7 token cards.
+        assert_eq!(c.total, 346);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -3234,6 +3316,59 @@ mod tests {
         );
         assert!(g.on_battlefield(dead_land));
         assert!(g.has_flag(dead_land, mtg_core::state::ObjFlags::TAPPED));
+    }
+
+    #[test]
+    fn exdeath_transforms_and_grows() {
+        let set = fin();
+        let mut g = game(&set);
+        let exdeath = put(&mut g, &set, "Exdeath, Void Warlock", PlayerId::P0);
+        let id = set.db.find_by_name("Exdeath, Void Warlock").unwrap();
+        assert!(set.db.get(id).transforms_into.is_some(), "link imported");
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+
+        // Five permanents in the graveyard: no transform yet.
+        let toad = set.db.find_by_name("Gigantoad").unwrap();
+        for _ in 0..5 {
+            g.create_object(toad, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        }
+        g.set_active(PlayerId::P0);
+        let ctx = ResolveCtx { source: exdeath, controller: PlayerId::P0, targets: vec![], x: 0 };
+        b.resolve_trigger(&mut g, TriggerKind::EndStep, exdeath, &ctx);
+        assert_eq!(set.db.get(g.objects.card[exdeath.idx()]).name, "Exdeath, Void Warlock");
+
+        // The sixth flips him.
+        g.create_object(toad, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        b.resolve_trigger(&mut g, TriggerKind::EndStep, exdeath, &ctx);
+        assert_eq!(
+            set.db.get(g.objects.card[exdeath.idx()]).name,
+            "Neo Exdeath, Dimension's End"
+        );
+        // Power = graveyard permanents (6), toughness printed 3, trample data.
+        assert_eq!(mtg_core::rules::derived_pt(&g, exdeath), (6, 3));
+        assert!(g.keywords(exdeath).has(Keywords::TRAMPLE));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn dark_confidant_taxes_the_draw() {
+        let set = fin();
+        let mut g = game(&set);
+        let bob = put(&mut g, &set, "Dark Confidant", PlayerId::P0);
+        let giant = set.db.find_by_name("Iron Giant").unwrap(); // mv 7
+        g.create_object(giant, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        g.set_active(PlayerId::P0);
+        let before = g.players[PlayerId::P0.idx()].life;
+        let id = set.db.find_by_name("Dark Confidant").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::Upkeep,
+            bob,
+            &ResolveCtx { source: bob, controller: PlayerId::P0, targets: vec![], x: 0 },
+        );
+        assert_eq!(g.hand(PlayerId::P0).len(), 1);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before - 7);
     }
 
     #[test]

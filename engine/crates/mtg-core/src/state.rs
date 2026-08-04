@@ -62,6 +62,7 @@ bitflags_lite! {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ObjField {
+    Card,
     Controller,
     Zone,
     ZonePlayer,
@@ -446,6 +447,7 @@ impl Game {
             TrailOp::Obj { field, obj, old } => {
                 let i = obj.idx();
                 match field {
+                    ObjField::Card => self.objects.card[i] = old as CardId,
                     ObjField::Controller => self.objects.controller[i] = PlayerId(old as u8),
                     ObjField::Zone => self.objects.zone[i] = old as u8,
                     ObjField::ZonePlayer => self.objects.zone_player[i] = PlayerId(old as u8),
@@ -547,6 +549,7 @@ impl Game {
     fn set_obj(&mut self, obj: ObjId, field: ObjField, new: u32) {
         let i = obj.idx();
         let old: u32 = match field {
+            ObjField::Card => self.objects.card[i] as u32,
             ObjField::Controller => self.objects.controller[i].0 as u32,
             ObjField::Zone => self.objects.zone[i] as u32,
             ObjField::ZonePlayer => self.objects.zone_player[i].0 as u32,
@@ -577,6 +580,7 @@ impl Game {
         self.trail.ops.push(TrailOp::Obj { field, obj, old });
         let o = &mut self.objects;
         match field {
+            ObjField::Card => o.card[i] = new as CardId,
             ObjField::Controller => o.controller[i] = PlayerId(new as u8),
             ObjField::Zone => o.zone[i] = new as u8,
             ObjField::ZonePlayer => o.zone_player[i] = PlayerId(new as u8),
@@ -622,6 +626,13 @@ impl Game {
     #[inline]
     pub fn set_controller(&mut self, obj: ObjId, p: PlayerId) {
         self.set_obj(obj, ObjField::Controller, p.0 as u32);
+    }
+    /// Transform: the object becomes its other face (CR 712.8). The printed
+    /// card the object refers to is swapped; everything else — counters,
+    /// damage, attachments, tapped state — stays, which is what the rules say.
+    #[inline]
+    pub fn set_card(&mut self, obj: ObjId, card: CardId) {
+        self.set_obj(obj, ObjField::Card, card as u32);
     }
     #[inline]
     pub fn set_damage(&mut self, obj: ObjId, d: u16) {
@@ -1224,6 +1235,7 @@ mod tests {
             produces_amount: 0,
             behavior: crate::card::BehaviorId::NONE,
             cant_be_countered: false,
+            transforms_into: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: true,
