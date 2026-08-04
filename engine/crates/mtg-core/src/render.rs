@@ -113,6 +113,14 @@ pub fn render_action(g: &Game, a: &Action) -> String {
             s
         }
         Action::TapForMana(o) => format!("tap {} for mana", g.card(*o).name),
+        Action::MakeChoice { object, pick } => {
+            let what = match pick {
+                crate::effect::Pick::Object(o) => g.card(*o).name.clone(),
+                crate::effect::Pick::Index(i) => format!("option {i}"),
+                crate::effect::Pick::Decline => "decline".to_string(),
+            };
+            format!("choose {what} for {}", g.card(*object).name)
+        }
         Action::ActivateAbility { source, sacrifice, targets, .. } => {
             let mut s = format!("activate {}", g.card(*source).name);
             if let Some(sac) = sacrifice {

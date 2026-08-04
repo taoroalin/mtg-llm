@@ -83,6 +83,7 @@ pub enum ObjField {
     AbilitySource,
     XValue,
     CombatOrder,
+    Choice,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -254,6 +255,11 @@ pub struct Objects {
     pub ability_source: Vec<ObjId>,
     /// Value chosen for X when the spell was cast (CR 107.3).
     pub x_value: Vec<u16>,
+    /// Mid-resolution choice word for stack objects: bit 15 = a choice is
+    /// pending, bit 14 = the choosing player, bits 0-13 = the stage counter
+    /// the behavior uses as its continuation. Packed into one column so a
+    /// suspension is one journal entry and one hash input.
+    pub choice: Vec<u16>,
     /// Damage assignment order among the blockers of one attacker (CR 509.2).
     pub combat_order: Vec<u8>,
 }
@@ -325,7 +331,8 @@ impl Objects {
         let e = (self.ability_kind[i] as u64)
             | ((self.ability_source[i].0 as u64) << 8)
             | ((self.x_value[i] as u64) << 24)
-            | ((self.combat_order[i] as u64) << 40);
+            | ((self.combat_order[i] as u64) << 40)
+            | ((self.choice[i] as u64) << 48);
         // Independent mixes XORed together: the field packings overlap in bit
         // positions across words, so a single mix would let unrelated fields
         // alias each other.
@@ -467,6 +474,7 @@ impl Game {
                     ObjField::AbilityKind => self.objects.ability_kind[i] = old as u8,
                     ObjField::AbilitySource => self.objects.ability_source[i] = ObjId(old as u16),
                     ObjField::XValue => self.objects.x_value[i] = old as u16,
+                    ObjField::Choice => self.objects.choice[i] = old as u16,
                     ObjField::CombatOrder => self.objects.combat_order[i] = old as u8,
                 }
             }
@@ -536,6 +544,7 @@ impl Game {
                 self.objects.ability_kind.truncate(n);
                 self.objects.ability_source.truncate(n);
                 self.objects.x_value.truncate(n);
+                self.objects.choice.truncate(n);
                 self.objects.combat_order.truncate(n);
             }
         }
@@ -569,6 +578,7 @@ impl Game {
             ObjField::AbilityKind => self.objects.ability_kind[i] as u32,
             ObjField::AbilitySource => self.objects.ability_source[i].0 as u32,
             ObjField::XValue => self.objects.x_value[i] as u32,
+            ObjField::Choice => self.objects.choice[i] as u32,
             ObjField::CombatOrder => self.objects.combat_order[i] as u32,
         };
         if old == new {
@@ -600,6 +610,7 @@ impl Game {
             ObjField::AbilityKind => o.ability_kind[i] = new as u8,
             ObjField::AbilitySource => o.ability_source[i] = ObjId(new as u16),
             ObjField::XValue => o.x_value[i] = new as u16,
+            ObjField::Choice => o.choice[i] = new as u16,
             ObjField::CombatOrder => o.combat_order[i] = new as u8,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
@@ -800,6 +811,20 @@ impl Game {
         self.set_obj(obj, ObjField::CombatOrder, n as u32);
     }
     #[inline]
+    /// Suspend the object mid-resolution: `player` owes a pick at `stage`.
+    pub fn set_choice_pending(&mut self, obj: ObjId, player: PlayerId, stage: u16) {
+        debug_assert!(stage < (1 << 14));
+        let word = 0x8000u16 | ((player.0 as u16) << 14) | stage;
+        self.set_obj(obj, ObjField::Choice, word as u32);
+    }
+    pub fn clear_choice(&mut self, obj: ObjId) {
+        self.set_obj(obj, ObjField::Choice, 0);
+    }
+    pub fn choice_pending(&self, obj: ObjId) -> Option<(PlayerId, u16)> {
+        let w = self.objects.choice[obj.idx()];
+        (w & 0x8000 != 0).then(|| (PlayerId(((w >> 14) & 1) as u8), w & 0x3FFF))
+    }
+
     pub fn set_x_value(&mut self, obj: ObjId, x: u16) {
         self.set_obj(obj, ObjField::XValue, x as u32);
     }
@@ -856,6 +881,7 @@ impl Game {
         o.eot_power.push(0);
         o.eot_toughness.push(0);
         o.eot_keywords.push(0);
+        o.choice.push(0);
         o.target0.push(TARGET_NONE);
         o.target1.push(TARGET_NONE);
         o.ability_kind.push(0);

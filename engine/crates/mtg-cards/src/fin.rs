@@ -39,8 +39,9 @@
 
 use mtg_core::card::{BehaviorId, CardDb, Keywords, TypeSet};
 use mtg_core::effect::{
-    apply_effect, AbilitySpec, BehaviorRegistry, CardBehavior, Effect, ResolveCtx, Scope,
-    ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement, TriggerKind,
+    apply_effect, AbilitySpec, BehaviorRegistry, CardBehavior, Effect, Pick, Resolution,
+    ResolveCtx, Scope, ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement,
+    TriggerKind,
 };
 use mtg_core::ids::{ObjId, PlayerId};
 use mtg_core::mana::Color;
@@ -827,6 +828,36 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Cactuar",
         make: || Box::new(Cactuar),
+    },
+    // "When this creature enters, each opponent discards a card."
+    NamedBehavior {
+        name: "Hecteyes",
+        make: || Box::new(Hecteyes),
+    },
+    // "Target opponent sacrifices a creature of their choice. / Create a 0/1
+    // black Wizard creature token with ..."
+    NamedBehavior {
+        name: "Cornered by Black Mages",
+        make: || Box::new(CorneredByBlackMages),
+    },
+    // "{1}, {T}: Draw a card, then discard a card. / {7}, {T}, Sacrifice this
+    // creature: Draw three cards. This ability costs {1} less to activate for
+    // each Town you control."
+    NamedBehavior {
+        name: "Qiqirn Merchant",
+        make: || Box::new(QiqirnMerchant),
+    },
+    // "Menace / I, II, III — You draw a card and you lose 1 life. / IV — Each
+    // opponent sacrifices a creature of their choice and loses 3 life."
+    NamedBehavior {
+        name: "Summon: Anima",
+        make: || Box::new(SummonAnima),
+    },
+    // "I, II — You may discard a card. If you do, draw a card. / III, IV —
+    // Add {R}."
+    NamedBehavior {
+        name: "Summon: G.F. Ifrit",
+        make: || Box::new(SummonIfrit),
     },
 ];
 
@@ -1903,6 +1934,235 @@ impl CardBehavior for ThiefsKnife {
     }
     fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
         self.base().granted_subtypes(g, self_obj, other)
+    }
+}
+
+fn discard(g: &mut Game, o: ObjId) {
+    let owner = g.objects.owner[o.idx()];
+    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Graveyard, owner));
+}
+
+fn hand_picks(g: &Game, p: PlayerId) -> Vec<Pick> {
+    g.hand(p).iter().map(|&o| Pick::Object(o)).collect()
+}
+
+fn creature_picks(g: &Game, p: PlayerId) -> Vec<Pick> {
+    g.permanents_of(p)
+        .filter(|&o| g.card(o).types.has(TypeSet::CREATURE))
+        .map(Pick::Object)
+        .collect()
+}
+
+/// Hecteyes: the opponent chooses their own discard.
+struct Hecteyes;
+
+impl CardBehavior for Hecteyes {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let opp = ctx.controller.opponent();
+        if kind == TriggerKind::EntersBattlefield && !g.hand(opp).is_empty() {
+            Resolution::NeedsChoice { player: opp, stage: 0 }
+        } else {
+            Resolution::Done
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source).opponent())
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// Cornered by Black Mages: an opponent's sacrifice, their pick, then the
+/// Wizard token either way.
+struct CorneredByBlackMages;
+
+impl CorneredByBlackMages {
+    fn token(g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You });
+    }
+}
+
+impl CardBehavior for CorneredByBlackMages {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Player).opponent()]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(victim) = ctx.target(0).player() else {
+            Self::token(g, ctx);
+            return Resolution::Done;
+        };
+        if creature_picks(g, victim).is_empty() {
+            Self::token(g, ctx);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: victim, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        // The chooser is the targeted opponent of the spell's controller.
+        creature_picks(g, g.controller(source).opponent())
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            mtg_core::rules::move_to_graveyard(g, o);
+        }
+        Self::token(g, ctx);
+        Resolution::Done
+    }
+}
+
+/// Qiqirn Merchant: loot, and a Town-discounted cash-out.
+struct QiqirnMerchant;
+
+impl CardBehavior for QiqirnMerchant {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        // "{7}, ... costs {1} less for each Town you control" — the cost is
+        // computed against the live board, so the discount is exact.
+        let towns = count_of(g, g.controller(source), |g, o| has_subtype(g, o, "Town"));
+        let discounted = format!("{{{}}}", 7usize.saturating_sub(towns));
+        vec![
+            AbilitySpec::new("{1}").tap(),
+            AbilitySpec::new(&discounted)
+                .tap()
+                .sac_self()
+                .effect(Effect::DrawCards { count: 3, who: Scope::You }),
+        ]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if index != 0 {
+            self.resolve_activated(g, index, source, ctx);
+            return Resolution::Done;
+        }
+        apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+        if g.hand(ctx.controller).is_empty() {
+            Resolution::Done
+        } else {
+            Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// Summon: Anima. Chapters I-III are pure; IV suspends for the opponent's
+/// sacrifice pick.
+struct SummonAnima;
+
+impl CardBehavior for SummonAnima {
+    fn saga_chapters(&self) -> u8 {
+        4
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Chapter {
+            return Resolution::Done;
+        }
+        match ctx.x {
+            1..=3 => {
+                apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+                apply_effect(g, ctx, &Effect::LoseLife { amount: 1, to: Scope::You });
+                Resolution::Done
+            }
+            4 => {
+                let opp = ctx.controller.opponent();
+                apply_effect(g, ctx, &Effect::LoseLife { amount: 3, to: Scope::Opponent });
+                if creature_picks(g, opp).is_empty() {
+                    Resolution::Done
+                } else {
+                    Resolution::NeedsChoice { player: opp, stage: 0 }
+                }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        creature_picks(g, g.controller(source).opponent())
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            mtg_core::rules::move_to_graveyard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// Summon: G.F. Ifrit. "You may discard" is a real decline option.
+struct SummonIfrit;
+
+impl CardBehavior for SummonIfrit {
+    fn saga_chapters(&self) -> u8 {
+        4
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Chapter {
+            return Resolution::Done;
+        }
+        match ctx.x {
+            1 | 2 if !g.hand(ctx.controller).is_empty() => {
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            3 | 4 => {
+                let mut pool = g.players[ctx.controller.idx()].pool;
+                pool.add(Color::Red, 1);
+                g.set_pool(ctx.controller, pool);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let mut picks = hand_picks(g, g.controller(source));
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+            apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+        }
+        Resolution::Done
     }
 }
 
@@ -3597,6 +3857,106 @@ mod tests {
         assert!(!g.on_battlefield(ramen));
         mtg_core::rules::resolve_top(&mut g);
         assert_eq!(g.players[PlayerId::P0.idx()].life, before + 3);
+    }
+
+    #[test]
+    fn hecteyes_makes_the_opponent_choose_a_discard() {
+        let set = fin();
+        let mut g = game(&set);
+        // Opponent holds two identical Forests and a Gigantoad.
+        let forest = set.db.find_by_name("Forest").unwrap();
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        for _ in 0..2 {
+            g.create_object(forest, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        }
+        let toad_card =
+            g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let hecteyes = put(&mut g, &set, "Hecteyes", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, hecteyes);
+
+        let c = ConstraintSet::new();
+        assert!(mtg_core::rules::advance_to_decision(&mut g, &c));
+        let actions = legal_actions(&g, &c);
+        // The decision belongs to the opponent, is choice-only, and the two
+        // identical Forests collapse into one option: Forest-class + Gigantoad.
+        assert_eq!(g.priority, PlayerId::P1, "the chooser holds the decision");
+        assert_eq!(actions.len(), 2, "two classes of discard, no pass: {actions:?}");
+        assert!(actions.iter().all(|a| matches!(a, Action::MakeChoice { .. })));
+
+        let pick_toad = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: mtg_core::effect::Pick::Object(o), .. } if *o == toad_card))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &pick_toad);
+        assert_eq!(g.zone_of(toad_card), ZoneKind::Graveyard);
+        assert_eq!(g.hand(PlayerId::P1).len(), 2);
+        assert!(mtg_core::rules::pending_choice(&g).is_none(), "resolution finished");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ifrit_may_discard_includes_declining() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let ifrit = put(&mut g, &set, "Summon: G.F. Ifrit", PlayerId::P0);
+        let id = set.db.find_by_name("Summon: G.F. Ifrit").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: ifrit, controller: PlayerId::P0, targets: vec![], x: 1 };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::Chapter, ifrit, &ctx);
+        assert!(matches!(r, Resolution::NeedsChoice { player: PlayerId(0), .. }));
+        let opts = b.choice_options(&g, ifrit, 0);
+        assert!(opts.contains(&Pick::Decline), "'may' means declining is legal");
+        // Decline: no draw, hand unchanged.
+        let r = b.resume(&mut g, &ctx, 0, Pick::Decline);
+        assert!(matches!(r, Resolution::Done));
+        assert_eq!(g.hand(PlayerId::P0).len(), 1);
+        // Take it: discard then draw.
+        let hand_card = g.hand(PlayerId::P0)[0];
+        let r = b.resume(&mut g, &ctx, 0, Pick::Object(hand_card));
+        assert!(matches!(r, Resolution::Done));
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "discarded one, drew one");
+        assert_eq!(g.zone_of(hand_card), ZoneKind::Graveyard);
+    }
+
+    #[test]
+    fn anima_final_chapter_takes_their_pick_and_their_life() {
+        let set = fin();
+        let mut g = game(&set);
+        let anima = put(&mut g, &set, "Summon: Anima", PlayerId::P0);
+        let weenie = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let before = g.players[PlayerId::P1.idx()].life;
+        let id = set.db.find_by_name("Summon: Anima").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: anima, controller: PlayerId::P0, targets: vec![], x: 4 };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::Chapter, anima, &ctx);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, before - 3);
+        assert!(matches!(r, Resolution::NeedsChoice { player: PlayerId(1), .. }));
+        // The opponent sacrifices the cheap one, as they would.
+        let r = b.resume(&mut g, &ctx, 0, Pick::Object(weenie));
+        assert!(matches!(r, Resolution::Done));
+        assert!(!g.on_battlefield(weenie));
+    }
+
+    #[test]
+    fn qiqirn_cashout_discounts_by_towns() {
+        let set = fin();
+        let mut g = game(&set);
+        let qiqirn = put(&mut g, &set, "Qiqirn Merchant", PlayerId::P0);
+        let id = set.db.find_by_name("Qiqirn Merchant").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        assert_eq!(b.abilities(&g, qiqirn)[1].mana.generic, 7, "no Towns: full price");
+        for _ in 0..3 {
+            put(&mut g, &set, "Treno, Dark City", PlayerId::P0);
+        }
+        assert_eq!(b.abilities(&g, qiqirn)[1].mana.generic, 4, "three Towns: cost four");
     }
 
     #[test]

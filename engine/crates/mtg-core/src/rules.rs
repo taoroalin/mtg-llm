@@ -292,36 +292,93 @@ pub fn put_triggers_on_stack(g: &mut Game) -> bool {
 /// `kind - ACTIVATED_BASE`" rather than a [`TriggerKind`].
 pub const ACTIVATED_BASE: u8 = 100;
 
+/// Rebuild the ResolveCtx a suspended or resolving stack object implies.
+fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
+    ResolveCtx {
+        source: obj,
+        controller: g.controller(obj),
+        targets: g.stack_targets(obj),
+        x: g.objects.x_value[obj.idx()] as u32,
+    }
+}
+
+/// Finish a fully resolved stack object: spells to the graveyard, abilities
+/// out of existence (CR 608.2m).
+fn finish_resolution(g: &mut Game, obj: ObjId) {
+    let owner = g.objects.owner[obj.idx()];
+    let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
+        ZoneKind::Exile
+    } else {
+        ZoneKind::Graveyard
+    };
+    g.move_to_zone(obj, ZoneKey::new(zone, owner));
+    g.set_passes(0);
+    g.set_priority(g.active);
+    state_based_actions(g);
+}
+
+/// Handle a resolution step's outcome: either finish, or suspend in place.
+fn settle_resolution(g: &mut Game, obj: ObjId, r: crate::effect::Resolution) {
+    match r {
+        crate::effect::Resolution::Done => finish_resolution(g, obj),
+        crate::effect::Resolution::NeedsChoice { player, stage } => {
+            // The object stays on top of the stack; nothing else may resolve
+            // until the pick is made. Priority moves to the chooser so a
+            // harness driving both seats asks the right one.
+            g.set_choice_pending(obj, player, stage);
+            g.set_priority(player);
+        }
+    }
+}
+
+/// The object on top of the stack with a pick owed, if any.
+pub fn pending_choice(g: &Game) -> Option<(ObjId, PlayerId, u16)> {
+    let &top = g.stack().last()?;
+    let (player, stage) = g.choice_pending(top)?;
+    Some((top, player, stage))
+}
+
+/// Apply a pick to the suspended object on top of the stack.
+pub fn apply_pick(g: &mut Game, obj: ObjId, pick: crate::effect::Pick) {
+    let Some((_, stage)) = g.choice_pending(obj) else {
+        debug_assert!(false, "pick applied with no choice pending");
+        return;
+    };
+    g.clear_choice(obj);
+    let card = g.objects.card[obj.idx()];
+    let behavior = g.db.get(card).behavior;
+    let ctx = ctx_for(g, obj);
+    let registry = g.behaviors.clone();
+    if let Some(b) = registry.get(behavior) {
+        let r = b.resume(g, &ctx, stage, pick);
+        settle_resolution(g, obj, r);
+    } else {
+        debug_assert!(false, "suspended object has no behavior");
+        finish_resolution(g, obj);
+    }
+}
+
 /// Resolve a triggered or activated ability object off the top of the stack.
 fn resolve_ability(g: &mut Game, ability: ObjId) {
     let raw_kind = g.objects.ability_kind[ability.idx()];
     let source = g.objects.ability_source[ability.idx()];
-    let controller = g.controller(ability);
     let card = g.objects.card[ability.idx()];
     let behavior = g.db.get(card).behavior;
-    let targets = g.stack_targets(ability);
+    let ctx = ctx_for(g, ability);
 
-    let ctx = ResolveCtx {
-        source: ability,
-        controller,
-        targets,
-        x: g.objects.x_value[ability.idx()] as u32,
-    };
-    if raw_kind >= ACTIVATED_BASE {
+    let r = if raw_kind >= ACTIVATED_BASE {
         let index = (raw_kind - ACTIVATED_BASE) as usize;
-        if let Some(b) = g.behaviors.clone().get(behavior) {
-            b.resolve_activated(g, index, source, &ctx);
+        match g.behaviors.clone().get(behavior) {
+            Some(b) => b.resolve_activated_staged(g, index, source, &ctx),
+            None => crate::effect::Resolution::Done,
         }
-    } else if let (Some(kind), Some(b)) =
-        (TriggerKind::from_u8(raw_kind), g.behaviors.clone().get(behavior))
-    {
-        b.resolve_trigger(g, kind, source, &ctx);
-    }
-
-    // An ability is not a card; when it finishes resolving it simply ceases to
-    // exist (CR 608.2m).
-    let owner = g.objects.owner[ability.idx()];
-    g.move_to_zone(ability, ZoneKey::new(ZoneKind::Exile, owner));
+    } else {
+        match (TriggerKind::from_u8(raw_kind), g.behaviors.clone().get(behavior)) {
+            (Some(kind), Some(b)) => b.resolve_trigger_staged(g, kind, source, &ctx),
+            _ => crate::effect::Resolution::Done,
+        }
+    };
+    settle_resolution(g, ability, r);
 }
 
 pub fn destroy_permanent(g: &mut Game, o: ObjId) {
@@ -803,10 +860,9 @@ pub fn resolve_top(g: &mut Game) {
         return;
     };
     if g.has_flag(top, ObjFlags::IS_ABILITY) {
+        // `settle_resolution` inside handles priority: back to the active
+        // player when done, to the chooser when suspended.
         resolve_ability(g, top);
-        g.set_passes(0);
-        g.set_priority(g.active);
-        state_based_actions(g);
         return;
     }
     let controller = g.controller(top);
@@ -839,11 +895,12 @@ pub fn resolve_top(g: &mut Game) {
         g.set_obj_timestamp(top, ts);
         on_permanent_entered(g, top);
     } else {
-        if let Some(b) = registry.get(behavior) {
-            b.resolve(g, &ctx);
-        }
-        let owner = g.objects.owner[top.idx()];
-        g.move_to_zone(top, ZoneKey::new(ZoneKind::Graveyard, owner));
+        let r = match registry.get(behavior) {
+            Some(b) => b.resolve_staged(g, &ctx),
+            None => crate::effect::Resolution::Done,
+        };
+        settle_resolution(g, top, r);
+        return;
     }
 
     // Resolving anything resets the pass count: players get priority again.
@@ -1103,6 +1160,12 @@ pub fn advance_to_decision_actions(
 
         if g.is_game_over() {
             return None;
+        }
+
+        // A suspended resolution owns the game: nothing else may happen until
+        // the owed pick is made, so it is the first decision checked.
+        if pending_choice(g).is_some() {
+            return Some(crate::movegen::legal_actions(g, filter));
         }
 
         // Trigger machinery only exists when something in the pool can trigger;

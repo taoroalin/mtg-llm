@@ -46,6 +46,8 @@ pub enum Action {
     /// Order simultaneous triggered abilities before they go on the stack
     /// (CR 603.3b).
     OrderTriggers(Vec<ObjId>),
+    /// Answer the pick a suspended resolution is waiting on.
+    MakeChoice { object: ObjId, pick: crate::effect::Pick },
     /// Activate a non-mana activated ability (CR 602). `index` selects among
     /// the source's abilities; `sacrifice` names the extra permanent a
     /// "sacrifice another ..." cost consumes.
@@ -309,6 +311,41 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             out.push(Action::Discard(group[0]));
         }
         debug_assert!(!out.is_empty(), "discard required but hand is empty");
+        return out;
+    }
+
+    // A pick owed to a suspended resolution preempts everything, including
+    // passing priority — the game cannot proceed without it (CR 608.2's
+    // resolution is atomic from the outside; only the chooser acts).
+    if let Some((obj, _, stage)) = rules::pending_choice(g) {
+        let source = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
+            g.objects.ability_source[obj.idx()]
+        } else {
+            obj
+        };
+        out.clear();
+        if let Some(b) = g.behaviors.get(g.card(obj).behavior) {
+            let mut picks = b.choice_options(g, source, stage);
+            // Object picks collapse over equivalence classes like everything
+            // else: discarding either of two identical cards is one action.
+            let mut seen: Vec<ClassKey> = Vec::new();
+            picks.retain(|p| match p {
+                crate::effect::Pick::Object(o) => {
+                    let k = class_key(g, *o);
+                    if seen.contains(&k) {
+                        false
+                    } else {
+                        seen.push(k);
+                        true
+                    }
+                }
+                _ => true,
+            });
+            for pick in picks {
+                out.push(Action::MakeChoice { object: obj, pick });
+            }
+        }
+        debug_assert!(!out.is_empty(), "a suspension must offer at least one pick");
         return out;
     }
 
@@ -846,6 +883,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             }
             g.set_passes(0);
             g.set_priority(p);
+        }
+        Action::MakeChoice { object, pick } => {
+            rules::apply_pick(g, *object, *pick);
         }
         Action::ActivateAbility {
             source,

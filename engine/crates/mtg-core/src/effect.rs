@@ -233,6 +233,38 @@ pub enum Effect {
     Sequence(Vec<Effect>),
 }
 
+/// How one step of a resolution ended.
+///
+/// # Mid-resolution choices
+///
+/// The engine never parks a continuation on the Rust call stack — the undo
+/// journal could not reverse it and the hash could not see it. Instead a
+/// resolution that needs a player's input returns [`Resolution::NeedsChoice`]:
+/// the object stays on top of the stack with a journaled choice word (who
+/// picks, and a stage counter), the turn machine surfaces the pick as an
+/// ordinary decision, and each pick applies its consequences immediately and
+/// returns the next `Resolution`. Because every pick takes effect at once, the
+/// stage counter is the *entire* continuation — there is no side buffer, so
+/// suspension is exactly reversible and hashes like any other state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Resolution {
+    Done,
+    /// `player` must pick; `stage` is handed back to the behavior.
+    NeedsChoice { player: PlayerId, stage: u16 },
+}
+
+/// One selectable option for a pending choice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pick {
+    /// A concrete object — a card in hand to discard, a permanent to
+    /// sacrifice, a card found in a library.
+    Object(ObjId),
+    /// A small ordinal — a mode, a scry position, an amount.
+    Index(u8),
+    /// Decline an optional part ("you may ...").
+    Decline,
+}
+
 /// Everything an effect needs to know about why it is running.
 #[derive(Clone, Debug)]
 pub struct ResolveCtx {
@@ -612,6 +644,55 @@ pub trait CardBehavior: Send + Sync {
                 apply_effect(g, ctx, e);
             }
         }
+    }
+
+    // ---- mid-resolution choices ------------------------------------------
+    //
+    // A behavior that needs input overrides the three staged hooks. The
+    // unstaged `resolve*` methods above stay the common case; their staged
+    // wrappers default to running them to completion.
+
+    /// Begin resolving a spell; may suspend.
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        self.resolve(g, ctx);
+        Resolution::Done
+    }
+
+    /// Begin resolving a triggered ability; may suspend.
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        self.resolve_trigger(g, kind, source, ctx);
+        Resolution::Done
+    }
+
+    /// Begin resolving an activated ability; may suspend.
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        self.resolve_activated(g, index, source, ctx);
+        Resolution::Done
+    }
+
+    /// The legal picks for a suspended resolution. Must be nonempty — a stage
+    /// with nothing to pick should not have suspended. Optional stages include
+    /// [`Pick::Decline`] themselves.
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        Vec::new()
+    }
+
+    /// Apply one pick and continue: run the pick's consequences immediately
+    /// and either finish or suspend again at the next stage.
+    fn resume(&self, _g: &mut Game, _ctx: &ResolveCtx, _stage: u16, _pick: Pick) -> Resolution {
+        Resolution::Done
     }
 
     /// Static keywords this permanent grants to others.
