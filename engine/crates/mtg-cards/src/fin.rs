@@ -37,10 +37,10 @@
 //! (The repo root's `scryfall.py download` bulk data also contains the set;
 //! either source produces the same cards.)
 
-use mtg_core::card::{BehaviorId, CardDb, TypeSet};
+use mtg_core::card::{BehaviorId, CardDb, Keywords, TypeSet};
 use mtg_core::effect::{
     apply_effect, BehaviorRegistry, CardBehavior, Effect, ResolveCtx, Scope, ScriptedCard,
-    SpellScript, TargetKind, TargetRequirement, TriggerKind,
+    SpellScript, Target, TargetKind, TargetRequirement, TriggerKind,
 };
 use mtg_core::ids::{ObjId, PlayerId};
 use mtg_core::mana::Color;
@@ -80,6 +80,23 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         hero.subtypes = vec![hero_subtype];
         hero.verified = true;
         db.add(hero);
+
+        let dog_subtype = db.intern_subtype("Dog");
+        let mut darkstar = mtg_core::card::CardData::creature("Darkstar", "", 2, 2);
+        darkstar.supertypes = mtg_core::card::SuperTypes::LEGENDARY;
+        darkstar.colors = mtg_core::mana::ColorSet::of(Color::White)
+            .union(mtg_core::mana::ColorSet::of(Color::Black));
+        darkstar.subtypes = vec![dog_subtype];
+        darkstar.verified = true;
+        db.add(darkstar);
+
+        let moogle_subtype = db.intern_subtype("Moogle");
+        let mut moogle = mtg_core::card::CardData::creature("Moogle", "", 1, 2)
+            .with_keywords(Keywords::LIFELINK);
+        moogle.colors = mtg_core::mana::ColorSet::of(Color::White);
+        moogle.subtypes = vec![moogle_subtype];
+        moogle.verified = true;
+        db.add(moogle);
 
         attach_behaviors(&mut db, &ids);
     }
@@ -194,13 +211,150 @@ const BEHAVIORS: &[NamedBehavior] = &[
     // "When this creature dies, create a 1/1 colorless Hero creature token."
     NamedBehavior {
         name: "Dwarven Castle Guard",
-        make: || Box::new(TokenOn(TriggerKind::Dies)),
+        make: || {
+            Triggered::on(
+                TriggerKind::Dies,
+                vec![Effect::CreateToken { card_name: "Hero", count: 1, who: Scope::You }],
+            )
+        },
     },
     // "Flying / When this creature enters, create a 1/1 colorless Hero
     // creature token."
     NamedBehavior {
         name: "Dragoon's Wyvern",
-        make: || Box::new(TokenOn(TriggerKind::EntersBattlefield)),
+        make: || {
+            Triggered::on(
+                TriggerKind::EntersBattlefield,
+                vec![Effect::CreateToken { card_name: "Hero", count: 1, who: Scope::You }],
+            )
+        },
+    },
+    // "Target creature gets +3/+3 and gains trample until end of turn."
+    NamedBehavior {
+        name: "Blitzball Shot",
+        make: || {
+            Box::new(ScriptedCard(SpellScript {
+                targets: vec![TargetRequirement::new(TargetKind::Creature)],
+                effects: vec![
+                    Effect::PumpUntilEndOfTurn { power: 3, toughness: 3, what: Scope::Target(0) },
+                    Effect::GrantKeywordsUntilEndOfTurn {
+                        keywords: Keywords::TRAMPLE,
+                        what: Scope::Target(0),
+                    },
+                ],
+            }))
+        },
+    },
+    // "Target creature you control gets +1/+1 and gains hexproof until end of
+    // turn. Untap it."
+    NamedBehavior {
+        name: "Magic Damper",
+        make: || {
+            Box::new(ScriptedCard(SpellScript {
+                targets: vec![TargetRequirement::new(TargetKind::Creature).yours()],
+                effects: vec![
+                    Effect::PumpUntilEndOfTurn { power: 1, toughness: 1, what: Scope::Target(0) },
+                    Effect::GrantKeywordsUntilEndOfTurn {
+                        keywords: Keywords::HEXPROOF,
+                        what: Scope::Target(0),
+                    },
+                    Effect::Untap { what: Scope::Target(0) },
+                ],
+            }))
+        },
+    },
+    // "This spell can't be countered. / Return target nonland permanent to its
+    // owner's hand. / Draw a card." (the counter clause is data)
+    NamedBehavior {
+        name: "Eject",
+        make: || {
+            Box::new(ScriptedCard(SpellScript {
+                targets: vec![TargetRequirement::new(TargetKind::NonlandPermanent)],
+                effects: vec![
+                    Effect::ReturnToHand { what: Scope::Target(0) },
+                    Effect::DrawCards { count: 1, who: Scope::You },
+                ],
+            }))
+        },
+    },
+    // "When this creature enters, mill three cards and you gain 3 life."
+    NamedBehavior {
+        name: "Shinra Reinforcements",
+        make: || {
+            Triggered::on(
+                TriggerKind::EntersBattlefield,
+                vec![
+                    Effect::Mill { count: 3, who: Scope::You },
+                    Effect::GainLife { amount: 3, to: Scope::You },
+                ],
+            )
+        },
+    },
+    // "Target player draws two cards. Put a +1/+1 counter on up to one target
+    // creature you control."
+    NamedBehavior {
+        name: "Combat Tutorial",
+        make: || {
+            Box::new(ScriptedCard(SpellScript {
+                targets: vec![
+                    TargetRequirement::new(TargetKind::Player),
+                    TargetRequirement::new(TargetKind::Creature).yours().optional(),
+                ],
+                effects: vec![
+                    Effect::DrawCards { count: 2, who: Scope::Target(0) },
+                    Effect::PutPlusCounters { count: 1, what: Scope::Target(1) },
+                ],
+            }))
+        },
+    },
+    // "Return up to two target creature cards from your graveyard to your hand."
+    NamedBehavior {
+        name: "Fight On!",
+        make: || {
+            Box::new(FilteredScript {
+                script: SpellScript {
+                    targets: vec![
+                        TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(),
+                        TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(),
+                    ],
+                    effects: vec![
+                        Effect::ReturnToHand { what: Scope::Target(0) },
+                        Effect::ReturnToHand { what: Scope::Target(1) },
+                    ],
+                },
+                filters: vec![Some(is_creature_card), Some(is_creature_card)],
+            })
+        },
+    },
+    // "For each creature you control, create a 1/2 white Moogle creature token
+    // with lifelink. Then creatures you control gain indestructible until end
+    // of turn."
+    NamedBehavior {
+        name: "Moogles' Valor",
+        make: || Box::new(MooglesValor),
+    },
+    // "Slash of Light deals damage equal to the number of creatures you control
+    // plus the number of Equipment you control to target creature."
+    NamedBehavior {
+        name: "Slash of Light",
+        make: || Box::new(SlashOfLight),
+    },
+    // "Judgment Bolt deals 5 damage to target creature and X damage to that
+    // creature's controller, where X is the number of Equipment you control."
+    NamedBehavior {
+        name: "Judgment Bolt",
+        make: || Box::new(JudgmentBolt),
+    },
+    // "Return target creature card from your graveyard to the battlefield with
+    // two additional +1/+1 counters on it."
+    NamedBehavior {
+        name: "Evil Reawakened",
+        make: || Box::new(EvilReawakened),
+    },
+    // "Create a token that's a copy of target artifact, creature, or land."
+    NamedBehavior {
+        name: "Relm's Sketching",
+        make: || Box::new(RelmsSketching),
     },
     // "10,000 Needles — Whenever this creature attacks, it gets +9999/+0
     // until end of turn."
@@ -241,6 +395,26 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Adelbert Steiner",
         make: || Box::new(SelfBuff(SelfBuffKind::PerYourEquipment)),
     },
+    // "Menace / Xande gets +1/+1 for each noncreature, nonland card in your
+    // graveyard."
+    NamedBehavior {
+        name: "Xande, Dark Mage",
+        make: || Box::new(SelfBuff(SelfBuffKind::PerGraveNoncreatureNonland)),
+    },
+    // "Flying / Particle Beam — When Cloud of Darkness enters, target creature
+    // an opponent controls gets -X/-X until end of turn, where X is the number
+    // of permanent cards in your graveyard."
+    NamedBehavior {
+        name: "Cloud of Darkness",
+        make: || Box::new(ParticleBeam),
+    },
+    // "Whenever Rufus Shinra attacks, if you don't control a creature named
+    // Darkstar, create Darkstar, a legendary 2/2 white and black Dog creature
+    // token."
+    NamedBehavior {
+        name: "Rufus Shinra",
+        make: || Box::new(RufusShinra),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -264,21 +438,198 @@ fn attach_behaviors(db: &mut CardDb, ids: &[BehaviorId]) {
     }
 }
 
-/// "When this [permanent] enters/dies, create a 1/1 colorless Hero token."
-struct TokenOn(TriggerKind);
+/// Generic "when <trigger>, run these effects" behavior.
+///
+/// Covers the whole tier of ETB/dies/attacks cards whose effect is expressible
+/// in the [`Effect`] vocabulary. One struct rather than one per card: the
+/// entries in [`BEHAVIORS`] read like the oracle text they implement.
+struct Triggered {
+    kind: TriggerKind,
+    effects: Vec<Effect>,
+    /// Targets the trigger declares as it goes on the stack.
+    targets: Vec<TargetRequirement>,
+}
 
-impl CardBehavior for TokenOn {
+impl Triggered {
+    fn on(kind: TriggerKind, effects: Vec<Effect>) -> Box<Self> {
+        Box::new(Triggered { kind, effects, targets: Vec::new() })
+    }
+}
+
+impl CardBehavior for Triggered {
     fn triggers_on(&self, kind: TriggerKind) -> bool {
-        kind == self.0
+        kind == self.kind
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == self.kind {
+            self.targets.clone()
+        } else {
+            Vec::new()
+        }
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
-        if kind == self.0 {
-            apply_effect(
-                g,
-                ctx,
-                &Effect::CreateToken { card_name: "Hero", count: 1, who: Scope::You },
-            );
+        if kind == self.kind {
+            for e in &self.effects {
+                apply_effect(g, ctx, e);
+            }
         }
+    }
+}
+
+/// A scripted spell with per-target refinements the `TargetKind` grid cannot
+/// express ("target creature card", "artifact, creature, or land").
+struct FilteredScript {
+    script: SpellScript,
+    filters: Vec<Option<fn(&Game, ObjId) -> bool>>,
+}
+
+impl CardBehavior for FilteredScript {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        self.script.targets.clone()
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, idx: usize, t: Target) -> bool {
+        match (self.filters.get(idx).copied().flatten(), t) {
+            (Some(f), Target::Object(o)) => f(g, o),
+            _ => true,
+        }
+    }
+    fn script(&self) -> Option<&SpellScript> {
+        Some(&self.script)
+    }
+}
+
+fn is_creature_card(g: &Game, o: ObjId) -> bool {
+    g.card(o).types.has(TypeSet::CREATURE)
+}
+
+fn count_equipment(g: &Game, p: PlayerId) -> usize {
+    count_of(g, p, |g, o| {
+        g.card(o).subtypes.iter().any(|s| g.db.subtype_name(*s) == "Equipment")
+    })
+}
+
+/// Moogles' Valor: token per creature you control, then mass indestructible.
+struct MooglesValor;
+
+impl CardBehavior for MooglesValor {
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let n = count_of(g, ctx.controller, |g, o| g.card(o).types.has(TypeSet::CREATURE));
+        apply_effect(
+            g,
+            ctx,
+            &Effect::CreateToken { card_name: "Moogle", count: n as u32, who: Scope::You },
+        );
+        // "Then": the new Moogles are creatures you control by the time the
+        // second sentence applies, so they are indestructible too.
+        apply_effect(
+            g,
+            ctx,
+            &Effect::GrantKeywordsUntilEndOfTurn {
+                keywords: Keywords::INDESTRUCTIBLE,
+                what: Scope::CreaturesYouControl,
+            },
+        );
+    }
+}
+
+/// Slash of Light: damage = your creatures + your Equipment.
+struct SlashOfLight;
+
+impl CardBehavior for SlashOfLight {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let amount = count_of(g, ctx.controller, |g, o| g.card(o).types.has(TypeSet::CREATURE))
+            + count_equipment(g, ctx.controller);
+        apply_effect(
+            g,
+            ctx,
+            &Effect::DealDamage { amount: amount as i32, to: Scope::Target(0) },
+        );
+    }
+}
+
+/// Judgment Bolt: 5 to the creature, Equipment-count to its controller.
+struct JudgmentBolt;
+
+impl CardBehavior for JudgmentBolt {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(victim) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(victim) {
+            return; // target left; the whole spell fizzles (CR 608.2b)
+        }
+        let controller = g.controller(victim);
+        let x = count_equipment(g, ctx.controller) as i32;
+        apply_effect(g, ctx, &Effect::DealDamage { amount: 5, to: Scope::Target(0) });
+        g.lose_life(controller, x);
+    }
+}
+
+/// Evil Reawakened: graveyard creature to the battlefield with two counters.
+struct EvilReawakened;
+
+impl CardBehavior for EvilReawakened {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours()]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, _idx: usize, t: Target) -> bool {
+        t.object().map_or(true, |o| is_creature_card(g, o))
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) != mtg_core::ids::ZoneKind::Graveyard {
+            return; // moved before resolution; fizzle
+        }
+        let owner = g.objects.owner[o.idx()];
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner));
+        g.set_controller(o, ctx.controller);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        if g.card(o).enters_tapped {
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+        }
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(o, ts);
+        g.add_plus_counters(o, 2);
+        mtg_core::rules::queue_trigger(g, o, TriggerKind::EntersBattlefield);
+    }
+}
+
+/// Relm's Sketching: token copy of an artifact, creature or land.
+struct RelmsSketching;
+
+impl CardBehavior for RelmsSketching {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Permanent)]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, _idx: usize, t: Target) -> bool {
+        t.object().map_or(true, |o| {
+            let ty = g.card(o).types;
+            ty.has(TypeSet::ARTIFACT) || ty.has(TypeSet::CREATURE) || ty.has(TypeSet::LAND)
+        })
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(original) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(original) {
+            return;
+        }
+        // A token copy copies the printed card, not the object's current state
+        // (CR 707.2): same CardId, fresh object.
+        let card = g.objects.card[original.idx()];
+        let t = g.create_object(
+            card,
+            ctx.controller,
+            mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller),
+            true,
+        );
+        g.add_flag(t, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        if g.card(t).enters_tapped {
+            g.add_flag(t, mtg_core::state::ObjFlags::TAPPED);
+        }
+        mtg_core::rules::queue_trigger(g, t, TriggerKind::EntersBattlefield);
     }
 }
 
@@ -327,6 +678,8 @@ enum SelfBuffKind {
     PowerPerYourCreature,
     /// "+1/+1 for each Equipment you control."
     PerYourEquipment,
+    /// "+1/+1 for each noncreature, nonland card in your graveyard."
+    PerGraveNoncreatureNonland,
 }
 
 struct SelfBuff(SelfBuffKind);
@@ -364,6 +717,76 @@ impl CardBehavior for SelfBuff {
                 }) as i16;
                 (n, n)
             }
+            SelfBuffKind::PerGraveNoncreatureNonland => {
+                let n = g
+                    .zone(mtg_core::ids::ZoneKind::Graveyard, you)
+                    .iter()
+                    .filter(|o| {
+                        let ty = g.card(**o).types;
+                        !ty.has(TypeSet::CREATURE) && !ty.has(TypeSet::LAND)
+                    })
+                    .count() as i16;
+                (n, n)
+            }
+        }
+    }
+}
+
+/// Cloud of Darkness: ETB, opponent's creature gets -X/-X, X = permanent cards
+/// in your graveyard.
+struct ParticleBeam;
+
+impl CardBehavior for ParticleBeam {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        let x = g
+            .zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller)
+            .iter()
+            .filter(|o| g.card(**o).types.is_permanent())
+            .count() as i16;
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                g.pump_until_eot(o, -x, -x);
+                mtg_core::rules::state_based_actions(g);
+            }
+        }
+    }
+}
+
+/// Rufus Shinra: attack trigger, create Darkstar unless one is already yours.
+struct RufusShinra;
+
+impl CardBehavior for RufusShinra {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks {
+            return;
+        }
+        // The intervening "if" clause is checked on resolution as well as on
+        // trigger (CR 603.4).
+        let already = count_of(g, ctx.controller, |g, o| {
+            g.card(o).name == "Darkstar" && g.card(o).types.has(TypeSet::CREATURE)
+        });
+        if already == 0 {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Darkstar", count: 1, who: Scope::You },
+            );
         }
     }
 }
@@ -408,8 +831,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 imported + 5 basics + Hero token.
-        assert_eq!(c.total, 313);
+        // 307 imported + 5 basics + Hero, Darkstar and Moogle tokens.
+        assert_eq!(c.total, 315);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -566,6 +989,235 @@ mod tests {
         // An opponent's board must not feed either count.
         put(&mut g, &set, "Iron Giant", PlayerId::P1);
         assert_eq!(mtg_core::rules::derived_pt(&g, snow), (2, 3));
+    }
+
+    /// Cast a spell behavior directly with the given targets.
+    fn resolve_spell(g: &mut Game, set: &crate::CardSet, name: &str, targets: Vec<Target>) {
+        let id = set.db.find_by_name(name).unwrap_or_else(|| panic!("no card {name}"));
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Stack, PlayerId::P0), false);
+        b.resolve(&mut *g, &ResolveCtx { source: spell, controller: PlayerId::P0, targets, x: 0 });
+    }
+
+    #[test]
+    fn blitzball_shot_pumps_and_grants_trample() {
+        let set = fin();
+        let mut g = game(&set);
+        let bear = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        resolve_spell(&mut g, &set, "Blitzball Shot", vec![Target::Object(bear)]);
+        assert_eq!(mtg_core::rules::derived_pt(&g, bear), (7, 7));
+        assert!(g.keywords(bear).has(Keywords::TRAMPLE));
+    }
+
+    #[test]
+    fn magic_damper_untaps_and_protects() {
+        let set = fin();
+        let mut g = game(&set);
+        let c = put(&mut g, &set, "Scorpion Sentinel", PlayerId::P0);
+        g.add_flag(c, mtg_core::state::ObjFlags::TAPPED);
+        resolve_spell(&mut g, &set, "Magic Damper", vec![Target::Object(c)]);
+        assert!(!g.has_flag(c, mtg_core::state::ObjFlags::TAPPED));
+        assert!(g.keywords(c).has(Keywords::HEXPROOF));
+        assert_eq!(mtg_core::rules::derived_pt(&g, c), (2, 5));
+    }
+
+    #[test]
+    fn magic_damper_cannot_target_opponents_creatures() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let id = set.db.find_by_name("Magic Damper").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let reqs = b.targets(&g, ObjId(0));
+        let targets = mtg_core::movegen::legal_targets_for(&g, &reqs[0], PlayerId::P0);
+        assert!(targets.is_empty(), "'you control' must exclude P1's creatures");
+    }
+
+    #[test]
+    fn eject_cannot_be_countered_and_bounces() {
+        let set = fin();
+        assert!(set.db.get(set.db.find_by_name("Eject").unwrap()).cant_be_countered);
+        let mut g = game(&set);
+        let bear = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let hand_before = g.hand(PlayerId::P0).len();
+        resolve_spell(&mut g, &set, "Eject", vec![Target::Object(bear)]);
+        assert_eq!(g.zone_of(bear), ZoneKind::Hand);
+        // Drawing from an empty library sets the pending-loss flag rather than
+        // drawing; either way the draw was attempted.
+        assert!(
+            g.hand(PlayerId::P0).len() == hand_before + 1
+                || g.players[PlayerId::P0.idx()].drew_from_empty
+        );
+    }
+
+    #[test]
+    fn shinra_reinforcements_mills_and_gains() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for _ in 0..5 {
+            g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let before = g.players[PlayerId::P0.idx()].life;
+        let id = set.db.find_by_name("Shinra Reinforcements").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let c = put(&mut g, &set, "Shinra Reinforcements", PlayerId::P0);
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::EntersBattlefield,
+            c,
+            &ResolveCtx { source: c, controller: PlayerId::P0, targets: vec![], x: 0 },
+        );
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 3);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before + 3);
+    }
+
+    #[test]
+    fn fight_on_returns_only_creature_cards() {
+        let set = fin();
+        let mut g = game(&set);
+        // A creature card and a land card in the graveyard.
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        let toad =
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let forest =
+            g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+
+        let id = set.db.find_by_name("Fight On!").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        assert!(b.target_legal(&g, ObjId(0), 0, Target::Object(toad)));
+        assert!(!b.target_legal(&g, ObjId(0), 0, Target::Object(forest)), "lands are not creature cards");
+
+        resolve_spell(&mut g, &set, "Fight On!", vec![Target::Object(toad), Target::None]);
+        assert_eq!(g.zone_of(toad), ZoneKind::Hand);
+        assert_eq!(g.zone_of(forest), ZoneKind::Graveyard);
+    }
+
+    #[test]
+    fn moogles_valor_makes_a_token_per_creature() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        resolve_spell(&mut g, &set, "Moogles' Valor", vec![]);
+        let moogles = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Moogle")
+            .count();
+        assert_eq!(moogles, 2);
+        // Everything you control is indestructible until end of turn.
+        for o in g.permanents_of(PlayerId::P0).collect::<Vec<_>>() {
+            assert!(g.keywords(o).has(Keywords::INDESTRUCTIBLE));
+        }
+    }
+
+    #[test]
+    fn slash_of_light_counts_creatures_and_equipment() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        resolve_spell(&mut g, &set, "Slash of Light", vec![Target::Object(victim)]);
+        assert_eq!(g.objects.damage[victim.idx()], 2, "2 creatures + 0 Equipment");
+    }
+
+    #[test]
+    fn judgment_bolt_hits_creature_and_controller() {
+        let set = fin();
+        let mut g = game(&set);
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let before = g.players[PlayerId::P1.idx()].life;
+        resolve_spell(&mut g, &set, "Judgment Bolt", vec![Target::Object(victim)]);
+        assert_eq!(g.objects.damage[victim.idx()], 5);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, before, "no Equipment: X = 0");
+    }
+
+    #[test]
+    fn evil_reawakened_reanimates_with_counters() {
+        let set = fin();
+        let mut g = game(&set);
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let toad =
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        resolve_spell(&mut g, &set, "Evil Reawakened", vec![Target::Object(toad)]);
+        assert!(g.on_battlefield(toad));
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (6, 6), "4/4 plus two +1/+1 counters");
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::SUMMONING_SICK));
+    }
+
+    #[test]
+    fn relms_sketching_copies_a_permanent() {
+        let set = fin();
+        let mut g = game(&set);
+        let original = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        resolve_spell(&mut g, &set, "Relm's Sketching", vec![Target::Object(original)]);
+        let copies = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Gigantoad")
+            .count();
+        assert_eq!(copies, 1, "the copy is yours even though the original is theirs");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn xande_counts_noncreature_nonland_graveyard_cards() {
+        let set = fin();
+        let mut g = game(&set);
+        let xande = put(&mut g, &set, "Xande, Dark Mage", PlayerId::P0);
+        assert_eq!(mtg_core::rules::derived_pt(&g, xande), (3, 3));
+        // An instant in the graveyard counts; a creature and a land do not.
+        for name in ["Overkill", "Gigantoad", "Forest"] {
+            let id = set.db.find_by_name(name).unwrap();
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        }
+        assert_eq!(mtg_core::rules::derived_pt(&g, xande), (4, 4));
+    }
+
+    #[test]
+    fn cloud_of_darkness_shrinks_by_graveyard_size() {
+        let set = fin();
+        let mut g = game(&set);
+        // Two permanent cards and one instant in the graveyard: X = 2.
+        for name in ["Gigantoad", "Iron Giant", "Overkill"] {
+            let id = set.db.find_by_name(name).unwrap();
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        }
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let cloud = put(&mut g, &set, "Cloud of Darkness", PlayerId::P0);
+        let id = set.db.find_by_name("Cloud of Darkness").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::EntersBattlefield,
+            cloud,
+            &ResolveCtx {
+                source: cloud,
+                controller: PlayerId::P0,
+                targets: vec![Target::Object(victim)],
+                x: 0,
+            },
+        );
+        assert_eq!(mtg_core::rules::derived_pt(&g, victim), (2, 2), "4/4 minus X=2");
+    }
+
+    #[test]
+    fn rufus_shinra_makes_darkstar_only_once() {
+        let set = fin();
+        let mut g = game(&set);
+        let rufus = put(&mut g, &set, "Rufus Shinra", PlayerId::P0);
+        let id = set.db.find_by_name("Rufus Shinra").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: rufus, controller: PlayerId::P0, targets: vec![], x: 0 };
+        b.resolve_trigger(&mut g, TriggerKind::Attacks, rufus, &ctx);
+        b.resolve_trigger(&mut g, TriggerKind::Attacks, rufus, &ctx);
+        let darkstars = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Darkstar")
+            .count();
+        assert_eq!(darkstars, 1, "the intervening 'if' stops a second Darkstar");
     }
 
     #[test]

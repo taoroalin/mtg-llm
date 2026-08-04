@@ -209,6 +209,8 @@ pub struct CardData {
     pub produces_amount: u8,
     /// Hand-written behavior, or `NONE` if the data alone is sufficient.
     pub behavior: BehaviorId,
+    /// "This spell can't be countered."
+    pub cant_be_countered: bool,
     /// "This permanent enters the battlefield tapped."
     ///
     /// Data rather than a behavior for the same reason `produces` is: it is
@@ -455,6 +457,7 @@ impl CardData {
             produces_colorless: false,
             produces_amount: 0,
             behavior: BehaviorId::NONE,
+            cant_be_countered: false,
             enters_tapped: false,
             verified: false,
         }

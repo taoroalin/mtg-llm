@@ -125,7 +125,13 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
 /// Legal targets for one requirement.
 pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) -> Vec<Target> {
     let mut out = Vec::new();
-    let want_controller = req.opponent_only.then(|| caster.opponent());
+    let want_controller = if req.opponent_only {
+        Some(caster.opponent())
+    } else if req.your_only {
+        Some(caster)
+    } else {
+        None
+    };
 
     match req.kind {
         TargetKind::Player => {
@@ -152,6 +158,11 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
             g.card(o).types.has(TypeSet::CREATURE)
         }),
         TargetKind::Permanent => push_permanent_targets(g, &mut out, want_controller, |_, _| true),
+        TargetKind::NonlandPermanent => {
+            push_permanent_targets(g, &mut out, want_controller, |g, o| {
+                !g.card(o).types.has(TypeSet::LAND)
+            })
+        }
         TargetKind::Artifact => push_permanent_targets(g, &mut out, want_controller, |g, o| {
             g.card(o).types.has(TypeSet::ARTIFACT)
         }),
@@ -215,18 +226,26 @@ fn push_permanent_targets(
 }
 
 /// Cartesian product of per-requirement target choices, capped.
+///
+/// `behavior`/`source` let the card veto individual choices via
+/// `CardBehavior::target_legal` — "target creature card", "target nonland
+/// permanent" and similar refinements the `TargetKind` grid does not encode.
 fn target_combinations(
     g: &Game,
     reqs: &[TargetRequirement],
     caster: PlayerId,
     cap: usize,
+    behavior: Option<(&dyn crate::effect::CardBehavior, ObjId)>,
 ) -> Vec<Vec<Target>> {
     if reqs.is_empty() {
         return vec![Vec::new()];
     }
     let mut combos: Vec<Vec<Target>> = vec![Vec::new()];
-    for req in reqs {
+    for (idx, req) in reqs.iter().enumerate() {
         let mut opts = legal_targets_for(g, req, caster);
+        if let Some((b, src)) = behavior {
+            opts.retain(|t| b.target_legal(g, src, idx, *t));
+        }
         if req.optional {
             opts.push(Target::None);
         }
@@ -352,8 +371,8 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             continue;
         }
 
-        let behavior = card.behavior;
-        let reqs = match g.behaviors.get(behavior) {
+        let behavior = g.behaviors.get(card.behavior);
+        let reqs = match behavior {
             Some(b) => {
                 if !b.castable(g, o) {
                     continue;
@@ -364,7 +383,8 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         };
 
         let payments = ManaSolver::payments(&options, &card.mana_cost, c.max_payments);
-        let combos = target_combinations(g, &reqs, p, c.max_target_combos);
+        let combos =
+            target_combinations(g, &reqs, p, c.max_target_combos, behavior.map(|b| (b, o)));
         if combos.is_empty() {
             continue;
         }

@@ -1223,6 +1223,7 @@ mod tests {
             produces_colorless: false,
             produces_amount: 0,
             behavior: crate::card::BehaviorId::NONE,
+            cant_be_countered: false,
             enters_tapped: false,
             verified: true,
         }

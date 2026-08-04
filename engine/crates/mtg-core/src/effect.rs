@@ -76,6 +76,7 @@ pub enum TargetKind {
     CreatureOrPlaneswalker,
     Player,
     Permanent,
+    NonlandPermanent,
     Artifact,
     Enchantment,
     Land,
@@ -92,6 +93,8 @@ pub struct TargetRequirement {
     /// Restrict to permanents controlled by the opponent of the caster, which
     /// covers the very common "target creature an opponent controls".
     pub opponent_only: bool,
+    /// Restrict to the caster's own permanents ("target creature you control").
+    pub your_only: bool,
 }
 
 impl TargetRequirement {
@@ -100,10 +103,15 @@ impl TargetRequirement {
             kind,
             optional: false,
             opponent_only: false,
+            your_only: false,
         }
     }
     pub fn opponent(mut self) -> Self {
         self.opponent_only = true;
+        self
+    }
+    pub fn yours(mut self) -> Self {
+        self.your_only = true;
         self
     }
     pub fn optional(mut self) -> Self {
@@ -175,6 +183,8 @@ pub enum Effect {
     Mill { count: u32, who: Scope },
     /// Create `count` copies of a token described by a card in the match table.
     CreateToken { card_name: &'static str, count: u32, who: Scope },
+    /// Grant keywords until end of turn ("gains trample until end of turn").
+    GrantKeywordsUntilEndOfTurn { keywords: crate::card::Keywords, what: Scope },
     /// Counter the targeted spell.
     CounterSpell { target: u8 },
     /// Sequence several effects. Present so a single `Effect` can be the unit of
@@ -361,8 +371,19 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                 }
             }
         }
+        Effect::GrantKeywordsUntilEndOfTurn { keywords, what } => {
+            for o in resolve_scope(g, ctx, *what) {
+                if g.on_battlefield(o) {
+                    g.grant_keywords_until_eot(o, *keywords);
+                }
+            }
+        }
         Effect::CounterSpell { target } => {
             if let Some(o) = ctx.target(*target).object() {
+                // "This spell can't be countered" is printed data (CR 608.2).
+                if g.card(o).cant_be_countered {
+                    return;
+                }
                 if g.zone_of(o) == ZoneKind::Stack {
                     let owner = g.objects.owner[o.idx()];
                     g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Graveyard, owner));

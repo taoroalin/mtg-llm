@@ -130,11 +130,10 @@ fn parse_line(line: &str, db: &mut CardDb) -> Result<CardData, String> {
     // Some oracle lines *are* data once the engine has a field for them.
     // Absorbing them here is what makes a dual-land cycle import verified with
     // no code: "This land enters tapped." and "{T}: Add {B} or {G}." together
-    // describe the whole card.
-    if card.types.is_permanent() {
-        for clause in oracle.split(['\n', ';']) {
-            absorb_data_line(clause.trim(), &mut card);
-        }
+    // describe the whole card. Each pattern gates on the card types it makes
+    // sense for; "can't be countered" applies to spells too.
+    for clause in oracle.split(['\n', ';']) {
+        absorb_data_line(clause.trim(), &mut card);
     }
 
     card.verified =
@@ -151,17 +150,23 @@ fn absorb_data_line(clause: &str, card: &mut CardData) -> bool {
         card.enters_tapped = true;
         return true;
     }
-    if let Some(produced) = parse_mana_ability(clause) {
-        // A second mana line (e.g. "{T}: Add {C}" plus a conditional filter
-        // line) cannot be represented; keep the first and let verification
-        // fail on the second, which imports the card unverified.
-        if card.produces_amount == 0 && !card.produces_colorless {
-            match produced {
-                Produced::Colors(set) => card.produces = set,
-                Produced::Colorless => card.produces_colorless = true,
+    if clause == "This spell can't be countered." {
+        card.cant_be_countered = true;
+        return true;
+    }
+    if card.types.is_permanent() {
+        if let Some(produced) = parse_mana_ability(clause) {
+            // A second mana line (e.g. "{T}: Add {C}" plus a conditional filter
+            // line) cannot be represented; keep the first and let verification
+            // fail on the second, which imports the card unverified.
+            if card.produces_amount == 0 && !card.produces_colorless {
+                match produced {
+                    Produced::Colors(set) => card.produces = set,
+                    Produced::Colorless => card.produces_colorless = true,
+                }
+                card.produces_amount = 1;
+                return true;
             }
-            card.produces_amount = 1;
-            return true;
         }
     }
     false
@@ -169,6 +174,7 @@ fn absorb_data_line(clause: &str, card: &mut CardData) -> bool {
 
 fn covered_data_line(clause: &str, card: &CardData) -> bool {
     (clause == "This land enters tapped." && card.types.has(TypeSet::LAND))
+        || clause == "This spell can't be countered."
         || parse_mana_ability(clause).is_some()
 }
 
