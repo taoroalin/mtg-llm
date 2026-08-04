@@ -816,8 +816,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             let ts = g.next_timestamp();
             g.set_obj_timestamp(*o, ts);
             // Lands skip the stack but still enter the battlefield, and
-            // "when this land enters" triggers are real cards (CR 603.6a).
-            crate::rules::queue_trigger(g, *o, crate::effect::TriggerKind::EntersBattlefield);
+            // "when this land enters" and landfall triggers are real cards
+            // (CR 603.6a).
+            crate::rules::on_permanent_entered(g, *o);
             // Playing a land does not use the stack and does not pass priority.
             g.set_passes(0);
         }
@@ -930,12 +931,17 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_priority(g.active);
         }
         Action::OrderTriggers(order) => {
-            // Re-seat them in the chosen order by moving each to the tail of the
-            // pending zone in turn; the zone is ordered, so this fixes the
-            // sequence they will be put on the stack in.
+            // Re-seat in the chosen order, then put them on the stack at once.
+            // Ordering used to only re-seat, which left the "needs ordering"
+            // predicate still true and the turn machine demanding the same
+            // choice forever.
             for &t in order {
                 let owner = g.objects.controller[t.idx()];
                 g.move_to_zone(t, ZoneKey::new(ZoneKind::PendingTrigger, owner));
+            }
+            if let Some(&first) = order.first() {
+                let owner = g.objects.controller[first.idx()];
+                rules::stack_pending_of(g, owner);
             }
         }
         Action::Discard(o) => {

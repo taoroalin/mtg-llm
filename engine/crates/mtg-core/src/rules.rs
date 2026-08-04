@@ -69,6 +69,18 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
 
     let _ = behavior;
     queue_trigger(g, o, TriggerKind::Dies);
+
+    // Death watchers, everywhere. The dead object itself is offered the
+    // trigger too ("when this or another creature you control dies").
+    if g.profile.has_custom_behavior {
+        let mut watchers: Vec<ObjId> = g.battlefield().to_vec();
+        watchers.push(o);
+        for w in watchers {
+            if let Some(a) = queue_trigger(g, w, TriggerKind::SomethingDied) {
+                g.set_x_value(a, o.0);
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------- triggered abilities
@@ -112,6 +124,52 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<O
     Some(ability)
 }
 
+/// A permanent arrived on the battlefield: fire its own ETB trigger and any
+/// landfall / creature-watch triggers of its controller's other permanents.
+///
+/// Every entry path calls this — playing a land, a permanent spell resolving,
+/// a token being created, an effect reanimating — so watchers cannot miss an
+/// entry through one door.
+pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
+    queue_trigger(g, o, TriggerKind::EntersBattlefield);
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let controller = g.objects.controller[o.idx()];
+    let is_land = g.card(o).types.has(TypeSet::LAND);
+    let is_creature = g.card(o).types.has(TypeSet::CREATURE);
+    if !is_land && !is_creature {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.permanents_of(controller).filter(|&w| w != o).collect();
+    for w in watchers {
+        if is_land {
+            if let Some(a) = queue_trigger(g, w, TriggerKind::YourLandEnters) {
+                g.set_x_value(a, o.0);
+            }
+        }
+        if is_creature {
+            if let Some(a) = queue_trigger(g, w, TriggerKind::OtherCreatureEnters) {
+                g.set_x_value(a, o.0);
+            }
+        }
+    }
+}
+
+/// Gain life and notify "whenever you gain life" watchers (CR 603.2, 118.16).
+pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
+    g.gain_life(p, amount);
+    if amount <= 0 || !g.profile.has_custom_behavior {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+    for w in watchers {
+        if let Some(a) = queue_trigger(g, w, TriggerKind::YouGainLife) {
+            g.set_x_value(a, amount.min(u16::MAX as i32) as u16);
+        }
+    }
+}
+
 /// Fire everything that watches "you cast a noncreature spell" (CR 603.2).
 ///
 /// Called from the cast action itself. Prowess is implemented here generically —
@@ -142,20 +200,41 @@ pub fn on_cast_noncreature(g: &mut Game, caster: PlayerId, spell: ObjId) {
 /// choice. Identical triggers resolve identically in any order, so forcing a
 /// decision there would multiply the branching factor for nothing.
 pub fn player_ordering_triggers(g: &Game) -> Option<PlayerId> {
+    // Strict APNAP: the active player's pending triggers are dealt with
+    // completely — ordered if needed, stacked either way — before the
+    // opponent's zone is even considered. The first player with a nonempty
+    // pending zone is therefore the only candidate.
     for p in [g.active, g.active.opponent()] {
         let pending = g.zone(ZoneKind::PendingTrigger, p);
-        if pending.len() < 2 {
+        if pending.is_empty() {
             continue;
         }
-        let first = crate::movegen::class_key(g, pending[0]);
-        if pending
-            .iter()
-            .any(|&o| crate::movegen::class_key(g, o) != first)
-        {
-            return Some(p);
-        }
+        return pending_needs_ordering(g, p).then_some(p);
     }
     None
+}
+
+fn pending_needs_ordering(g: &Game, p: PlayerId) -> bool {
+    let pending = g.zone(ZoneKind::PendingTrigger, p);
+    if pending.len() < 2 {
+        return false;
+    }
+    let first = crate::movegen::class_key(g, pending[0]);
+    pending
+        .iter()
+        .any(|&o| crate::movegen::class_key(g, o) != first)
+}
+
+/// Move one player's pending triggers onto the stack in their zone order.
+pub fn stack_pending_of(g: &mut Game, p: PlayerId) {
+    loop {
+        let Some(&first) = g.zone(ZoneKind::PendingTrigger, p).first() else {
+            break;
+        };
+        g.move_to_zone(first, ZoneKey::new(ZoneKind::Stack, p));
+    }
+    g.set_passes(0);
+    g.set_priority(g.active);
 }
 
 /// Move every waiting trigger onto the stack in APNAP order (CR 603.3b).
@@ -168,18 +247,16 @@ pub fn player_ordering_triggers(g: &Game) -> Option<PlayerId> {
 pub fn put_triggers_on_stack(g: &mut Game) -> bool {
     let mut moved = false;
     for p in [g.active, g.active.opponent()] {
-        loop {
-            let Some(&first) = g.zone(ZoneKind::PendingTrigger, p).first() else {
-                break;
-            };
-            g.move_to_zone(first, ZoneKey::new(ZoneKind::Stack, p));
-            moved = true;
+        if g.zone(ZoneKind::PendingTrigger, p).is_empty() {
+            continue;
         }
-    }
-    if moved {
-        // New objects on the stack: everyone gets priority again.
-        g.set_passes(0);
-        g.set_priority(g.active);
+        if pending_needs_ordering(g, p) {
+            // This player's ordering choice is still owed; stop here so the
+            // decision surfaces before anything later in APNAP order stacks.
+            break;
+        }
+        stack_pending_of(g, p);
+        moved = true;
     }
     moved
 }
@@ -470,6 +547,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
         .collect();
 
     struct Hit {
+        source: ObjId,
         target: Option<ObjId>,
         player: Option<PlayerId>,
         amount: i16,
@@ -517,6 +595,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 }
             }
             hits.push(Hit {
+                source: a,
                 target: None,
                 player: Some(controller.opponent()),
                 amount: power,
@@ -545,6 +624,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 remaining
             };
             hits.push(Hit {
+                source: a,
                 target: Some(b),
                 player: None,
                 amount: assign,
@@ -555,6 +635,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
         }
         if remaining > 0 && ak.has(Keywords::TRAMPLE) {
             hits.push(Hit {
+                source: a,
                 target: None,
                 player: Some(controller.opponent()),
                 amount: remaining,
@@ -588,6 +669,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
         let a = g.objects.attached_to[b.idx()];
         if a.is_some() && g.on_battlefield(a) {
             hits.push(Hit {
+                source: b,
                 target: Some(a),
                 player: None,
                 amount: power,
@@ -608,10 +690,22 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
         }
         if let Some(p) = h.player {
             g.lose_life(p, h.amount as i32);
+            // "Whenever a creature you control deals combat damage to a
+            // player" watchers, with the dealer's identity for "this
+            // creature"-scoped versions on equipment.
+            if h.amount > 0 && g.profile.has_custom_behavior {
+                let dealer_controller = g.objects.controller[h.source.idx()];
+                let watchers: Vec<ObjId> = g.permanents_of(dealer_controller).collect();
+                for w in watchers {
+                    if let Some(ab) = queue_trigger(g, w, TriggerKind::CombatDamageToPlayer) {
+                        g.set_x_value(ab, h.source.0);
+                    }
+                }
+            }
         }
         // Lifelink gains life for damage actually dealt (CR 702.15a).
         if let Some(p) = h.lifelink_to {
-            g.gain_life(p, h.amount.max(0) as i32);
+            gain_life(g, p, h.amount.max(0) as i32);
         }
     }
 }
@@ -682,7 +776,7 @@ pub fn resolve_top(g: &mut Game) {
         }
         let ts = g.next_timestamp();
         g.set_obj_timestamp(top, ts);
-        queue_trigger(g, top, TriggerKind::EntersBattlefield);
+        on_permanent_entered(g, top);
     } else {
         if let Some(b) = registry.get(behavior) {
             b.resolve(g, &ctx);

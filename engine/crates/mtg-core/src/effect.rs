@@ -37,16 +37,36 @@ pub enum TriggerKind {
     /// The controller cast a noncreature spell. `ResolveCtx::x` carries the
     /// mana spent to cast it, for the "if at least four mana was spent" family.
     CastNoncreature = 6,
+    /// A land entered under the watcher's controller ("landfall").
+    /// `ResolveCtx::x` carries the entering object's id.
+    YourLandEnters = 7,
+    /// Another creature entered under the watcher's controller.
+    /// `ResolveCtx::x` carries the entering object's id.
+    OtherCreatureEnters = 8,
+    /// The watcher's controller gained life. `ResolveCtx::x` is the amount.
+    YouGainLife = 9,
+    /// A permanent died — fired to every permanent, including (specially) the
+    /// dead one itself. `ResolveCtx::x` carries the dead object's id; the
+    /// watcher decides whether it cares.
+    SomethingDied = 10,
+    /// A creature of the watcher's controller dealt combat damage to a player.
+    /// `ResolveCtx::x` carries the dealing creature's id.
+    CombatDamageToPlayer = 11,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 6] = [
+    pub const ALL: [TriggerKind; 11] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
         TriggerKind::Attacks,
         TriggerKind::EndStep,
         TriggerKind::CastNoncreature,
+        TriggerKind::YourLandEnters,
+        TriggerKind::OtherCreatureEnters,
+        TriggerKind::YouGainLife,
+        TriggerKind::SomethingDied,
+        TriggerKind::CombatDamageToPlayer,
     ];
 
     #[inline(always)]
@@ -58,6 +78,11 @@ impl TriggerKind {
             4 => Some(TriggerKind::Attacks),
             5 => Some(TriggerKind::EndStep),
             6 => Some(TriggerKind::CastNoncreature),
+            7 => Some(TriggerKind::YourLandEnters),
+            8 => Some(TriggerKind::OtherCreatureEnters),
+            9 => Some(TriggerKind::YouGainLife),
+            10 => Some(TriggerKind::SomethingDied),
+            11 => Some(TriggerKind::CombatDamageToPlayer),
             _ => None,
         }
     }
@@ -70,6 +95,11 @@ impl TriggerKind {
             TriggerKind::Attacks => "attacks",
             TriggerKind::EndStep => "at end step",
             TriggerKind::CastNoncreature => "cast a noncreature spell",
+            TriggerKind::YourLandEnters => "a land entered",
+            TriggerKind::OtherCreatureEnters => "another creature entered",
+            TriggerKind::YouGainLife => "gained life",
+            TriggerKind::SomethingDied => "a permanent died",
+            TriggerKind::CombatDamageToPlayer => "dealt combat damage to a player",
         }
     }
 }
@@ -270,12 +300,12 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
             // (CR 702.15), including non-combat damage, so it lives here rather
             // than in the combat code.
             if g.keywords(ctx.source).has(crate::card::Keywords::LIFELINK) {
-                g.gain_life(ctx.controller, *amount);
+                crate::rules::gain_life(g, ctx.controller, *amount);
             }
         }
         Effect::GainLife { amount, to } => {
             for p in resolve_scope_players(ctx, *to) {
-                g.gain_life(p, *amount);
+                crate::rules::gain_life(g, p, *amount);
             }
         }
         Effect::LoseLife { amount, to } => {
@@ -374,6 +404,7 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                         true,
                     );
                     g.add_flag(t, ObjFlags::SUMMONING_SICK);
+                    crate::rules::on_permanent_entered(g, t);
                 }
             }
         }

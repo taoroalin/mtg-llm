@@ -653,6 +653,63 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Coral Sword",
         make: || Box::new(CoralSword),
     },
+    // "Landfall — Whenever a land you control enters, put a +1/+1 counter on
+    // this creature."
+    NamedBehavior {
+        name: "Sazh's Chocobo",
+        make: || Box::new(Landfall(LandfallKind::CounterSelf)),
+    },
+    // "Reach / Landfall — Whenever a land you control enters, this creature
+    // deals 1 damage to each opponent."
+    NamedBehavior {
+        name: "Sabotender",
+        make: || Box::new(Landfall(LandfallKind::PingOpponents)),
+    },
+    // "Whenever another creature you control enters, this creature gets +1/+1
+    // until end of turn."
+    NamedBehavior {
+        name: "Loporrit Scout",
+        make: || Box::new(LoporritScout),
+    },
+    // "Vigilance, lifelink / Whenever you gain life, put a +1/+1 counter on
+    // each Cleric you control."
+    NamedBehavior {
+        name: "Minwu, White Mage",
+        make: || Box::new(Minwu),
+    },
+    // "Whenever you gain life, put a charge counter on Excalibur II. /
+    // Equipped creature gets +1/+1 for each charge counter on Excalibur II. /
+    // Equip {3}".
+    NamedBehavior {
+        name: "Excalibur II",
+        make: || Box::new(ExcaliburII),
+    },
+    // "Whenever this creature or another creature or artifact you control
+    // dies, target opponent loses 1 life and you gain 1 life."
+    NamedBehavior {
+        name: "Al Bhed Salvagers",
+        make: || Box::new(AlBhedSalvagers),
+    },
+    // "Vigilance / When Sephiroth enters, creatures your opponents control get
+    // -2/-2 until end of turn. / Whenever a creature an opponent controls
+    // dies, put a +1/+1 counter on Sephiroth."
+    NamedBehavior {
+        name: "Sephiroth, Planet's Heir",
+        make: || Box::new(SephirothPlanetsHeir),
+    },
+    // "When Ultimecia enters, tap all creatures your opponents control. /
+    // Whenever a creature you control deals combat damage to a player, draw a
+    // card."
+    NamedBehavior {
+        name: "Ultimecia, Temporal Threat",
+        make: || Box::new(Ultimecia),
+    },
+    // "Job select / +1/+1, 'Whenever this creature deals combat damage to a
+    // player, draw a card,' Rogue."
+    NamedBehavior {
+        name: "Thief's Knife",
+        make: || Box::new(ThiefsKnife),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -832,7 +889,7 @@ impl CardBehavior for EvilReawakened {
         let ts = g.next_timestamp();
         g.set_obj_timestamp(o, ts);
         g.add_plus_counters(o, 2);
-        mtg_core::rules::queue_trigger(g, o, TriggerKind::EntersBattlefield);
+        mtg_core::rules::on_permanent_entered(g, o);
     }
 }
 
@@ -867,7 +924,7 @@ impl CardBehavior for RelmsSketching {
         if g.card(t).enters_tapped {
             g.add_flag(t, mtg_core::state::ObjFlags::TAPPED);
         }
-        mtg_core::rules::queue_trigger(g, t, TriggerKind::EntersBattlefield);
+        mtg_core::rules::on_permanent_entered(g, t);
     }
 }
 
@@ -896,7 +953,7 @@ impl CardBehavior for AdventurersInn {
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
         if kind == TriggerKind::EntersBattlefield {
-            g.gain_life(ctx.controller, 2);
+            mtg_core::rules::gain_life(g, ctx.controller, 2);
         }
     }
 }
@@ -1334,6 +1391,220 @@ impl CardBehavior for Equipment {
     }
 }
 
+enum LandfallKind {
+    CounterSelf,
+    PingOpponents,
+}
+
+/// Landfall watchers.
+struct Landfall(LandfallKind);
+
+impl CardBehavior for Landfall {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourLandEnters
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::YourLandEnters {
+            return;
+        }
+        match self.0 {
+            LandfallKind::CounterSelf => {
+                if g.on_battlefield(source) {
+                    g.add_plus_counters(source, 1);
+                }
+            }
+            LandfallKind::PingOpponents => {
+                apply_effect(g, ctx, &Effect::DealDamage { amount: 1, to: Scope::Opponent });
+            }
+        }
+    }
+}
+
+/// Loporrit Scout: another creature of yours entering pumps it for the turn.
+struct LoporritScout;
+
+impl CardBehavior for LoporritScout {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::OtherCreatureEnters
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind == TriggerKind::OtherCreatureEnters && g.on_battlefield(source) {
+            g.pump_until_eot(source, 1, 1);
+        }
+    }
+}
+
+/// Minwu: life gain puts a counter on each of your Clerics.
+struct Minwu;
+
+impl CardBehavior for Minwu {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouGainLife
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::YouGainLife {
+            return;
+        }
+        let clerics: Vec<ObjId> = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| g.card(o).types.has(TypeSet::CREATURE) && has_subtype(g, o, "Cleric"))
+            .collect();
+        for c in clerics {
+            g.add_plus_counters(c, 1);
+        }
+    }
+}
+
+/// Excalibur II: charge counters from life gain; equipped gets +1/+1 each.
+/// Charge counters are stored in the object's counter column — the equipment
+/// is not a creature, so the column has no other meaning for it.
+struct ExcaliburII;
+
+impl CardBehavior for ExcaliburII {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        Equipment::plain("{3}", (0, 0)).abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        Equipment::plain("{3}", (0, 0)).resolve_activated(g, index, source, ctx);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouGainLife
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind == TriggerKind::YouGainLife && g.on_battlefield(source) {
+            g.add_plus_counters(source, 1);
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        let attached = g.objects.attached_to[self_obj.idx()];
+        if attached == other && g.on_battlefield(self_obj) {
+            let n = g.objects.plus_counters[self_obj.idx()];
+            (n, n)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Al Bhed Salvagers: your creatures and artifacts dying drain for one.
+struct AlBhedSalvagers;
+
+impl CardBehavior for AlBhedSalvagers {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::SomethingDied
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::SomethingDied {
+            return;
+        }
+        let dead = ObjId(ctx.x as u16);
+        let mine = g.objects.controller[dead.idx()] == ctx.controller;
+        let kind_ok = dead == source || is_creature_or_artifact(g, dead);
+        if mine && kind_ok {
+            apply_effect(g, ctx, &Effect::LoseLife { amount: 1, to: Scope::Opponent });
+            mtg_core::rules::gain_life(g, ctx.controller, 1);
+        }
+    }
+}
+
+/// Sephiroth, Planet's Heir: ETB shrink, and opposing deaths feed him.
+struct SephirothPlanetsHeir;
+
+impl CardBehavior for SephirothPlanetsHeir {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::SomethingDied)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::PumpUntilEndOfTurn {
+                        power: -2,
+                        toughness: -2,
+                        what: Scope::CreaturesOpponentControls,
+                    },
+                );
+                mtg_core::rules::state_based_actions(g);
+            }
+            TriggerKind::SomethingDied => {
+                let dead = ObjId(ctx.x as u16);
+                let theirs = g.objects.controller[dead.idx()] != ctx.controller;
+                let was_creature = g.card(dead).types.has(TypeSet::CREATURE);
+                if theirs && was_creature && g.on_battlefield(source) {
+                    g.add_plus_counters(source, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ultimecia: ETB Sleep-half, and your combat damage draws.
+struct Ultimecia;
+
+impl CardBehavior for Ultimecia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::CombatDamageToPlayer)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                apply_effect(g, ctx, &Effect::Tap { what: Scope::CreaturesOpponentControls });
+            }
+            TriggerKind::CombatDamageToPlayer => {
+                apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Thief's Knife: Job select gear whose bearer draws on connecting.
+struct ThiefsKnife;
+
+impl ThiefsKnife {
+    fn base(&self) -> Equipment {
+        let mut e = Equipment::job("{4}", (1, 1), "Rogue");
+        e.job_select = true;
+        e
+    }
+}
+
+impl CardBehavior for ThiefsKnife {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.base().abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.base().resolve_activated(g, index, source, ctx);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::CombatDamageToPlayer)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                self.base().resolve_trigger(g, kind, source, ctx);
+            }
+            TriggerKind::CombatDamageToPlayer => {
+                // Only when the dealer is the equipped creature.
+                let dealer = ObjId(ctx.x as u16);
+                if g.objects.attached_to[source.idx()] == dealer {
+                    apply_effect(g, ctx, &Effect::DrawCards { count: 1, who: Scope::You });
+                }
+            }
+            _ => {}
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.base().static_pt_bonus(g, self_obj, other)
+    }
+    fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
+        self.base().granted_subtypes(g, self_obj, other)
+    }
+}
+
 /// Lion Heart: ETB Shock plus a plain +2/+1 stick.
 struct LionHeart;
 
@@ -1497,6 +1768,44 @@ mod tests {
     fn settle(g: &mut Game) {
         let c = ConstraintSet::new();
         mtg_core::rules::advance_to_decision(g, &c);
+    }
+
+    /// Drive the game until the stack and pending triggers are empty, taking
+    /// the first non-pass action at forced choices (trigger ordering) and
+    /// passing otherwise. Panics rather than looping forever.
+    fn resolve_stack(g: &mut Game) {
+        let c = ConstraintSet::new();
+        for _ in 0..64 {
+            let stack_empty = g.stack().is_empty()
+                && g.zone(ZoneKind::PendingTrigger, PlayerId::P0).is_empty()
+                && g.zone(ZoneKind::PendingTrigger, PlayerId::P1).is_empty();
+            if stack_empty {
+                return;
+            }
+            if !mtg_core::rules::advance_to_decision(g, &c) {
+                return;
+            }
+            let actions = legal_actions(g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::OrderTriggers(_)))
+                .cloned()
+                .unwrap_or(Action::PassPriority);
+            apply_action(g, &choice);
+        }
+        {
+            let c2 = ConstraintSet::new();
+            let acts = legal_actions(g, &c2);
+            panic!(
+                "stack failed to empty: stack={:?} pending0={:?} pending1={:?} step={:?} prio={:?} actions={:?}",
+                g.stack(),
+                g.zone(ZoneKind::PendingTrigger, PlayerId::P0),
+                g.zone(ZoneKind::PendingTrigger, PlayerId::P1),
+                g.step,
+                g.priority,
+                acts.len()
+            );
+        }
     }
 
     #[test]
@@ -1670,6 +1979,9 @@ mod tests {
         let spell =
             g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Stack, PlayerId::P0), false);
         b.resolve(&mut *g, &ResolveCtx { source: spell, controller: PlayerId::P0, targets, x: 0 });
+        // Spent: to the graveyard, exactly as resolve_top would finish it.
+        // Left on the stack it would resolve a second time on the next advance.
+        g.move_to_zone(spell, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0));
     }
 
     #[test]
@@ -2308,6 +2620,146 @@ mod tests {
         assert_eq!(mtg_core::rules::derived_pt(&g, toad), (6, 6));
         put(&mut g, &set, "Ring of the Lucii", PlayerId::P0);
         assert_eq!(mtg_core::rules::derived_pt(&g, toad), (8, 8));
+    }
+
+    #[test]
+    fn landfall_fires_when_a_land_is_played() {
+        let set = fin();
+        let mut g = game(&set);
+        let chocobo = put(&mut g, &set, "Sazh's Chocobo", PlayerId::P0);
+        let sabotender = put(&mut g, &set, "Sabotender", PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        let land = g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let p1 = g.players[PlayerId::P1.idx()].life;
+        apply_action(&mut g, &Action::PlayLand(land));
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[chocobo.idx()], 1, "Chocobo grew");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1 - 1, "Sabotender pinged");
+        // An opponent's land does nothing for them.
+        let land2 = g.create_object(forest, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        apply_action(&mut g, &Action::PlayLand(land2));
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[chocobo.idx()], 1, "not your land, no landfall");
+        let _ = sabotender;
+    }
+
+    #[test]
+    fn loporrit_scout_sees_other_creatures_enter() {
+        let set = fin();
+        let mut g = game(&set);
+        let scout = put(&mut g, &set, "Loporrit Scout", PlayerId::P0);
+        // A token entering counts.
+        resolve_spell(&mut g, &set, "Moogles' Valor", vec![]);
+        resolve_stack(&mut g);
+        let (p, t) = mtg_core::rules::derived_pt(&g, scout);
+        assert_eq!((p, t), (4, 3), "3/2 plus +1/+1 from the Moogle entering");
+    }
+
+    #[test]
+    fn minwu_and_excalibur_watch_life_gain() {
+        let set = fin();
+        let mut g = game(&set);
+        let minwu = put(&mut g, &set, "Minwu, White Mage", PlayerId::P0);
+        let excalibur = put(&mut g, &set, "Excalibur II", PlayerId::P0);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_attached_to(excalibur, bearer);
+
+        mtg_core::rules::gain_life(&mut g, PlayerId::P0, 3);
+        resolve_stack(&mut g);
+        // Minwu is a Cleric: he grows himself.
+        assert_eq!(g.objects.plus_counters[minwu.idx()], 1);
+        assert_eq!(g.objects.plus_counters[excalibur.idx()], 1, "one charge counter");
+        assert_eq!(mtg_core::rules::derived_pt(&g, bearer), (5, 5), "4/4 + one charge");
+        // Opponent life gain is not yours.
+        mtg_core::rules::gain_life(&mut g, PlayerId::P1, 3);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[minwu.idx()], 1);
+    }
+
+    #[test]
+    fn al_bhed_salvagers_drain_on_your_deaths_only() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Al Bhed Salvagers", PlayerId::P0);
+        let mine = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let theirs = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let p1 = g.players[PlayerId::P1.idx()].life;
+        let p0 = g.players[PlayerId::P0.idx()].life;
+
+        mtg_core::rules::destroy_permanent(&mut g, mine);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1 - 1);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, p0 + 1);
+
+        mtg_core::rules::destroy_permanent(&mut g, theirs);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1 - 1, "their creature: no drain");
+    }
+
+    #[test]
+    fn sephiroth_planets_heir_full_text() {
+        let set = fin();
+        let mut g = game(&set);
+        let weenie = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // 2/1
+        let big = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let seph_id = set.db.find_by_name("Sephiroth, Planet's Heir").unwrap();
+        let seph = put(&mut g, &set, "Sephiroth, Planet's Heir", PlayerId::P0);
+        let b = set.behaviors.get(set.db.get(seph_id).behavior).unwrap();
+        let ctx = ResolveCtx { source: seph, controller: PlayerId::P0, targets: vec![], x: 0 };
+        b.resolve_trigger(&mut g, TriggerKind::EntersBattlefield, seph, &ctx);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(weenie), "-2/-2 kills the 2/1");
+        assert!(g.on_battlefield(big), "the 6/6 survives at 4/4");
+        // The 2/1's death (an opposing creature) already fed a counter, and
+        // the Guard's own dies-trigger made P1 a Hero.
+        assert_eq!(g.objects.plus_counters[seph.idx()], 1);
+    }
+
+    #[test]
+    fn combat_damage_to_player_draws_through_ultimecia_and_thiefs_knife() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Ultimecia, Temporal Threat", PlayerId::P0);
+        let knife = put(&mut g, &set, "Thief's Knife", PlayerId::P0);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let bystander = put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        g.set_attached_to(knife, bearer);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for _ in 0..4 {
+            g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer, bystander]));
+        // Drive to the end of combat: take forced choices, pass otherwise.
+        let c = ConstraintSet::new();
+        let mut fuel = 200;
+        while g.step != mtg_core::ids::Step::PostCombatMain
+            && !g.is_game_over()
+            && fuel > 0
+        {
+            if !mtg_core::rules::advance_to_decision(&mut g, &c) {
+                break;
+            }
+            let actions = legal_actions(&g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::OrderTriggers(_)))
+                .cloned()
+                .unwrap_or(Action::PassPriority);
+            apply_action(&mut g, &choice);
+            fuel -= 1;
+        }
+        // Two players hits: Ultimecia draws once per damaging creature (two),
+        // the knife draws once (its bearer only): 3 cards.
+        assert_eq!(g.hand(PlayerId::P0).len(), 3);
     }
 
     #[test]
