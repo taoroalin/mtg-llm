@@ -61,6 +61,15 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     let owner = g.objects.owner[o.idx()];
     let behavior = g.card(o).behavior;
 
+    // "If this creature would die this turn, exile it instead" (Suplex and
+    // family): a replacement, so it never dies — no dies triggers, no death
+    // watchers. The marker rides `eot_keywords`, which cleanup clears, giving
+    // exactly the "this turn" duration.
+    if g.on_battlefield(o) && g.keywords(o).has(Keywords::EXILES_WHEN_DYING) {
+        g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
+        return;
+    }
+
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
     } else {
@@ -112,13 +121,15 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<O
     g.set_ability_source(ability, source);
 
     // Targets are chosen as the ability goes on the stack (CR 603.3d). Only the
-    // single-target case is auto-chosen here; anything with a real choice
-    // surfaces through move generation instead.
+    // single-target, single-option case is auto-chosen here; anything with a
+    // real choice surfaces through move generation instead. An *optional*
+    // target is never auto-filled: declining it is always a second option.
     let reqs = b.trigger_targets(g, kind, source);
-    if reqs.len() == 1 {
+    if reqs.len() == 1 && !reqs[0].optional {
         let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
         if opts.len() == 1 {
             g.set_stack_targets(ability, &opts);
+            g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
         }
     }
     Some(ability)
@@ -300,6 +311,9 @@ pub fn stack_pending_of(g: &mut Game, p: PlayerId) {
 /// auto-fills the single-option case; two or more legal options are a real
 /// decision for the controller, made as the ability goes on the stack.
 fn trigger_owes_targets(g: &Game, ability: ObjId) -> bool {
+    if g.has_flag(ability, ObjFlags::TARGETS_CHOSEN) {
+        return false;
+    }
     let raw = g.objects.ability_kind[ability.idx()];
     let Some(kind) = TriggerKind::from_u8(raw) else {
         return false;
@@ -308,14 +322,7 @@ fn trigger_owes_targets(g: &Game, ability: ObjId) -> bool {
     let Some(b) = g.behaviors.get(g.db.get(g.objects.card[ability.idx()]).behavior) else {
         return false;
     };
-    let reqs = b.trigger_targets(g, kind, source);
-    if reqs.is_empty() {
-        return false;
-    }
-    // Already chosen (auto or by an earlier decision)?
-    !g.stack_targets(ability)
-        .iter()
-        .any(|t| !matches!(t, crate::effect::Target::None))
+    !b.trigger_targets(g, kind, source).is_empty()
 }
 
 /// The first pending trigger, APNAP, that owes a target choice.
@@ -375,6 +382,9 @@ fn finish_resolution(g: &mut Game, obj: ObjId) {
     let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
         ZoneKind::Exile
     } else {
+        // A modal spell's mode stamp is stack-lifetime state; a card in the
+        // graveyard must not remember it or identical graveyards hash apart.
+        g.set_ability_kind(obj, 0);
         ZoneKind::Graveyard
     };
     g.move_to_zone(obj, ZoneKey::new(zone, owner));
@@ -949,6 +959,7 @@ pub fn resolve_top(g: &mut Game) {
     let registry = g.behaviors.clone();
     if is_permanent {
         let owner = g.objects.owner[top.idx()];
+        g.set_ability_kind(top, 0); // Mode stamps do not survive the stack.
         g.move_to_zone(top, ZoneKey::new(ZoneKind::Battlefield, owner));
         g.set_controller(top, controller);
         if g.card(top).types.has(TypeSet::CREATURE) {

@@ -883,6 +883,33 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Sandworm",
         make: || Box::new(Sandworm),
     },
+    // "Choose one — • Suplex deals 3 damage to target creature. If that
+    // creature would die this turn, exile it instead. • Exile target
+    // artifact."
+    NamedBehavior {
+        name: "Suplex",
+        make: || Box::new(Suplex),
+    },
+    // "Tiered (Choose one additional cost.) • Thunder — {0} — deals 2 damage
+    // to target creature. • Thundara — {3} — 4 damage. • Thundaga — {5}{R} —
+    // 8 damage."
+    NamedBehavior {
+        name: "Thunder Magic",
+        make: || Box::new(ThunderMagic),
+    },
+    // "{1}{W}, {T}, Exile this artifact: Choose one — • Return target
+    // creature card with mana value 4 or less from your graveyard to the
+    // battlefield tapped. • Exile target Skeleton, Spirit, or Zombie."
+    NamedBehavior {
+        name: "Phoenix Down",
+        make: || Box::new(PhoenixDown),
+    },
+    // "Trample / When this creature enters, choose one — • Destroy target
+    // artifact or enchantment. • Draw a card."
+    NamedBehavior {
+        name: "Coliseum Behemoth",
+        make: || Box::new(ColiseumBehemoth),
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -1557,6 +1584,188 @@ impl CardBehavior for RingOfTheLucii {
 
 fn has_subtype(g: &Game, o: ObjId, name: &str) -> bool {
     mtg_core::rules::has_subtype_derived(g, o, name)
+}
+
+// ------------------------------------------------------------- modal spells
+
+/// Suplex: modal sorcery. Mode 0 is the damage-with-exile-rider; mode 1
+/// exiles an artifact.
+struct Suplex;
+
+impl CardBehavior for Suplex {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        match mode {
+            0 => vec![TargetRequirement::new(TargetKind::Creature)],
+            _ => vec![TargetRequirement::new(TargetKind::Artifact)],
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["3 damage, exile if it dies", "exile artifact"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        match g.spell_mode(ctx.source) {
+            0 => {
+                let Some(o) = ctx.target(0).object() else { return };
+                if !g.on_battlefield(o) {
+                    return; // fizzle
+                }
+                // "If that creature would die this turn, exile it instead" is
+                // a replacement lasting the turn (CR 614.1), not just for the
+                // death this damage causes. The marker is granted first so
+                // even the immediate lethal case is already replaced.
+                g.grant_keywords_until_eot(o, Keywords::EXILES_WHEN_DYING);
+                apply_effect(g, ctx, &Effect::DealDamage { amount: 3, to: Scope::Target(0) });
+            }
+            _ => {
+                let Some(o) = ctx.target(0).object() else { return };
+                if g.on_battlefield(o) {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(
+                        o,
+                        mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Thunder Magic: Tiered. One spell, three modes whose only differences are
+/// the total cost and the number.
+struct ThunderMagic;
+
+impl CardBehavior for ThunderMagic {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        // Printed {R} plus the tier's additional cost, pre-added.
+        mtg_core::mana::ManaCost::parse(match mode {
+            0 => "{R}",
+            1 => "{3}{R}",
+            _ => "{5}{R}{R}",
+        })
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Thunder", "Thundara", "Thundaga"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let amount = match g.spell_mode(ctx.source) {
+            0 => 2,
+            1 => 4,
+            _ => 8,
+        };
+        apply_effect(g, ctx, &Effect::DealDamage { amount, to: Scope::Target(0) });
+    }
+}
+
+/// Phoenix Down: a modal *activated* ability. "Choose one" at activation is
+/// exactly two ability indices with identical costs — choosing the index is
+/// choosing the mode, made at activation time as CR 601.2b requires.
+struct PhoenixDown;
+
+fn phoenix_down_returnable(g: &Game, o: ObjId) -> bool {
+    is_creature_card(g, o) && g.card(o).mana_cost.mana_value() <= 4
+}
+
+fn is_skeleton_spirit_or_zombie(g: &Game, o: ObjId) -> bool {
+    g.card(o).types.has(TypeSet::CREATURE)
+        && (has_subtype(g, o, "Skeleton")
+            || has_subtype(g, o, "Spirit")
+            || has_subtype(g, o, "Zombie"))
+}
+
+impl CardBehavior for PhoenixDown {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![
+            AbilitySpec::new("{1}{W}").tap().exile_self_cost().target_filtered(
+                TargetRequirement::new(TargetKind::CardInGraveyard).yours(),
+                phoenix_down_returnable,
+            ),
+            AbilitySpec::new("{1}{W}").tap().exile_self_cost().target_filtered(
+                TargetRequirement::new(TargetKind::Creature),
+                is_skeleton_spirit_or_zombie,
+            ),
+        ]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        let Some(o) = ctx.target(0).object() else { return };
+        match index {
+            0 => {
+                if g.zone_of(o) != mtg_core::ids::ZoneKind::Graveyard {
+                    return; // left the graveyard before resolution; fizzle
+                }
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(
+                    o,
+                    mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner),
+                );
+                g.set_controller(o, ctx.controller);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED); // "tapped"
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+            }
+            _ => {
+                if g.on_battlefield(o) {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(
+                        o,
+                        mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Coliseum Behemoth: ETB "choose one — destroy target artifact or
+/// enchantment; or draw a card."
+///
+/// Modeled as one *optional* trigger target: declining the target IS choosing
+/// the draw mode. The two choice sets are identical, and the decision is made
+/// as the trigger goes on the stack (CR 603.3c-d), so responders know the
+/// mode — exactly the real timing.
+struct ColiseumBehemoth;
+
+impl CardBehavior for ColiseumBehemoth {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::ArtifactOrEnchantment).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        match ctx.target(0).object() {
+            // Destroy mode. A removed-in-response target means the trigger
+            // does nothing — it does not fall back to drawing.
+            Some(o) => {
+                if g.on_battlefield(o) {
+                    mtg_core::rules::destroy_permanent(g, o);
+                }
+            }
+            None => mtg_core::rules::draw_card(g, ctx.controller),
+        }
+    }
 }
 
 /// What happens when the equipped creature attacks.
@@ -4378,5 +4587,257 @@ mod tests {
             }
             assert!(g.winner().is_some() || decisions > 0);
         }
+    }
+
+    #[test]
+    fn suplex_damage_mode_exiles_what_it_kills() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let forayer = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1); // 3/2
+        let id = set.db.find_by_name("Suplex").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 0, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(forayer)]))
+            .expect("mode 0 should offer the opposing creature")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(
+            g.zone_of(forayer),
+            ZoneKind::Exile,
+            "3 damage kills the 3/2 and the rider exiles it instead of the graveyard"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn suplex_rider_lasts_the_turn_and_artifact_mode_exiles() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1); // 4/4: survives 3
+        let id = set.db.find_by_name("Suplex").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 0, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(toad)]))
+            .expect("mode 0 at the 4/4")
+            .clone();
+        apply_action(&mut g, &cast);
+        // Resolve directly rather than via resolve_stack: driving the turn
+        // machine would pass through cleanup and end the until-EOT rider
+        // before the "later the same turn" half of the assertion.
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.on_battlefield(toad), "4/4 survives 3 damage");
+        // A death later the same turn is still replaced by exile.
+        mtg_core::rules::destroy_permanent(&mut g, toad);
+        assert_eq!(g.zone_of(toad), ZoneKind::Exile, "the rider lasts the turn");
+
+        // Mode 1 exiles an artifact.
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1); // artifact creature
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(giant)]))
+            .expect("mode 1 should offer the artifact")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(giant), ZoneKind::Exile, "exile, not destruction");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn thunder_magic_tiers_gate_on_mana_and_scale_damage() {
+        let set = fin();
+        let mut g = game(&set);
+        // Four mountains: Thunder ({R}) and Thundara ({3}{R}) are affordable,
+        // Thundaga ({5}{R}{R}) is not.
+        for _ in 0..4 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let id = set.db.find_by_name("Thunder Magic").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let mode_of = |m: u8| {
+            actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode, .. }
+                if *card == spell && *mode == m))
+        };
+        assert!(mode_of(0) && mode_of(1), "two affordable tiers");
+        assert!(!mode_of(2), "Thundaga needs seven mana");
+
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(giant)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        // Direct resolution: resolve_stack would run to the next decision,
+        // crossing cleanup and wearing the damage off before the assert.
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.damage[giant.idx()], 4, "Thundara deals 4");
+        assert!(g.on_battlefield(giant));
+        // The tier's cost was really paid: all four mountains tapped.
+        let untapped = g
+            .permanents_of(PlayerId::P0)
+            .filter(|&o| !g.has_flag(o, mtg_core::state::ObjFlags::TAPPED))
+            .count();
+        assert_eq!(untapped, 0, "{{3}}{{R}} consumed all four mountains");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn phoenix_down_returns_cheap_creature_or_exiles_zombie() {
+        let set = fin();
+        let mut g = game(&set);
+        let down = put(&mut g, &set, "Phoenix Down", PlayerId::P0);
+        for _ in 0..2 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let forayer_id = set.db.find_by_name("Qutrub Forayer").unwrap();
+        let cheap = g.create_object(
+            forayer_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let giant_id = set.db.find_by_name("Iron Giant").unwrap();
+        let expensive = g.create_object(
+            giant_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let zombie = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::ActivateAbility { targets, .. }
+                if targets.as_slice() == [Target::Object(expensive)])),
+            "mana value 7 is not returnable"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::ActivateAbility { index: 1, targets, .. }
+                if targets.as_slice() == [Target::Object(zombie)])),
+            "the opposing Zombie is exilable via mode two"
+        );
+        let activate = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { index: 0, targets, .. }
+                if targets.as_slice() == [Target::Object(cheap)]))
+            .expect("the mana value 3 creature card is returnable")
+            .clone();
+        apply_action(&mut g, &activate);
+        assert_eq!(g.zone_of(down), ZoneKind::Exile, "exiling itself is a cost, paid now");
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(cheap), "returned to the battlefield");
+        assert!(g.has_flag(cheap, mtg_core::state::ObjFlags::TAPPED), "enters tapped");
+        assert_eq!(g.controller(cheap), PlayerId::P0);
+        g.assert_hash_consistent();
+
+        // Mode two: exile the Zombie.
+        let mut g = game(&set);
+        put(&mut g, &set, "Phoenix Down", PlayerId::P0);
+        for _ in 0..2 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let zombie = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let activate = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { index: 1, targets, .. }
+                if targets.as_slice() == [Target::Object(zombie)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &activate);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(zombie), ZoneKind::Exile);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn coliseum_behemoth_mode_is_chosen_as_the_trigger_stacks() {
+        let set = fin();
+        let mut g = game(&set);
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1); // artifact
+        let behemoth = put(&mut g, &set, "Coliseum Behemoth", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, behemoth);
+        settle(&mut g);
+
+        // Even with exactly one artifact, the mode choice must surface:
+        // declining the target (drawing) is always the second option.
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let destroy = actions
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(giant)]))
+            .expect("destroy mode offered")
+            .clone();
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::None])),
+            "draw mode offered as declining the target"
+        );
+        apply_action(&mut g, &destroy);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(giant), ZoneKind::Graveyard, "destroyed, not exiled");
+
+        // Draw mode: same setup, decline the target.
+        let mut g = game(&set);
+        put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        // A library card so the draw is real.
+        let mountain = set.db.find_by_name("Mountain").unwrap();
+        g.create_object(mountain, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let behemoth = put(&mut g, &set, "Coliseum Behemoth", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, behemoth);
+        settle(&mut g);
+        let decline = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::None]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &decline);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "chose to draw instead");
+        g.assert_hash_consistent();
     }
 }

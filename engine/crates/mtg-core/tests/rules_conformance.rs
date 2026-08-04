@@ -456,6 +456,7 @@ fn leftover_mana_floats_in_the_pool() {
                 taps: vec![(src, Some(Color::Green))],
             },
             targets: vec![],
+            mode: 0,
         },
     );
     g.commit_frame();

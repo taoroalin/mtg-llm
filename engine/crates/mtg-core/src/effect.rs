@@ -120,6 +120,7 @@ pub enum TargetKind {
     NonlandPermanent,
     Artifact,
     Enchantment,
+    ArtifactOrEnchantment,
     Land,
     SpellOnStack,
     CardInGraveyard,
@@ -460,6 +461,10 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                 }
                 if g.zone_of(o) == ZoneKind::Stack {
                     let owner = g.objects.owner[o.idx()];
+                    // A countered modal spell's mode stamp must not follow it
+                    // to the graveyard, or two otherwise-identical states
+                    // would hash apart on how a dead spell was once cast.
+                    g.set_ability_kind(o, 0);
                     g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
                 }
             }
@@ -480,6 +485,9 @@ pub struct AbilitySpec {
     pub tap_self: bool,
     /// "..., Sacrifice this <thing>:" in the cost.
     pub sacrifice_self: bool,
+    /// "..., Exile this <thing>:" in the cost. Unlike sacrificing, exiling as
+    /// a cost is not a death: no dies triggers, straight to exile.
+    pub exile_self: bool,
     /// "Sacrifice another <filter>:" — the activation chooses which.
     pub sacrifice_other: Option<fn(&Game, ObjId) -> bool>,
     /// "Pay N life:".
@@ -499,6 +507,7 @@ impl AbilitySpec {
             mana: crate::mana::ManaCost::parse(mana).unwrap_or_default(),
             tap_self: false,
             sacrifice_self: false,
+            exile_self: false,
             sacrifice_other: None,
             life: 0,
             sorcery_only: false,
@@ -513,6 +522,10 @@ impl AbilitySpec {
     }
     pub fn sac_self(mut self) -> Self {
         self.sacrifice_self = true;
+        self
+    }
+    pub fn exile_self_cost(mut self) -> Self {
+        self.exile_self = true;
         self
     }
     pub fn sac_other(mut self, f: fn(&Game, ObjId) -> bool) -> Self {
@@ -573,6 +586,38 @@ pub trait CardBehavior: Send + Sync {
     /// Whether this spell/ability can legally be put on the stack at all.
     fn castable(&self, _g: &Game, _source: ObjId) -> bool {
         true
+    }
+
+    // ---- modal spells (CR 700.2) ------------------------------------------
+    //
+    // The mode is chosen while casting (CR 601.2b): move generation enumerates
+    // one cast action per mode x target combination, the chosen mode is
+    // stamped on the stack object, and everyone can respond knowing it. A
+    // choice made at *resolution* is different machinery (`Resolution`).
+
+    /// Number of modes, zero for a non-modal card. A modal card's `resolve`
+    /// reads the chosen mode back with [`Game::spell_mode`].
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        0
+    }
+
+    /// Target requirements for one mode. Only consulted when `modes() > 0`;
+    /// non-modal cards use [`Self::targets`].
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
+
+    /// Total cost to cast in this mode, when it differs from the printed cost.
+    /// This is what "Tiered" is: per-mode additional costs, folded here into
+    /// one total so the mana solver needs no cost arithmetic.
+    fn mode_cost(&self, _g: &Game, _source: ObjId, _mode: u8) -> Option<crate::mana::ManaCost> {
+        None
+    }
+
+    /// Human-readable mode names for rendering ("Thunder", "Thundara", ...).
+    /// Empty means modes render by number.
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &[]
     }
 
     /// Resolve the spell or ability. The default runs `script()` if present.

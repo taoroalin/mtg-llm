@@ -127,6 +127,11 @@ keywords! {
     INTIMIDATE    = 18, "Intimidate";
     SKULK         = 19, "Skulk";
     HORSEMANSHIP  = 20, "Horsemanship";
+    // EXILES_WHEN_DYING is not a printed keyword: it is the marker for "if
+    // this creature would die this turn, exile it instead", granted until end
+    // of turn through the same `eot_keywords` column as real keyword grants,
+    // so it is journaled, hashed, and cleared by cleanup like "gains flying".
+    EXILES_WHEN_DYING = 21, "Exiles when dying";
 }
 
 impl Keywords {

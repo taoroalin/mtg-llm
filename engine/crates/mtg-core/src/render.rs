@@ -104,8 +104,25 @@ pub fn render_action(g: &Game, a: &Action) -> String {
     match a {
         Action::PassPriority => "pass".to_string(),
         Action::PlayLand(o) => format!("play {}", g.card(*o).name),
-        Action::CastSpell { card, targets, .. } => {
+        Action::CastSpell { card, targets, mode, .. } => {
             let mut s = format!("cast {}", g.card(*card).name);
+            // Only modal cards render their mode; for everything else the
+            // zero is meaningless and would just be noise.
+            let is_modal = g
+                .behaviors
+                .get(g.card(*card).behavior)
+                .map_or(false, |b| b.modes(g, *card) > 0);
+            if is_modal {
+                let labels = g
+                    .behaviors
+                    .get(g.card(*card).behavior)
+                    .map(|b| b.mode_labels())
+                    .unwrap_or(&[]);
+                match labels.get(*mode as usize) {
+                    Some(l) => s.push_str(&format!(" ({l})")),
+                    None => s.push_str(&format!(" (mode {mode})")),
+                }
+            }
             if !targets.is_empty() {
                 let ts: Vec<String> = targets.iter().map(|t| render_target(g, *t)).collect();
                 s.push_str(&format!(" targeting {}", ts.join(" and ")));

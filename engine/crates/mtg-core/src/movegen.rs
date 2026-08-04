@@ -32,6 +32,8 @@ pub enum Action {
         card: ObjId,
         payment: Payment,
         targets: Vec<Target>,
+        /// Chosen mode for a modal spell (CR 601.2b); zero for non-modal cards.
+        mode: u8,
     },
     /// Tap a permanent for mana. Only generated when mana could not simply be
     /// folded into a cast (the search never taps lands "just because").
@@ -183,6 +185,12 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
         TargetKind::Enchantment => push_permanent_targets(g, &mut out, want_controller, |g, o| {
             g.card(o).types.has(TypeSet::ENCHANTMENT)
         }),
+        TargetKind::ArtifactOrEnchantment => {
+            push_permanent_targets(g, &mut out, want_controller, |g, o| {
+                let t = g.card(o).types;
+                t.has(TypeSet::ARTIFACT) || t.has(TypeSet::ENCHANTMENT)
+            })
+        }
         TargetKind::Land => push_permanent_targets(g, &mut out, want_controller, |g, o| {
             g.card(o).types.has(TypeSet::LAND)
         }),
@@ -449,6 +457,48 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         if !instant_speed && !sorcery_speed {
             continue;
         }
+        let behavior = g.behaviors.get(card.behavior);
+        if let Some(b) = behavior {
+            if !b.castable(g, o) {
+                continue;
+            }
+        }
+
+        // Modal spells: the mode is part of the cast (CR 601.2b), so one
+        // action exists per affordable mode x target combination. Each mode
+        // carries its own total cost ("Tiered"), checked per mode — the
+        // printed cost is only the cheapest tier.
+        let n_modes = behavior.map_or(0, |b| b.modes(g, o));
+        if n_modes > 0 {
+            let b = behavior.unwrap();
+            if !c.allows_cast(g, o) {
+                c.note_pruned(1);
+                continue;
+            }
+            for mode in 0..n_modes {
+                let cost = b.mode_cost(g, o, mode).unwrap_or(card.mana_cost);
+                if !ManaSolver::can_pay(&options, &cost, &pool) {
+                    continue;
+                }
+                let reqs = b.mode_targets(g, o, mode);
+                let combos = target_combinations(g, &reqs, p, c.max_target_combos, Some((b, o)));
+                if combos.is_empty() {
+                    continue; // A mode without a legal required target cannot be chosen.
+                }
+                for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
+                    for targets in &combos {
+                        out.push(Action::CastSpell {
+                            card: o,
+                            payment: payment.clone(),
+                            targets: targets.clone(),
+                            mode,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+
         if !ManaSolver::can_pay(&options, &card.mana_cost, &pool) {
             continue;
         }
@@ -457,14 +507,8 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             continue;
         }
 
-        let behavior = g.behaviors.get(card.behavior);
         let reqs = match behavior {
-            Some(b) => {
-                if !b.castable(g, o) {
-                    continue;
-                }
-                b.targets(g, o)
-            }
+            Some(b) => b.targets(g, o),
             None => Vec::new(),
         };
 
@@ -480,6 +524,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                     card: o,
                     payment: payment.clone(),
                     targets: targets.clone(),
+                    mode: 0,
                 });
             }
         }
@@ -544,7 +589,7 @@ fn gen_activated(
                 continue;
             }
             // The source cannot tap for mana and be tapped as a cost at once.
-            let usable: Vec<ManaOption> = if spec.tap_self || spec.sacrifice_self {
+            let usable: Vec<ManaOption> = if spec.tap_self || spec.sacrifice_self || spec.exile_self {
                 options.iter().filter(|m| m.source != o).cloned().collect()
             } else {
                 options.to_vec()
@@ -891,6 +936,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             card,
             payment,
             targets,
+            mode,
         } => {
             // Mana abilities resolve first, putting mana into the pool; the
             // cost is then paid from the pool (CR 601.2g-h). Routing through the
@@ -898,7 +944,13 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // makes leftover mana float for the rest of the step.
             let mut pool = g.players[p.idx()].pool;
             pay_taps(g, payment, &mut pool);
-            let cost = g.card(*card).mana_cost;
+            // A modal spell pays its mode's total cost, not the printed one.
+            let cost = g
+                .behaviors
+                .clone()
+                .get(g.card(*card).behavior)
+                .and_then(|b| b.mode_cost(g, *card, *mode))
+                .unwrap_or(g.card(*card).mana_cost);
             let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable payment");
             g.set_pool(p, pool);
@@ -906,6 +958,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);
+            // The chosen mode lives on the stack object; resolution reads it
+            // back with `Game::spell_mode` and finishing clears it.
+            g.set_ability_kind(*card, *mode);
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }
@@ -917,6 +972,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
         }
         Action::ChooseTriggerTargets { ability, targets } => {
             g.set_stack_targets(*ability, targets);
+            // Explicit marker: declining an optional target writes nothing to
+            // the target columns, so "chosen" needs its own bit.
+            g.add_flag(*ability, ObjFlags::TARGETS_CHOSEN);
         }
         Action::ActivateAbility {
             source,
@@ -950,6 +1008,12 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             }
             if spec.sacrifice_self {
                 rules::move_to_graveyard(g, *source);
+            }
+            if spec.exile_self {
+                // A cost, not a death: no dies triggers fire (CR 614 does not
+                // apply either — the card simply moves).
+                let owner = g.objects.owner[source.idx()];
+                g.move_to_zone(*source, ZoneKey::new(ZoneKind::Exile, owner));
             }
 
             // The ability becomes a real object on the stack (CR 602.2a).

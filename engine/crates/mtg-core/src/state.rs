@@ -55,6 +55,11 @@ bitflags_lite! {
         /// (CR 113.7). Its `ability_source` names the permanent that produced
         /// it, which may already have left the battlefield.
         const IS_ABILITY       = 1 << 10;
+        /// A pending trigger's targets have been chosen (CR 603.3d). Needed as
+        /// an explicit bit because "chose no target" (an optional target
+        /// declined) is indistinguishable from "not chosen yet" in the target
+        /// columns themselves.
+        const TARGETS_CHOSEN   = 1 << 11;
     }
 }
 
@@ -1075,6 +1080,16 @@ impl Game {
         let t1 = targets.get(1).copied().unwrap_or(crate::effect::Target::None);
         self.set_obj(obj, ObjField::Target0, pack_target(t0));
         self.set_obj(obj, ObjField::Target1, pack_target(t1));
+    }
+
+    /// The mode a modal spell was cast with (CR 601.2b, 700.2).
+    ///
+    /// Rides in the `ability_kind` column, which cards (as opposed to ability
+    /// objects) never otherwise use; the cast action stamps it and
+    /// resolution/countering clear it so it cannot go stale in a graveyard.
+    #[inline]
+    pub fn spell_mode(&self, obj: ObjId) -> u8 {
+        self.objects.ability_kind[obj.idx()]
     }
 
     /// Read back the targets of a stack object.
