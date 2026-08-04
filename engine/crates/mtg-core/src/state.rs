@@ -1224,6 +1224,7 @@ mod tests {
             produces_amount: 0,
             behavior: crate::card::BehaviorId::NONE,
             cant_be_countered: false,
+            sacrifice_on_tap: false,
             enters_tapped: false,
             verified: true,
         }

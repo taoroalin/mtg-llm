@@ -46,6 +46,16 @@ pub enum Action {
     /// Order simultaneous triggered abilities before they go on the stack
     /// (CR 603.3b).
     OrderTriggers(Vec<ObjId>),
+    /// Activate a non-mana activated ability (CR 602). `index` selects among
+    /// the source's abilities; `sacrifice` names the extra permanent a
+    /// "sacrifice another ..." cost consumes.
+    ActivateAbility {
+        source: ObjId,
+        index: u8,
+        payment: Payment,
+        sacrifice: Option<ObjId>,
+        targets: Vec<Target>,
+    },
 }
 
 /// An object's equivalence class for move-generation purposes.
@@ -237,15 +247,26 @@ fn target_combinations(
     cap: usize,
     behavior: Option<(&dyn crate::effect::CardBehavior, ObjId)>,
 ) -> Vec<Vec<Target>> {
+    target_combinations_filtered(g, reqs, caster, cap, |g, idx, t| match behavior {
+        Some((b, src)) => b.target_legal(g, src, idx, t),
+        None => true,
+    })
+}
+
+fn target_combinations_filtered(
+    g: &Game,
+    reqs: &[TargetRequirement],
+    caster: PlayerId,
+    cap: usize,
+    legal: impl Fn(&Game, usize, Target) -> bool,
+) -> Vec<Vec<Target>> {
     if reqs.is_empty() {
         return vec![Vec::new()];
     }
     let mut combos: Vec<Vec<Target>> = vec![Vec::new()];
     for (idx, req) in reqs.iter().enumerate() {
         let mut opts = legal_targets_for(g, req, caster);
-        if let Some((b, src)) = behavior {
-            opts.retain(|t| b.target_legal(g, src, idx, *t));
-        }
+        opts.retain(|t| legal(g, idx, *t));
         if req.optional {
             opts.push(Target::None);
         }
@@ -399,7 +420,123 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         }
     }
 
+    gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
+
     out
+}
+
+/// Tap payment sources, add their mana to the pool, and consume any
+/// sacrifice-on-tap sources (Treasure). Shared by casting and activation.
+fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPool) {
+    for (src, color) in &payment.taps {
+        g.add_flag(*src, ObjFlags::TAPPED);
+        let cd = g.card(*src);
+        let amount = cd.produces_amount;
+        match color {
+            Some(c) => pool.add(*c, amount),
+            None => pool.add_colorless(amount),
+        }
+        if cd.sacrifice_on_tap {
+            rules::move_to_graveyard(g, *src);
+        }
+    }
+}
+
+/// Generate activations of non-mana activated abilities (CR 602).
+fn gen_activated(
+    g: &Game,
+    c: &ConstraintSet,
+    p: PlayerId,
+    sorcery_speed: bool,
+    options: &[ManaOption],
+    pool: &crate::mana::ManaPool,
+    out: &mut Vec<Action>,
+) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let sources: Vec<ObjId> = g.permanents_of(p).collect();
+    for (_, group) in group_by_class(g, &sources) {
+        let o = group[0];
+        let behavior = g.behaviors.get(g.card(o).behavior);
+        let Some(b) = behavior else { continue };
+        for (index, spec) in b.abilities(g, o).into_iter().enumerate() {
+            if spec.sorcery_only && !sorcery_speed {
+                continue;
+            }
+            if spec.tap_self {
+                if g.has_flag(o, ObjFlags::TAPPED) {
+                    continue;
+                }
+                // {T} costs on creatures respect summoning sickness (CR 302.6).
+                if g.card(o).types.has(TypeSet::CREATURE)
+                    && g.has_flag(o, ObjFlags::SUMMONING_SICK)
+                {
+                    continue;
+                }
+            }
+            if spec.life > 0 && g.players[p.idx()].life <= spec.life {
+                continue;
+            }
+            // The source cannot tap for mana and be tapped as a cost at once.
+            let usable: Vec<ManaOption> = if spec.tap_self || spec.sacrifice_self {
+                options.iter().filter(|m| m.source != o).cloned().collect()
+            } else {
+                options.to_vec()
+            };
+            if !ManaSolver::can_pay(&usable, &spec.mana, pool) {
+                continue;
+            }
+
+            // "Sacrifice another <filter>" cost: one action per candidate class.
+            let sac_choices: Vec<Option<ObjId>> = match spec.sacrifice_other {
+                None => vec![None],
+                Some(f) => {
+                    let cands: Vec<ObjId> = g
+                        .permanents_of(p)
+                        .filter(|&x| x != o && f(g, x))
+                        .collect();
+                    if cands.is_empty() {
+                        continue; // cost cannot be paid
+                    }
+                    group_by_class(g, &cands)
+                        .into_iter()
+                        .map(|(_, members)| Some(members[0]))
+                        .collect()
+                }
+            };
+
+            let payments = ManaSolver::payments(&usable, &spec.mana, c.max_payments);
+            let reqs = spec.targets.clone();
+            let filters = spec.target_filters.clone();
+            let combos = target_combinations_filtered(
+                g,
+                &reqs,
+                p,
+                c.max_target_combos,
+                |g, idx, t| match (filters.get(idx).copied().flatten(), t) {
+                    (Some(f), Target::Object(obj)) => f(g, obj),
+                    _ => true,
+                },
+            );
+            if combos.is_empty() {
+                continue;
+            }
+            for payment in &payments {
+                for sac in &sac_choices {
+                    for targets in &combos {
+                        out.push(Action::ActivateAbility {
+                            source: o,
+                            index: index as u8,
+                            payment: payment.clone(),
+                            sacrifice: *sac,
+                            targets: targets.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Declaration state is now explicit on `Game`; see `GlobalField::AttackersDeclared`.
@@ -694,15 +831,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // pool rather than cancelling taps against the cost directly is what
             // makes leftover mana float for the rest of the step.
             let mut pool = g.players[p.idx()].pool;
-            for (src, color) in &payment.taps {
-                g.add_flag(*src, ObjFlags::TAPPED);
-                let cd = g.card(*src);
-                let amount = cd.produces_amount;
-                match color {
-                    Some(c) => pool.add(*c, amount),
-                    None => pool.add_colorless(amount),
-                }
-            }
+            pay_taps(g, payment, &mut pool);
             let cost = g.card(*card).mana_cost;
             let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable payment");
@@ -714,6 +843,50 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }
+            g.set_passes(0);
+            g.set_priority(p);
+        }
+        Action::ActivateAbility {
+            source,
+            index,
+            payment,
+            sacrifice,
+            targets,
+        } => {
+            let behavior_id = g.card(*source).behavior;
+            let spec = g
+                .behaviors
+                .get(behavior_id)
+                .map(|b| b.abilities(g, *source))
+                .and_then(|specs| specs.get(*index as usize).cloned())
+                .expect("activated an ability the card does not have");
+
+            // Costs are paid on activation (CR 602.2b), before resolution.
+            let mut pool = g.players[p.idx()].pool;
+            pay_taps(g, payment, &mut pool);
+            let paid = pool.try_spend(&spec.mana);
+            debug_assert!(paid, "move generator produced an unpayable activation");
+            g.set_pool(p, pool);
+            if spec.life > 0 {
+                g.lose_life(p, spec.life);
+            }
+            if spec.tap_self {
+                g.add_flag(*source, ObjFlags::TAPPED);
+            }
+            if let Some(sac) = sacrifice {
+                rules::move_to_graveyard(g, *sac);
+            }
+            if spec.sacrifice_self {
+                rules::move_to_graveyard(g, *source);
+            }
+
+            // The ability becomes a real object on the stack (CR 602.2a).
+            let card = g.objects.card[source.idx()];
+            let ability = g.create_object(card, p, ZoneKey::new(ZoneKind::Stack, p), true);
+            g.add_flag(ability, ObjFlags::IS_ABILITY);
+            g.set_ability_kind(ability, rules::ACTIVATED_BASE + *index);
+            g.set_ability_source(ability, *source);
+            g.set_stack_targets(ability, targets);
             g.set_passes(0);
             g.set_priority(p);
         }

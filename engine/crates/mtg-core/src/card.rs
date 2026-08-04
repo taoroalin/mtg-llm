@@ -211,6 +211,10 @@ pub struct CardData {
     pub behavior: BehaviorId,
     /// "This spell can't be countered."
     pub cant_be_countered: bool,
+    /// Sacrificed as part of tapping for mana — Treasure and its relatives.
+    /// Folding the sacrifice into the tap keeps these on the mana-solver fast
+    /// path instead of forcing a stack round-trip for every cost payment.
+    pub sacrifice_on_tap: bool,
     /// "This permanent enters the battlefield tapped."
     ///
     /// Data rather than a behavior for the same reason `produces` is: it is
@@ -464,6 +468,7 @@ impl CardData {
             produces_amount: 0,
             behavior: BehaviorId::NONE,
             cant_be_countered: false,
+            sacrifice_on_tap: false,
             enters_tapped: false,
             verified: false,
         }

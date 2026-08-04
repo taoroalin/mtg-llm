@@ -113,6 +113,17 @@ pub fn render_action(g: &Game, a: &Action) -> String {
             s
         }
         Action::TapForMana(o) => format!("tap {} for mana", g.card(*o).name),
+        Action::ActivateAbility { source, sacrifice, targets, .. } => {
+            let mut s = format!("activate {}", g.card(*source).name);
+            if let Some(sac) = sacrifice {
+                s.push_str(&format!(", sacrificing {}", g.card(*sac).name));
+            }
+            if !targets.is_empty() {
+                let ts: Vec<String> = targets.iter().map(|t| render_target(g, *t)).collect();
+                s.push_str(&format!(" targeting {}", ts.join(" and ")));
+            }
+            s
+        }
         Action::DeclareAttackers(v) => {
             let names: Vec<String> = v.iter().map(|&o| g.card(o).name.clone()).collect();
             format!("attack with {}", names.join(", "))

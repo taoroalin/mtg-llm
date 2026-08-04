@@ -399,6 +399,82 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
     }
 }
 
+/// One activated ability: costs, targets, effects (CR 602).
+///
+/// Mana abilities do NOT go through this — they stay in `CardData::produces`,
+/// on the mana-solver fast path. This is for everything with a colon that does
+/// more than add mana.
+#[derive(Clone)]
+pub struct AbilitySpec {
+    pub mana: crate::mana::ManaCost,
+    /// {T} in the cost. Implies untapped, and no summoning sickness for
+    /// creatures (CR 302.6).
+    pub tap_self: bool,
+    /// "..., Sacrifice this <thing>:" in the cost.
+    pub sacrifice_self: bool,
+    /// "Sacrifice another <filter>:" — the activation chooses which.
+    pub sacrifice_other: Option<fn(&Game, ObjId) -> bool>,
+    /// "Pay N life:".
+    pub life: i32,
+    /// "Activate only as a sorcery."
+    pub sorcery_only: bool,
+    pub targets: Vec<TargetRequirement>,
+    /// Per-target refinements beyond the `TargetKind` grid.
+    pub target_filters: Vec<Option<fn(&Game, ObjId) -> bool>>,
+    /// Run on resolution unless the behavior overrides `resolve_activated`.
+    pub effects: Vec<Effect>,
+}
+
+impl AbilitySpec {
+    pub fn new(mana: &str) -> Self {
+        AbilitySpec {
+            mana: crate::mana::ManaCost::parse(mana).unwrap_or_default(),
+            tap_self: false,
+            sacrifice_self: false,
+            sacrifice_other: None,
+            life: 0,
+            sorcery_only: false,
+            targets: Vec::new(),
+            target_filters: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+    pub fn tap(mut self) -> Self {
+        self.tap_self = true;
+        self
+    }
+    pub fn sac_self(mut self) -> Self {
+        self.sacrifice_self = true;
+        self
+    }
+    pub fn sac_other(mut self, f: fn(&Game, ObjId) -> bool) -> Self {
+        self.sacrifice_other = Some(f);
+        self
+    }
+    pub fn pay_life(mut self, n: i32) -> Self {
+        self.life = n;
+        self
+    }
+    pub fn sorcery(mut self) -> Self {
+        self.sorcery_only = true;
+        self
+    }
+    pub fn target(mut self, t: TargetRequirement) -> Self {
+        self.targets.push(t);
+        self.target_filters.push(None);
+        self
+    }
+    pub fn target_filtered(mut self, t: TargetRequirement, f: fn(&Game, ObjId) -> bool) -> Self {
+        self.targets.push(t);
+        self.target_filters.push(Some(f));
+        self
+    }
+    pub fn effect(mut self, e: Effect) -> Self {
+        self.effects.push(e);
+        self
+    }
+}
+
 /// A card whose entire behavior is "declare some targets, then run some
 /// effects". This covers the large majority of removal, burn, pump, and
 /// card-draw spells with no bespoke code.
@@ -484,6 +560,22 @@ pub trait CardBehavior: Send + Sync {
     /// (a lord effect). Returns the delta to apply to `other`.
     fn static_pt_bonus(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> (i16, i16) {
         (0, 0)
+    }
+
+    /// Activated abilities this card offers while on the battlefield.
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        Vec::new()
+    }
+
+    /// Resolve activated ability number `index`. The default replays the
+    /// spec's effect list; cards with dynamic amounts override this.
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        let specs = self.abilities(g, source);
+        if let Some(spec) = specs.get(index) {
+            for e in &spec.effects {
+                apply_effect(g, ctx, e);
+            }
+        }
     }
 
     /// Static keywords this permanent grants to others.

@@ -184,9 +184,13 @@ pub fn put_triggers_on_stack(g: &mut Game) -> bool {
     moved
 }
 
-/// Resolve a triggered ability object off the top of the stack.
+/// `ability_kind` values at or above this encode "activated ability number
+/// `kind - ACTIVATED_BASE`" rather than a [`TriggerKind`].
+pub const ACTIVATED_BASE: u8 = 100;
+
+/// Resolve a triggered or activated ability object off the top of the stack.
 fn resolve_ability(g: &mut Game, ability: ObjId) {
-    let kind = TriggerKind::from_u8(g.objects.ability_kind[ability.idx()]);
+    let raw_kind = g.objects.ability_kind[ability.idx()];
     let source = g.objects.ability_source[ability.idx()];
     let controller = g.controller(ability);
     let card = g.objects.card[ability.idx()];
@@ -199,7 +203,14 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
         targets,
         x: g.objects.x_value[ability.idx()] as u32,
     };
-    if let (Some(kind), Some(b)) = (kind, g.behaviors.clone().get(behavior)) {
+    if raw_kind >= ACTIVATED_BASE {
+        let index = (raw_kind - ACTIVATED_BASE) as usize;
+        if let Some(b) = g.behaviors.clone().get(behavior) {
+            b.resolve_activated(g, index, source, &ctx);
+        }
+    } else if let (Some(kind), Some(b)) =
+        (TriggerKind::from_u8(raw_kind), g.behaviors.clone().get(behavior))
+    {
         b.resolve_trigger(g, kind, source, &ctx);
     }
 

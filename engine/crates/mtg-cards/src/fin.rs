@@ -39,8 +39,8 @@
 
 use mtg_core::card::{BehaviorId, CardDb, Keywords, TypeSet};
 use mtg_core::effect::{
-    apply_effect, BehaviorRegistry, CardBehavior, Effect, ResolveCtx, Scope, ScriptedCard,
-    SpellScript, Target, TargetKind, TargetRequirement, TriggerKind,
+    apply_effect, AbilitySpec, BehaviorRegistry, CardBehavior, Effect, ResolveCtx, Scope,
+    ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement, TriggerKind,
 };
 use mtg_core::ids::{ObjId, PlayerId};
 use mtg_core::mana::Color;
@@ -96,6 +96,19 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         wizard.subtypes = vec![wizard_subtype];
         wizard.verified = true;
         db.add(wizard);
+
+        // Treasure: "{T}, Sacrifice this token: Add one mana of any color."
+        // Modeled as an any-color mana source consumed by tapping, which keeps
+        // it usable inside cost payment where it actually matters.
+        let treasure_subtype = db.intern_subtype("Treasure");
+        let mut treasure =
+            mtg_core::card::CardData::new("Treasure", "", mtg_core::card::TypeSet::ARTIFACT);
+        treasure.subtypes = vec![treasure_subtype];
+        treasure.produces = mtg_core::mana::ColorSet::ALL;
+        treasure.produces_amount = 1;
+        treasure.sacrifice_on_tap = true;
+        treasure.verified = true;
+        db.add(treasure);
 
         let moogle_subtype = db.intern_subtype("Moogle");
         let mut moogle = mtg_core::card::CardData::creature("Moogle", "", 1, 2)
@@ -488,6 +501,52 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Shantotto, Tactician Magician",
         make: || Box::new(Shantotto),
     },
+    // "{1}{W}, {T}: Tap target nonenchantment creature."
+    NamedBehavior {
+        name: "Coeurl",
+        make: || Box::new(Coeurl),
+    },
+    // "Deathtouch / {8}: Until end of turn, this creature gets +1/+1 for each
+    // permanent card in your graveyard."
+    NamedBehavior {
+        name: "Gran Pulse Ochu",
+        make: || Box::new(GranPulseOchu),
+    },
+    // "Flying, deathtouch / {3}, Sacrifice another creature or artifact: Draw
+    // a card."
+    NamedBehavior {
+        name: "Ahriman",
+        make: || Box::new(Ahriman),
+    },
+    // "Whenever you cast a noncreature spell, if at least four mana was spent
+    // to cast it, put a +1/+1 counter on this creature. / Blow Up — {T},
+    // Sacrifice this creature: It deals damage equal to its power to target
+    // creature. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Blazing Bomb",
+        make: || Box::new(BlazingBomb),
+    },
+    // "{2}, {T}: Exile target card from a graveyard."
+    NamedBehavior {
+        name: "Magic Pot",
+        make: || Box::new(MagicPot),
+    },
+    // "{T}: Add {C}{C}. / {2}, {T}, Pay 1 life: Tap target nonland permanent."
+    // (the mana half is data)
+    NamedBehavior {
+        name: "Ring of the Lucii",
+        make: || Box::new(RingOfTheLucii),
+    },
+    // "Rat Tail — When this creature dies, create a Treasure token."
+    NamedBehavior {
+        name: "Undercity Dire Rat",
+        make: || {
+            Triggered::on(
+                TriggerKind::Dies,
+                vec![Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You }],
+            )
+        },
+    },
 ];
 
 /// Attach behaviors to their cards and mark them verified.
@@ -868,6 +927,115 @@ fn count_of(g: &Game, p: PlayerId, pred: impl Fn(&Game, ObjId) -> bool) -> usize
     g.permanents_of(p).filter(|o| pred(g, *o)).count()
 }
 
+fn is_creature_or_artifact(g: &Game, o: ObjId) -> bool {
+    let ty = g.card(o).types;
+    ty.has(TypeSet::CREATURE) || ty.has(TypeSet::ARTIFACT)
+}
+
+/// Coeurl: "{1}{W}, {T}: Tap target nonenchantment creature."
+struct Coeurl;
+
+impl CardBehavior for Coeurl {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{1}{W}")
+            .tap()
+            .target_filtered(TargetRequirement::new(TargetKind::Creature), |g, o| {
+                !g.card(o).types.has(TypeSet::ENCHANTMENT)
+            })
+            .effect(Effect::Tap { what: Scope::Target(0) })]
+    }
+}
+
+/// Gran Pulse Ochu: "{8}: +1/+1 per permanent card in your graveyard, EOT."
+struct GranPulseOchu;
+
+impl CardBehavior for GranPulseOchu {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{8}")]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 || !g.on_battlefield(source) {
+            return;
+        }
+        let n = g
+            .zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller)
+            .iter()
+            .filter(|o| g.card(**o).types.is_permanent())
+            .count() as i16;
+        g.pump_until_eot(source, n, n);
+    }
+}
+
+/// Ahriman: "{3}, Sacrifice another creature or artifact: Draw a card."
+struct Ahriman;
+
+impl CardBehavior for Ahriman {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{3}")
+            .sac_other(is_creature_or_artifact)
+            .effect(Effect::DrawCards { count: 1, who: Scope::You })]
+    }
+}
+
+/// Blazing Bomb: cast-watch counter plus the Blow Up sacrifice ability.
+struct BlazingBomb;
+
+impl CardBehavior for BlazingBomb {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && ctx.x >= 4 && g.on_battlefield(source) {
+            g.add_plus_counters(source, 1);
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("")
+            .tap()
+            .sac_self()
+            .sorcery()
+            .target(TargetRequirement::new(TargetKind::Creature))]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        // Its power as it last existed (it is in the graveyard by now; the
+        // arena keeps the object, so derived P/T still answers).
+        let (power, _) = mtg_core::rules::derived_pt(g, source);
+        apply_effect(
+            g,
+            ctx,
+            &Effect::DealDamage { amount: power.max(0) as i32, to: Scope::Target(0) },
+        );
+    }
+}
+
+/// Magic Pot: "{2}, {T}: Exile target card from a graveyard."
+struct MagicPot;
+
+impl CardBehavior for MagicPot {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}")
+            .tap()
+            .target(TargetRequirement::new(TargetKind::CardInGraveyard))
+            .effect(Effect::Exile { what: Scope::Target(0) })]
+    }
+}
+
+/// Ring of the Lucii: "{2}, {T}, Pay 1 life: Tap target nonland permanent."
+struct RingOfTheLucii;
+
+impl CardBehavior for RingOfTheLucii {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}")
+            .tap()
+            .pay_life(1)
+            .target(TargetRequirement::new(TargetKind::NonlandPermanent))
+            .effect(Effect::Tap { what: Scope::Target(0) })]
+    }
+}
+
 fn has_subtype(g: &Game, o: ObjId, name: &str) -> bool {
     g.card(o).subtypes.iter().any(|s| g.db.subtype_name(*s) == name)
 }
@@ -975,8 +1143,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 imported + 5 basics + Hero, Darkstar, Wizard and Moogle tokens.
-        assert_eq!(c.total, 316);
+        // 307 imported + 5 basics + Hero, Darkstar, Wizard, Moogle, Treasure tokens.
+        assert_eq!(c.total, 317);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -1471,6 +1639,207 @@ mod tests {
         assert_eq!(mtg_core::rules::derived_pt(&g, wizard), (1, 1), "0/1 plus +1/+0");
         assert!(g.keywords(wizard).has(Keywords::LIFELINK));
         assert!(!g.keywords(toad).has(Keywords::LIFELINK), "non-Wizards untouched");
+    }
+
+    #[test]
+    fn coeurl_activates_through_movegen() {
+        let set = fin();
+        let mut g = game(&set);
+        let coeurl = put(&mut g, &set, "Coeurl", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let act = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == coeurl && targets.as_slice() == [Target::Object(victim)]))
+            .expect("Coeurl's ability should be activatable")
+            .clone();
+        apply_action(&mut g, &act);
+        assert!(g.has_flag(coeurl, mtg_core::state::ObjFlags::TAPPED), "cost paid on activation");
+        // Resolve the ability without advancing into the next turn, whose
+        // untap step would hide the evidence.
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.has_flag(victim, mtg_core::state::ObjFlags::TAPPED), "resolved off the stack");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn coeurl_needs_mana_and_untapped_self() {
+        let set = fin();
+        let mut g = game(&set);
+        let coeurl = put(&mut g, &set, "Coeurl", PlayerId::P0);
+        put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        // No mana: no activation.
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::ActivateAbility { .. })),
+            "unpayable ability must not be offered"
+        );
+        // Mana but tapped: still no activation.
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        g.add_flag(coeurl, mtg_core::state::ObjFlags::TAPPED);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::ActivateAbility { .. })),
+            "a tapped source cannot pay {{T}}"
+        );
+    }
+
+    #[test]
+    fn ahriman_sacrifices_another_to_draw() {
+        let set = fin();
+        let mut g = game(&set);
+        let ahriman = put(&mut g, &set, "Ahriman", PlayerId::P0);
+        let fodder = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let forest = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let act = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice, .. }
+                if *source == ahriman && *sacrifice == Some(fodder)))
+            .expect("sacrifice choice enumerated")
+            .clone();
+        apply_action(&mut g, &act);
+        assert!(!g.on_battlefield(fodder), "cost sacrificed at activation");
+        settle(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "drew on resolution");
+        // Ahriman cannot sacrifice itself: no action offered with only itself.
+        let solo_actions = legal_actions(&g, &c);
+        assert!(
+            !solo_actions.iter().any(|a| matches!(a, Action::ActivateAbility { sacrifice, .. }
+                if *sacrifice == Some(ahriman))),
+            "'another' excludes the source"
+        );
+    }
+
+    #[test]
+    fn blazing_bomb_blow_up_is_sorcery_only_and_uses_its_power() {
+        let set = fin();
+        let mut g = game(&set);
+        let bomb = put(&mut g, &set, "Blazing Bomb", PlayerId::P0);
+        g.add_plus_counters(bomb, 2); // grown by its cast trigger, say
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+
+        // Not activatable at instant speed (opponent's turn).
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::ActivateAbility { .. })),
+            "sorcery-only ability off-turn"
+        );
+
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let actions = legal_actions(&g, &c);
+        let act = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == bomb && targets.as_slice() == [Target::Object(victim)]))
+            .expect("Blow Up available on own main phase")
+            .clone();
+        apply_action(&mut g, &act);
+        assert!(!g.on_battlefield(bomb), "sacrificed as a cost");
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.damage[victim.idx()], 3, "1 base power + 2 counters");
+    }
+
+    #[test]
+    fn ring_of_the_lucii_mana_is_data_and_ability_costs_life() {
+        let set = fin();
+        let ring_id = set.db.find_by_name("Ring of the Lucii").unwrap();
+        let card = set.db.get(ring_id);
+        assert!(card.produces_colorless);
+        assert_eq!(card.produces_amount, 2, "{{T}}: Add {{C}}{{C}}");
+
+        let mut g = game(&set);
+        let ring = put(&mut g, &set, "Ring of the Lucii", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let before = g.players[PlayerId::P0.idx()].life;
+        let actions = legal_actions(&g, &c);
+        let act = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == ring && targets.as_slice() == [Target::Object(toad)]))
+            .expect("ability available")
+            .clone();
+        apply_action(&mut g, &act);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before - 1, "paid 1 life");
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED));
+    }
+
+    #[test]
+    fn treasure_taps_for_any_color_and_dies() {
+        let set = fin();
+        let mut g = game(&set);
+        // A Treasure plus one Swamp can pay Overkill's {2}{B}? No — one
+        // Treasure is one mana. Two Treasures plus a Swamp cover it.
+        let treasure_id = set.db.find_by_name("Treasure").unwrap();
+        let t1 = g.create_object(treasure_id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+        let t2 = g.create_object(treasure_id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let overkill = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(overkill, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .expect("castable via Treasures")
+            .clone();
+        apply_action(&mut g, &cast);
+        assert!(!g.on_battlefield(t1) && !g.on_battlefield(t2), "Treasures consumed");
+        settle(&mut g);
+        assert!(!g.on_battlefield(victim));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn undercity_dire_rat_leaves_a_treasure() {
+        let set = fin();
+        let mut g = game(&set);
+        let rat = put(&mut g, &set, "Undercity Dire Rat", PlayerId::P0);
+        mtg_core::rules::destroy_permanent(&mut g, rat);
+        settle(&mut g);
+        let treasures = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Treasure")
+            .count();
+        assert_eq!(treasures, 1);
     }
 
     #[test]

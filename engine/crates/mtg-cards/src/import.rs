@@ -160,11 +160,17 @@ fn absorb_data_line(clause: &str, card: &mut CardData) -> bool {
             // line) cannot be represented; keep the first and let verification
             // fail on the second, which imports the card unverified.
             if card.produces_amount == 0 && !card.produces_colorless {
+                card.produces_amount = 1;
                 match produced {
                     Produced::Colors(set) => card.produces = set,
-                    Produced::Colorless => card.produces_colorless = true,
+                    Produced::AnyColor => {
+                        card.produces = ColorSet::ALL;
+                    }
+                    Produced::ColorlessAmount(n) => {
+                        card.produces_colorless = true;
+                        card.produces_amount = n;
+                    }
                 }
-                card.produces_amount = 1;
                 return true;
             }
         }
@@ -180,7 +186,8 @@ fn covered_data_line(clause: &str, card: &CardData) -> bool {
 
 enum Produced {
     Colors(ColorSet),
-    Colorless,
+    AnyColor,
+    ColorlessAmount(u8),
 }
 
 /// Parse "{T}: Add {G}." / "{T}: Add {W} or {U}." / "{T}: Add {C}.".
@@ -191,8 +198,12 @@ enum Produced {
 fn parse_mana_ability(clause: &str) -> Option<Produced> {
     let rest = clause.strip_prefix("{T}: Add ")?;
     let rest = rest.strip_suffix('.')?;
-    if rest == "{C}" {
-        return Some(Produced::Colorless);
+    if rest == "one mana of any color" {
+        return Some(Produced::AnyColor);
+    }
+    if rest.chars().count() % 3 == 0 && !rest.is_empty() && rest.split("{C}").all(|s| s.is_empty()) {
+        let n = (rest.len() / 3) as u8;
+        return Some(Produced::ColorlessAmount(n));
     }
     let mut set = ColorSet::EMPTY;
     for part in rest.split(" or ") {
