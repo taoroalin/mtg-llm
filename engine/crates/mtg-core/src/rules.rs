@@ -280,16 +280,54 @@ fn pending_needs_ordering(g: &Game, p: PlayerId) -> bool {
         .any(|&o| crate::movegen::class_key(g, o) != first)
 }
 
-/// Move one player's pending triggers onto the stack in their zone order.
+/// Move one player's pending triggers onto the stack in their zone order,
+/// stopping if one still owes a target choice (CR 603.3d).
 pub fn stack_pending_of(g: &mut Game, p: PlayerId) {
     loop {
         let Some(&first) = g.zone(ZoneKind::PendingTrigger, p).first() else {
             break;
         };
+        if trigger_owes_targets(g, first) {
+            break;
+        }
         g.move_to_zone(first, ZoneKey::new(ZoneKind::Stack, p));
     }
     g.set_passes(0);
     g.set_priority(g.active);
+}
+
+/// Whether a pending trigger still needs its targets chosen. `queue_trigger`
+/// auto-fills the single-option case; two or more legal options are a real
+/// decision for the controller, made as the ability goes on the stack.
+fn trigger_owes_targets(g: &Game, ability: ObjId) -> bool {
+    let raw = g.objects.ability_kind[ability.idx()];
+    let Some(kind) = TriggerKind::from_u8(raw) else {
+        return false;
+    };
+    let source = g.objects.ability_source[ability.idx()];
+    let Some(b) = g.behaviors.get(g.db.get(g.objects.card[ability.idx()]).behavior) else {
+        return false;
+    };
+    let reqs = b.trigger_targets(g, kind, source);
+    if reqs.is_empty() {
+        return false;
+    }
+    // Already chosen (auto or by an earlier decision)?
+    !g.stack_targets(ability)
+        .iter()
+        .any(|t| !matches!(t, crate::effect::Target::None))
+}
+
+/// The first pending trigger, APNAP, that owes a target choice.
+pub fn trigger_needing_targets(g: &Game) -> Option<ObjId> {
+    for p in [g.active, g.active.opponent()] {
+        if let Some(&first) = g.zone(ZoneKind::PendingTrigger, p).first() {
+            if trigger_owes_targets(g, first) {
+                return Some(first);
+            }
+        }
+    }
+    None
 }
 
 /// Move every waiting trigger onto the stack in APNAP order (CR 603.3b).
@@ -1199,6 +1237,11 @@ pub fn advance_to_decision_actions(
         // Trigger machinery only exists when something in the pool can trigger;
         // custom behaviors are the sole source of pending triggers.
         if g.profile.has_custom_behavior {
+            // A pending trigger with a real target choice stops the machine
+            // until its controller picks (CR 603.3d).
+            if trigger_needing_targets(g).is_some() {
+                return Some(crate::movegen::legal_actions(g, filter));
+            }
             // A player with several distinguishable triggers waiting chooses
             // the order they go on the stack (CR 603.3b) before anything moves.
             if player_ordering_triggers(g).is_some() {

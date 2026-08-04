@@ -113,6 +113,10 @@ pub fn render_action(g: &Game, a: &Action) -> String {
             s
         }
         Action::TapForMana(o) => format!("tap {} for mana", g.card(*o).name),
+        Action::ChooseTriggerTargets { ability, targets } => {
+            let ts: Vec<String> = targets.iter().map(|t| render_target(g, *t)).collect();
+            format!("target {} with {}", ts.join(" and "), g.card(*ability).name)
+        }
         Action::MakeChoice { object, pick } => {
             let what = match pick {
                 crate::effect::Pick::Object(o) => g.card(*o).name.clone(),

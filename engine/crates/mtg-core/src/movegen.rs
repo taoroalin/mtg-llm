@@ -48,6 +48,8 @@ pub enum Action {
     OrderTriggers(Vec<ObjId>),
     /// Answer the pick a suspended resolution is waiting on.
     MakeChoice { object: ObjId, pick: crate::effect::Pick },
+    /// Choose targets for a pending triggered ability (CR 603.3d).
+    ChooseTriggerTargets { ability: ObjId, targets: Vec<Target> },
     /// Activate a non-mana activated ability (CR 602). `index` selects among
     /// the source's abilities; `sacrifice` names the extra permanent a
     /// "sacrifice another ..." cost consumes.
@@ -346,6 +348,32 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             }
         }
         debug_assert!(!out.is_empty(), "a suspension must offer at least one pick");
+        return out;
+    }
+
+    // A pending trigger with a real target choice: the controller picks as it
+    // goes on the stack (CR 603.3d), before anything else happens.
+    if let Some(ability) = rules::trigger_needing_targets(g) {
+        let source = g.objects.ability_source[ability.idx()];
+        let controller = g.objects.controller[ability.idx()];
+        let raw = g.objects.ability_kind[ability.idx()];
+        out.clear();
+        if let (Some(kind), Some(b)) = (
+            crate::effect::TriggerKind::from_u8(raw),
+            g.behaviors.get(g.card(ability).behavior),
+        ) {
+            let reqs = b.trigger_targets(g, kind, source);
+            for targets in
+                target_combinations_filtered(g, &reqs, controller, c.max_target_combos, |_, _, _| true)
+            {
+                out.push(Action::ChooseTriggerTargets { ability, targets });
+            }
+        }
+        if out.is_empty() {
+            // No legal target for a required trigger target: it will resolve
+            // and fizzle, which stacking targetless models exactly.
+            out.push(Action::ChooseTriggerTargets { ability, targets: vec![Target::None] });
+        }
         return out;
     }
 
@@ -886,6 +914,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
         }
         Action::MakeChoice { object, pick } => {
             rules::apply_pick(g, *object, *pick);
+        }
+        Action::ChooseTriggerTargets { ability, targets } => {
+            g.set_stack_targets(*ability, targets);
         }
         Action::ActivateAbility {
             source,

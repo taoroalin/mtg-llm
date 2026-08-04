@@ -4279,6 +4279,44 @@ mod tests {
         g.assert_hash_consistent();
     }
 
+    /// The bug this pins: with two legal targets, a trigger used to stack
+    /// targetless and fizzle silently.
+    #[test]
+    fn trigger_targets_are_a_real_decision_with_two_options() {
+        let set = fin();
+        let mut g = game(&set);
+        let weapon = put(&mut g, &set, "Ultima Weapon", PlayerId::P0);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_attached_to(weapon, bearer);
+        let v1 = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let v2 = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer]));
+
+        let c = ConstraintSet::new();
+        assert!(mtg_core::rules::advance_to_decision(&mut g, &c));
+        let actions = legal_actions(&g, &c);
+        assert!(
+            actions.iter().all(|a| matches!(a, Action::ChooseTriggerTargets { .. })),
+            "the target choice preempts everything: {actions:?}"
+        );
+        assert_eq!(actions.len(), 2, "one per opposing creature");
+        let pick_guard = actions
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(v2)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &pick_guard);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(v2), "chosen target destroyed");
+        assert!(g.on_battlefield(v1), "the other survives");
+        g.assert_hash_consistent();
+    }
+
     #[test]
     fn decks_build_from_verified_cards_only() {
         let set = fin();
