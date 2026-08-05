@@ -11,20 +11,36 @@
 //! Kept here, in one place, rather than scattered as inline apologies. Each is a
 //! genuine incompleteness, not an approximation pretending to be a rule:
 //!
-//! - **X in mana costs** (CR 107.3). Costs parse `X` as zero, so no spell can be
-//!   cast for a variable amount.
 //! - **The layer system** (CR 613). Characteristics are derived as base plus
 //!   counters plus until-end-of-turn plus static bonuses, in that fixed order.
 //!   That is correct for everything the current card pool can express, but it is
 //!   not the real seven-layer pipeline: there are no timestamps ordering
-//!   competing effects and no dependency resolution. Type-changing,
-//!   ability-removing, and copy effects would need it.
-//! - **Replacement effects** (CR 614). Nothing intercepts events.
+//!   competing effects and no dependency resolution. General type-changing,
+//!   ability-removing, base-P/T-setting, and copy effects would need it.
+//! - **Replacement effects** (CR 614) exist only as named funnels — life gain,
+//!   +1/+1 counters, mill, death-to-exile, stun on untap, rigged coin flips —
+//!   each intercepting exactly one event at its single mutation site. There is
+//!   no general replacement pipeline, no ordering choice when several would
+//!   apply (CR 616), and events without a funnel cannot be replaced.
+//! - **Auras** (CR 303.4). Attachments exist (Equipment, with the orphan SBA
+//!   below), but nothing implements "enchant", targeting on cast as an Aura, or
+//!   entering attached.
+//! - **Control-change effects are until-end-of-turn only.** `gain_control`
+//!   reverts to the *owner* at cleanup, which is exact while no permanent
+//!   control-change effect exists in the pool — layer 2 is empty once the
+//!   until-EOT effects end (CR 613.7).
 //! - **Mulligans** (CR 103.4). Games start from a dealt opening hand.
 //! - **The legend rule's choice** (CR 704.5j). When a player's duplicate legends
 //!   are interchangeable the rule is exact, since no choice exists. When they
 //!   genuinely differ — different counters, different auras — one is kept rather
 //!   than the controller being offered the decision.
+//! - **X is enumerated, not unbounded** (CR 107.3): movegen offers X up to
+//!   `MAX_X` (12), a search cap rather than a rules limit.
+//! - **Determinism where the rules randomize.** Shuffles, coin flips, and
+//!   "random order" all derive from the state hash (no RNG in the state, so
+//!   make/unmake stays exact). Within one game the outcome is a pure function
+//!   of the position — a searcher that reaches the same state always sees the
+//!   same flip, where real Magic would re-roll.
 
 use crate::card::{Keywords, TypeSet};
 use crate::effect::{ResolveCtx, TriggerKind};

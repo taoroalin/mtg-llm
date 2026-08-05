@@ -12048,3 +12048,20 @@ mod tests {
         a.assert_hash_consistent();
     }
 }
+
+#[cfg(test)]
+mod census {
+    use super::*;
+
+    #[test]
+    #[ignore = "diagnostic listing, run on demand"]
+    fn print_unverified() {
+        let set = load_from_disk().unwrap();
+        for i in 0..set.db.len() {
+            let c = set.db.get(i as u16);
+            if !c.verified {
+                println!("UNVERIFIED\t{}", c.name);
+            }
+        }
+    }
+}
