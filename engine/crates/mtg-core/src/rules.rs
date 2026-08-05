@@ -100,6 +100,12 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         }
     }
 
+    // An actual death (not a replaced one): count it for the turn.
+    if g.on_battlefield(o) && g.is_creature(o) {
+        let n = g.creatures_died_this_turn;
+        g.set_creatures_died_this_turn(n.saturating_add(1));
+    }
+
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
     } else {
@@ -631,10 +637,17 @@ pub fn ward_picks(g: &Game, ward: ObjId) -> Vec<crate::effect::Pick> {
 /// Counter a spell on the stack, honoring "can't be countered" and
 /// flashback's exile-instead (CR 702.34a).
 pub fn counter_stack_object(g: &mut Game, spell: ObjId) {
-    if g.card(spell).cant_be_countered {
+    if g.zone_of(spell) != ZoneKind::Stack {
         return;
     }
-    if g.zone_of(spell) != ZoneKind::Stack {
+    // A countered ability simply ceases (CR 701.5a); "can't be countered" is
+    // a property of spells, read off the card only for actual cards.
+    if g.has_flag(spell, ObjFlags::IS_ABILITY) {
+        let owner = g.objects.owner[spell.idx()];
+        g.move_to_zone(spell, ZoneKey::new(ZoneKind::Exile, owner));
+        return;
+    }
+    if g.card(spell).cant_be_countered {
         return;
     }
     let owner = g.objects.owner[spell.idx()];
@@ -1421,6 +1434,7 @@ fn begin_step(g: &mut Game) {
             for p in [PlayerId::P0, PlayerId::P1] {
                 g.set_life_gained_this_turn(p, 0);
             }
+            g.set_creatures_died_this_turn(0);
             let ap = g.active;
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
             for o in objs {

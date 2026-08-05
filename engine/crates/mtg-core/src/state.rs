@@ -139,6 +139,9 @@ pub enum GlobalField {
     /// reset the counter silently re-opened the declaration.
     AttackersDeclared,
     BlockersDeclared,
+    /// Creatures that actually died this turn ("draw a card for each
+    /// creature that died this turn"). Reset at each turn's start.
+    CreaturesDiedThisTurn,
 }
 
 /// A reversible mutation. Kept small; a typical action produces on the order of
@@ -437,6 +440,7 @@ pub struct Game {
     pub next_timestamp: u16,
     pub attackers_declared: bool,
     pub blockers_declared: bool,
+    pub creatures_died_this_turn: u16,
 
     /// Incrementally maintained state hash. Equal to `recompute_hash()` at all
     /// times; the test suite asserts this after every single mutation.
@@ -462,6 +466,7 @@ impl Game {
             next_timestamp: 1,
             attackers_declared: false,
             blockers_declared: false,
+            creatures_died_this_turn: 0,
             hash: 0,
             trail: Trail::default(),
         };
@@ -560,6 +565,7 @@ impl Game {
                 GlobalField::NextTimestamp => self.next_timestamp = old as u16,
                 GlobalField::AttackersDeclared => self.attackers_declared = old != 0,
                 GlobalField::BlockersDeclared => self.blockers_declared = old != 0,
+                GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn = old as u16,
             },
             TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
             TrailOp::ZonePush { slot } => {
@@ -849,6 +855,7 @@ impl Game {
             GlobalField::NextTimestamp => self.next_timestamp as u32,
             GlobalField::AttackersDeclared => self.attackers_declared as u32,
             GlobalField::BlockersDeclared => self.blockers_declared as u32,
+            GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn as u32,
         };
         if old == new {
             return;
@@ -866,6 +873,7 @@ impl Game {
             GlobalField::NextTimestamp => self.next_timestamp = new as u16,
             GlobalField::AttackersDeclared => self.attackers_declared = new != 0,
             GlobalField::BlockersDeclared => self.blockers_declared = new != 0,
+            GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn = new as u16,
         }
         self.hash = self.hash.wrapping_add(global_hash(field, new));
     }
@@ -893,6 +901,10 @@ impl Game {
     #[inline]
     pub fn set_blockers_declared(&mut self, v: bool) {
         self.set_global(GlobalField::BlockersDeclared, v as u32);
+    }
+    #[inline]
+    pub fn set_creatures_died_this_turn(&mut self, n: u16) {
+        self.set_global(GlobalField::CreaturesDiedThisTurn, n as u32);
     }
     #[inline]
     pub fn set_ability_kind(&mut self, obj: ObjId, k: u8) {
@@ -1372,6 +1384,10 @@ impl Game {
         h = h.wrapping_add(global_hash(
             GlobalField::BlockersDeclared,
             self.blockers_declared as u32,
+        ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::CreaturesDiedThisTurn,
+            self.creatures_died_this_turn as u32,
         ));
         h
     }

@@ -1116,6 +1116,61 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Vivi Ornitier",
         make: || Box::new(Vivi),
     },
+    // "Flash / When Ambrosia enters, you may return another permanent you
+    // control to its owner's hand. / Landfall — +1/+0 until end of turn."
+    NamedBehavior {
+        name: "Ambrosia Whiteheart",
+        make: || Box::new(Ambrosia),
+    },
+    // "Destroy target creature an opponent controls. Then draw a card for
+    // each creature that died this turn."
+    NamedBehavior {
+        name: "Deadly Embrace",
+        make: || Box::new(DeadlyEmbrace),
+    },
+    // "When this creature enters, you lose 1 life and create a Treasure. /
+    // Whenever this creature attacks, you may sacrifice another creature or
+    // artifact. If you do, surveil 2."
+    NamedBehavior {
+        name: "Namazu Trader",
+        make: || Box::new(NamazuTrader),
+    },
+    // "This artifact enters tapped. / {5}, {T}, Exile this artifact: Shuffle
+    // all nonland cards from your graveyard into your library. You gain life
+    // equal to the number of cards shuffled ..."
+    NamedBehavior {
+        name: "Elixir",
+        make: || Box::new(Elixir),
+    },
+    // "As an additional cost ..., sacrifice a legendary creature or pay {2}.
+    // / Counter target activated ability, triggered ability, or noncreature
+    // spell."
+    NamedBehavior {
+        name: "Louisoix's Sacrifice",
+        make: || Box::new(LouisoixsSacrifice),
+    },
+    // "Whenever an artifact you control enters, surveil 1. / At the
+    // beginning of your end step, if you control four or more artifacts,
+    // return target creature card from your graveyard to your hand. Then if
+    // eight or more, each opponent loses life equal to that card's power."
+    NamedBehavior {
+        name: "Golbez, Crystal Collector",
+        make: || Box::new(Golbez),
+    },
+    // "+1/+0 as long as you control another artifact. / {2}{W}: Search your
+    // library for a card named Magitek Infantry, put it onto the battlefield
+    // tapped, then shuffle."
+    NamedBehavior {
+        name: "Magitek Infantry",
+        make: || Box::new(MagitekInfantry),
+    },
+    // "When this creature enters, search your library and/or graveyard for
+    // an artifact card with mana value 2 or less ... If you search your
+    // library this way, shuffle."
+    NamedBehavior {
+        name: "Delivery Moogle",
+        make: || Box::new(DeliveryMoogle),
+    },
     // "Reach / The Allagan Eye — Whenever one or more other creatures and/or
     // artifacts you control die, draw a card. Triggers only once each turn."
     NamedBehavior {
@@ -4095,6 +4150,489 @@ impl CardBehavior for Beatrix {
             }
             _ => Resolution::Done,
         }
+    }
+}
+
+// ------------------------------------------------------------- misc sweep 3
+
+/// Ambrosia Whiteheart: flash bird; may bounce another of your permanents on
+/// entry; landfall pump.
+struct Ambrosia;
+
+impl CardBehavior for Ambrosia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::YourLandEnters)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                let any = g.permanents_of(ctx.controller).any(|o| o != source);
+                if !any {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::YourLandEnters => {
+                if g.on_battlefield(source) {
+                    g.pump_until_eot(source, 1, 0);
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .permanents_of(p)
+            .filter(|&o| o != source)
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                let owner = g.objects.owner[o.idx()];
+                if g.has_flag(o, mtg_core::state::ObjFlags::TOKEN) {
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner));
+                } else {
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Deadly Embrace: kill, then profit from the whole turn's carnage.
+struct DeadlyEmbrace;
+
+impl CardBehavior for DeadlyEmbrace {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::Destroy { what: Scope::Target(0) });
+        let n = g.creatures_died_this_turn as u32;
+        for _ in 0..n {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+    }
+}
+
+/// Namazu Trader: pays in blood and treasure on entry; feeds on your board
+/// to peek at fate when it attacks.
+struct NamazuTrader;
+
+impl NamazuTrader {
+    const SURVEIL_A: u16 = 1;
+    const SURVEIL_B_KEPT: u16 = 2;
+    const SURVEIL_B_MILLED: u16 = 3;
+    const SURVEIL_ORDER: u16 = 4;
+}
+
+impl CardBehavior for NamazuTrader {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                g.lose_life(ctx.controller, 1);
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You },
+                );
+                Resolution::Done
+            }
+            TriggerKind::Attacks => {
+                let any = g
+                    .permanents_of(ctx.controller)
+                    .any(|o| o != source && is_creature_or_artifact(g, o));
+                if !any {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        if stage == 0 {
+            let p = g.controller(source);
+            let mut picks: Vec<Pick> = g
+                .permanents_of(p)
+                .filter(|&o| o != source && is_creature_or_artifact(g, o))
+                .map(Pick::Object)
+                .collect();
+            picks.push(Pick::Decline); // "you may"
+            picks
+        } else {
+            vec![Pick::Index(0), Pick::Index(1)]
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        match stage {
+            0 => {
+                let Pick::Object(o) = pick else { return Resolution::Done };
+                if !g.on_battlefield(o) {
+                    return Resolution::Done;
+                }
+                mtg_core::rules::move_to_graveyard(g, o);
+                if g.library(p).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: p, stage: Self::SURVEIL_A }
+            }
+            Self::SURVEIL_A => {
+                let yard = pick == Pick::Index(1);
+                let had_second = g.library(p).len() >= 2;
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                if !had_second {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice {
+                    player: p,
+                    stage: if yard { Self::SURVEIL_B_MILLED } else { Self::SURVEIL_B_KEPT },
+                }
+            }
+            Self::SURVEIL_B_MILLED => {
+                if pick == Pick::Index(1) {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                Resolution::Done
+            }
+            Self::SURVEIL_B_KEPT => {
+                let n = g.library(p).len();
+                let b = g.library(p)[n - 2];
+                if pick == Pick::Index(1) {
+                    let owner = g.objects.owner[b.idx()];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: p, stage: Self::SURVEIL_ORDER }
+            }
+            Self::SURVEIL_ORDER => {
+                if pick == Pick::Index(1) {
+                    let n = g.library(p).len();
+                    let b = g.library(p)[n - 2];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
+/// Elixir: bottle the graveyard back into the library, and drink deep.
+struct Elixir;
+
+impl CardBehavior for Elixir {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{5}").tap().exile_self_cost()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        let p = ctx.controller;
+        let cards: Vec<ObjId> = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .copied()
+            .filter(|&o| !g.card(o).types.has(TypeSet::LAND))
+            .collect();
+        let n = cards.len() as i32;
+        for o in cards {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+        }
+        mtg_core::rules::shuffle_library(g, p);
+        mtg_core::rules::gain_life(g, p, n);
+    }
+}
+
+/// Louisoix's Sacrifice: counters abilities as happily as spells; the
+/// additional cost is either a legend's life or {2}, which is exactly two
+/// modes.
+struct LouisoixsSacrifice;
+
+impl CardBehavior for LouisoixsSacrifice {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::SpellOnStack)]
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        if mode == 1 {
+            mtg_core::mana::ManaCost::parse("{2}{U}")
+        } else {
+            None
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["sacrifice a legend", "pay {2}"]
+    }
+    fn extra_cost_candidates(&self, g: &Game, source: ObjId, mode: u8) -> Option<Vec<ObjId>> {
+        if mode != 0 {
+            return None;
+        }
+        let p = g.objects.controller[source.idx()];
+        Some(
+            g.creatures_of(p)
+                .filter(|&o| g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY))
+                .collect(),
+        )
+    }
+    fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
+        mtg_core::rules::move_to_graveyard(g, obj);
+    }
+    fn mode_target_legal(&self, g: &Game, _source: ObjId, _mode: u8, _idx: usize, t: Target) -> bool {
+        match t.object() {
+            // Abilities are fine; creature *spells* are not.
+            Some(o) => {
+                g.has_flag(o, mtg_core::state::ObjFlags::IS_ABILITY)
+                    || !g.card(o).types.has(TypeSet::CREATURE)
+            }
+            None => true,
+        }
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(o) = ctx.target(0).object() {
+            mtg_core::rules::counter_stack_object(g, o);
+        }
+    }
+}
+
+/// Golbez, Crystal Collector: artifacts entering grant a peek; a full
+/// collection recurs a body and, at eight, bills the opponent for it.
+struct Golbez;
+
+impl Golbez {
+    fn artifacts(g: &Game, p: PlayerId) -> usize {
+        g.permanents_of(p).filter(|&o| g.card(o).types.has(TypeSet::ARTIFACT)).count()
+    }
+}
+
+impl CardBehavior for Golbez {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YourArtifactEnters | TriggerKind::EndStep)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // The end-step trigger has an intervening "if you control four or
+        // more artifacts" (CR 603.4).
+        kind != TriggerKind::EndStep
+            || Self::artifacts(g, g.objects.controller[source.idx()]) >= 4
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EndStep {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::EndStep || t.object().map_or(true, |o| is_creature_card(g, o))
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::YourArtifactEnters => {
+                if g.library(ctx.controller).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::EndStep => {
+                if g.active != ctx.controller || Self::artifacts(g, ctx.controller) < 4 {
+                    return Resolution::Done;
+                }
+                let Some(o) = ctx.target(0).object() else { return Resolution::Done };
+                if g.zone_of(o) != ZoneKind::Graveyard {
+                    return Resolution::Done;
+                }
+                let power = g.card(o).power.max(0) as i32;
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                if Self::artifacts(g, ctx.controller) >= 8 {
+                    g.lose_life(ctx.controller.opponent(), power);
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        surveil1_options(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        surveil1_apply(g, ctx.controller, pick);
+        Resolution::Done
+    }
+}
+
+/// Magitek Infantry: stronger in company, and it phones for reinforcements.
+struct MagitekInfantry;
+
+impl CardBehavior for MagitekInfantry {
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if self_obj != other || !g.on_battlefield(self_obj) {
+            return (0, 0);
+        }
+        let p = g.controller(self_obj);
+        let another = g
+            .permanents_of(p)
+            .any(|o| o != self_obj && g.card(o).types.has(TypeSet::ARTIFACT));
+        if another { (1, 0) } else { (0, 0) }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}{W}")]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if index != 0 {
+            return Resolution::Done;
+        }
+        let any = g
+            .library(ctx.controller)
+            .iter()
+            .any(|&o| set_card_name(g, o) == "Magitek Infantry");
+        if !any {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| set_card_name(g, o) == "Magitek Infantry")
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let p = ctx.controller;
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p));
+            g.set_controller(o, p);
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            let ts = g.next_timestamp();
+            g.set_obj_timestamp(o, ts);
+            mtg_core::rules::on_permanent_entered(g, o);
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
+        Resolution::Done
+    }
+}
+
+fn set_card_name(g: &Game, o: ObjId) -> &str {
+    &g.card(o).name
+}
+
+/// Delivery Moogle: fetches a cheap artifact from library *or* graveyard —
+/// one pick across both zones, shuffling only if the library was searched.
+struct DeliveryMoogle;
+
+impl DeliveryMoogle {
+    fn wanted(g: &Game, o: ObjId) -> bool {
+        g.card(o).types.has(TypeSet::ARTIFACT) && g.card(o).mana_cost.mana_value() <= 2
+    }
+}
+
+impl CardBehavior for DeliveryMoogle {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield {
+            return Resolution::Done;
+        }
+        let p = ctx.controller;
+        let any = g.library(p).iter().chain(g.zone(ZoneKind::Graveyard, p).iter())
+            .any(|&o| Self::wanted(g, o));
+        if !any {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: p, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .chain(g.zone(ZoneKind::Graveyard, p).iter())
+            .copied()
+            .filter(|&o| Self::wanted(g, o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let from_library = g.zone_of(o) == ZoneKind::Library;
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            if from_library {
+                mtg_core::rules::shuffle_library(g, ctx.controller);
+            }
+        }
+        Resolution::Done
     }
 }
 
@@ -10567,6 +11105,83 @@ mod tests {
         let ctx = ResolveCtx { source: hope, controller: PlayerId::P0, targets: vec![], x: 0 };
         b.resolve_trigger(&mut g, TriggerKind::EndStep, hope, &ctx);
         assert_eq!(g.library(PlayerId::P1).len(), 2, "milled three");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn misc_sweep_three_batch() {
+        let set = fin();
+
+        // Deadly Embrace counts the whole turn's deaths, including its own.
+        let mut g = game(&set);
+        for _ in 0..5 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let earlier = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        mtg_core::rules::destroy_permanent(&mut g, earlier);
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..3 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let id = set.db.find_by_name("Deadly Embrace").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(!g.on_battlefield(victim));
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "two deaths this turn, two draws");
+
+        // Louisoix's Sacrifice counters a triggered ability on the stack.
+        let mut g = game(&set);
+        let rex = put(&mut g, &set, "Balamb T-Rexaur", PlayerId::P1);
+        let queued = mtg_core::rules::queue_trigger(&mut g, rex, TriggerKind::EntersBattlefield, None);
+        let ability = queued[0];
+        mtg_core::rules::stack_pending_of(&mut g, PlayerId::P1);
+        assert_eq!(g.zone_of(ability), ZoneKind::Stack);
+        for _ in 0..3 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Louisoix's Sacrifice").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_priority(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        let p1_life = g.players[PlayerId::P1.idx()].life;
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(ability)]))
+            .expect("the pay-{2} mode can counter the trigger")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_ne!(g.zone_of(ability), ZoneKind::Stack, "trigger countered");
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, p1_life, "no life gained");
+
+        // Delivery Moogle picks across two zones, shuffling only for library
+        // finds.
+        let mut g = game(&set);
+        let down = set.db.find_by_name("Phoenix Down").unwrap(); // artifact, mv 1
+        let in_grave = g.create_object(down, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let moogle = put(&mut g, &set, "Delivery Moogle", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, moogle);
+        settle(&mut g);
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == in_grave))
+            .expect("graveyard finds count too")
+            .clone();
+        apply_action(&mut g, &pick);
+        assert_eq!(g.zone_of(in_grave), ZoneKind::Hand);
         g.assert_hash_consistent();
     }
 

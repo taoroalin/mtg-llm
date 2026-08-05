@@ -535,13 +535,21 @@ fn dead_tokens_do_not_split_the_hash() {
     };
     assert_eq!(with_token.hash, baseline_extra, "sanity: same construction, same hash");
 
-    // Now: a token that lived and died must leave no trace in the hash.
+    // Now: a token that lived and died must leave no trace in the hash —
+    // except the creatures-died-this-turn counter, which is real state for
+    // the rest of the turn ("for each creature that died this turn") and
+    // resets at the next turn's start.
     let t = with_token.create_object(bear, PlayerId::P0, bf(PlayerId::P0), true);
     assert_ne!(with_token.hash, baseline_extra, "live token must affect the hash");
     rules::move_to_graveyard(&mut with_token, t); // tokens route to exile
+    assert_ne!(
+        with_token.hash, baseline_extra,
+        "within the turn, the death itself is visible state"
+    );
+    with_token.set_creatures_died_this_turn(0); // what the turn boundary does
     assert_eq!(
         with_token.hash, baseline_extra,
-        "a dead token must vanish from the hash entirely"
+        "once the turn's death count resets, the dead token leaves no trace"
     );
     with_token.assert_hash_consistent();
 }
