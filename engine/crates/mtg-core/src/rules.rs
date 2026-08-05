@@ -327,6 +327,29 @@ pub fn shuffle_library(g: &mut Game, p: PlayerId) {
     }
 }
 
+/// Put the top `count` cards of `p`'s library on the bottom of that library
+/// "in a random order" — the ubiquitous tail of look-at-the-top effects.
+///
+/// Deterministic like [`shuffle_library`] and [`flip_coins`]: a hash-keyed
+/// xorshift picks which of the remaining window cards goes down next, so no
+/// RNG rides in the game state and make/unmake stays exact. The window is
+/// always the top `remaining` cards, since moving one to the bottom leaves
+/// the rest of the window on top.
+pub fn bottom_in_random_order(g: &mut Game, p: PlayerId, count: usize) {
+    let mut remaining = count.min(g.library(p).len());
+    let mut seed = g.hash | 1;
+    while remaining > 0 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let idx = ((seed >> 24) % remaining as u64) as usize;
+        let lib = g.zone(ZoneKind::Library, p);
+        let card = lib[lib.len() - remaining + idx];
+        g.move_to_zone_bottom(card, ZoneKey::new(ZoneKind::Library, p));
+        remaining -= 1;
+    }
+}
+
 /// The total cost to cast a spell after every applicable reduction
 /// (CR 601.2f): the spell's own affinity-style reduction plus statics on the
 /// caster's permanents. Move generation and the cast action both call this,

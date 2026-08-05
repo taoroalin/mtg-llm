@@ -120,6 +120,15 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         treasure.verified = true;
         db.add(treasure);
 
+        // Food: "{2}, {T}, Sacrifice this token: You gain 3 life." The
+        // ability is a real activation (behavior attached below by name).
+        let food_subtype = db.intern_subtype("Food");
+        let mut food =
+            mtg_core::card::CardData::new("Food", "", mtg_core::card::TypeSet::ARTIFACT);
+        food.subtypes = vec![food_subtype];
+        food.verified = true;
+        db.add(food);
+
         let knight_subtype = db.intern_subtype("Knight");
         let mut knight = mtg_core::card::CardData::creature("Knight", "", 2, 2);
         knight.colors = mtg_core::mana::ColorSet::of(Color::White);
@@ -1601,6 +1610,62 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "The Gold Saucer",
         make: || Box::new(TheGoldSaucer),
+    },
+    // Token: "{2}, {T}, Sacrifice this token: You gain 3 life."
+    NamedBehavior {
+        name: "Food",
+        make: || Box::new(FoodToken),
+    },
+    // "Whenever Ashe attacks, look at the top five cards of your library.
+    // You may reveal an artifact card from among them and put it into your
+    // hand. Put the rest on the bottom of your library in a random order."
+    NamedBehavior {
+        name: "Ashe, Princess of Dalmasca",
+        make: || Box::new(AshePrincessOfDalmasca),
+    },
+    // "When Ignis enters, look at the top six cards of your library. You may
+    // put a land card from among them onto the battlefield tapped. Put the
+    // rest on the bottom of your library in a random order. / I've Come Up
+    // with a New Recipe! — {1}{G}{U}, {T}: Exile target card from a
+    // graveyard. If a creature card was exiled this way, create a Food
+    // token."
+    NamedBehavior {
+        name: "Ignis Scientia",
+        make: || Box::new(IgnisScientia),
+    },
+    // "Whenever Gilgamesh enters or attacks, look at the top six cards of
+    // your library. You may put any number of Equipment cards from among
+    // them onto the battlefield. Put the rest on the bottom of your library
+    // in a random order. When you put one or more Equipment onto the
+    // battlefield this way, you may attach one of them to a Samurai you
+    // control."
+    NamedBehavior {
+        name: "Gilgamesh, Master-at-Arms",
+        make: || Box::new(GilgameshMasterAtArms),
+    },
+    // "Haste / Whenever The Regalia attacks, reveal cards from the top of
+    // your library until you reveal a land card. Put that card onto the
+    // battlefield tapped and the rest on the bottom of your library in a
+    // random order. / Crew 1"
+    NamedBehavior {
+        name: "The Regalia",
+        make: || Box::new(TheRegalia),
+    },
+    // "Look at the top three cards of your library. You may reveal an
+    // artifact, creature, or land card from among them and put it into your
+    // hand. Put the rest on the bottom of your library in any order."
+    NamedBehavior {
+        name: "Commune with Beavers",
+        make: || Box::new(CommuneWithBeavers),
+    },
+    // "Reveal the top five cards of your library. Put one of them into your
+    // hand. Then choose an opponent. They put one on the bottom of your
+    // library. Then you put one into your hand. Then they put one on the
+    // bottom of your library. Put the other into your hand. /
+    // Flashback {7}{U}{U}"
+    NamedBehavior {
+        name: "Memories Returning",
+        make: || Box::new(MemoriesReturning),
     },
 ];
 
@@ -7610,6 +7675,473 @@ impl CardBehavior for Shantotto {
     }
 }
 
+// --------------------------------------------- look-at-top and random order
+
+/// The top `n` cards of `p`'s library, top first.
+fn top_n(g: &Game, p: PlayerId, n: usize) -> Vec<ObjId> {
+    g.library(p).iter().rev().take(n).copied().collect()
+}
+
+/// Food's "{2}, {T}, Sacrifice this token: You gain 3 life."
+struct FoodToken;
+
+impl CardBehavior for FoodToken {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}").tap().sac_self()]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        mtg_core::rules::gain_life(g, ctx.controller, 3);
+    }
+}
+
+/// Ashe, Princess of Dalmasca: attacking digs five deep for an artifact;
+/// the rest go under in a random order.
+struct AshePrincessOfDalmasca;
+
+impl CardBehavior for AshePrincessOfDalmasca {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Attacks {
+            return Resolution::Done;
+        }
+        let w = g.library(ctx.controller).len().min(5);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        if !top_n(g, ctx.controller, w).iter().any(|&o| g.card(o).types.has(TypeSet::ARTIFACT)) {
+            mtg_core::rules::bottom_in_random_order(g, ctx.controller, w);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let w = g.library(p).len().min(5);
+        let mut picks: Vec<Pick> = top_n(g, p, w)
+            .into_iter()
+            .filter(|&o| g.card(o).types.has(TypeSet::ARTIFACT))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let mut w = g.library(p).len().min(5);
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+            w -= 1;
+        }
+        mtg_core::rules::bottom_in_random_order(g, p, w);
+        Resolution::Done
+    }
+}
+
+/// Ignis Scientia: ETB digs six for a land (tapped); his kitchen exiles a
+/// graveyard card and cooks a Food if it fed on a creature.
+struct IgnisScientia;
+
+impl CardBehavior for IgnisScientia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield {
+            return Resolution::Done;
+        }
+        let w = g.library(ctx.controller).len().min(6);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        if !top_n(g, ctx.controller, w).iter().any(|&o| g.card(o).types.has(TypeSet::LAND)) {
+            mtg_core::rules::bottom_in_random_order(g, ctx.controller, w);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let w = g.library(p).len().min(6);
+        let mut picks: Vec<Pick> = top_n(g, p, w)
+            .into_iter()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let mut w = g.library(p).len().min(6);
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            w -= 1;
+            mtg_core::rules::bottom_in_random_order(g, p, w);
+            mtg_core::rules::on_permanent_entered(g, o);
+            return Resolution::Done;
+        }
+        mtg_core::rules::bottom_in_random_order(g, p, w);
+        Resolution::Done
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        let mut spec = AbilitySpec::new("{1}{G}{U}").tap();
+        spec.targets = vec![TargetRequirement::new(TargetKind::CardInGraveyard)];
+        vec![spec]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) != ZoneKind::Graveyard {
+            return;
+        }
+        let was_creature = g.card(o).types.has(TypeSet::CREATURE);
+        let owner = g.objects.owner[o.idx()];
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        if was_creature {
+            apply_effect(g, ctx, &Effect::CreateToken { card_name: "Food", count: 1, who: Scope::You });
+        }
+    }
+}
+
+/// Gilgamesh, Master-at-Arms: entering or attacking digs six deep and dumps
+/// any number of Equipment onto the battlefield, then may strap one onto a
+/// Samurai. Stage encoding: 1..=6 is "still picking, window is this big";
+/// ATTACH_EQ and ATTACH_TO are the reflexive attach.
+struct GilgameshMasterAtArms;
+
+impl GilgameshMasterAtArms {
+    const ATTACH_EQ: u16 = 101;
+    const ATTACH_TO: u16 = 102;
+
+    fn placed(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        g.permanents_of(p)
+            .filter(|&o| g.objects.turn_marks[o.idx()] & MARK_PLACED != 0)
+            .collect()
+    }
+    fn clear_placed(g: &mut Game, p: PlayerId) {
+        let placed = Self::placed(g, p);
+        for o in placed {
+            let m = g.objects.turn_marks[o.idx()];
+            g.set_turn_marks(o, m & !MARK_PLACED);
+        }
+    }
+    fn samurai_of(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        g.permanents_of(p)
+            .filter(|&o| g.is_creature(o) && has_subtype(g, o, "Samurai"))
+            .collect()
+    }
+    /// Bottom the leftover window, then either open the attach step or clean
+    /// up and finish.
+    fn finish_picks(g: &mut Game, p: PlayerId, window: usize) -> Resolution {
+        mtg_core::rules::bottom_in_random_order(g, p, window);
+        if !Self::placed(g, p).is_empty() && !Self::samurai_of(g, p).is_empty() {
+            return Resolution::NeedsChoice { player: p, stage: Self::ATTACH_EQ };
+        }
+        Self::clear_placed(g, p);
+        Resolution::Done
+    }
+}
+
+impl CardBehavior for GilgameshMasterAtArms {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let p = ctx.controller;
+        let w = g.library(p).len().min(6);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        if !top_n(g, p, w).iter().any(|&o| has_subtype(g, o, "Equipment")) {
+            mtg_core::rules::bottom_in_random_order(g, p, w);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: p, stage: w as u16 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        match stage {
+            Self::ATTACH_EQ => {
+                let mut picks: Vec<Pick> =
+                    Self::placed(g, p).into_iter().map(Pick::Object).collect();
+                picks.push(Pick::Decline);
+                picks
+            }
+            Self::ATTACH_TO => {
+                let mut picks: Vec<Pick> =
+                    Self::samurai_of(g, p).into_iter().map(Pick::Object).collect();
+                picks.push(Pick::Decline);
+                picks
+            }
+            w => {
+                let mut picks: Vec<Pick> = top_n(g, p, w as usize)
+                    .into_iter()
+                    .filter(|&o| has_subtype(g, o, "Equipment"))
+                    .map(Pick::Object)
+                    .collect();
+                picks.push(Pick::Decline);
+                picks
+            }
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        match stage {
+            Self::ATTACH_EQ => match pick {
+                Pick::Object(e) => {
+                    g.set_stack_targets(ctx.source, &[Target::Object(e)]);
+                    Resolution::NeedsChoice { player: p, stage: Self::ATTACH_TO }
+                }
+                _ => {
+                    Self::clear_placed(g, p);
+                    Resolution::Done
+                }
+            },
+            Self::ATTACH_TO => {
+                if let Pick::Object(s) = pick {
+                    if let Some(e) = g.stack_targets(ctx.source).first().and_then(|t| t.object())
+                    {
+                        if g.on_battlefield(e) && g.on_battlefield(s) {
+                            g.set_attached_to(e, s);
+                        }
+                    }
+                }
+                Self::clear_placed(g, p);
+                Resolution::Done
+            }
+            w => {
+                let w = w as usize;
+                match pick {
+                    Pick::Object(e) => {
+                        g.move_to_zone(
+                            e,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p),
+                        );
+                        g.add_flag(e, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                        let m = g.objects.turn_marks[e.idx()];
+                        g.set_turn_marks(e, m | MARK_PLACED);
+                        mtg_core::rules::on_permanent_entered(g, e);
+                        let left = w - 1;
+                        let more = left > 0
+                            && top_n(g, p, left).iter().any(|&o| has_subtype(g, o, "Equipment"));
+                        if more {
+                            Resolution::NeedsChoice { player: p, stage: left as u16 }
+                        } else {
+                            GilgameshMasterAtArms::finish_picks(g, p, left)
+                        }
+                    }
+                    _ => GilgameshMasterAtArms::finish_picks(g, p, w),
+                }
+            }
+        }
+    }
+}
+
+/// The turn-mark bit Gilgamesh uses to remember what he just put onto the
+/// battlefield across his attach stages. Cleared when the resolution ends,
+/// and by the turn boundary like every turn mark.
+const MARK_PLACED: u8 = 1 << 4;
+
+/// The Regalia: attacking reveals down to a land and ramps it in tapped.
+struct TheRegalia;
+
+impl CardBehavior for TheRegalia {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks {
+            return;
+        }
+        let p = ctx.controller;
+        let lib = g.library(p);
+        // Reveal from the top until a land: position of the first land,
+        // counting from the top.
+        let land_at = lib.iter().rev().position(|&o| g.card(o).types.has(TypeSet::LAND));
+        match land_at {
+            Some(k) => {
+                let land = top_n(g, p, k + 1)[k];
+                g.move_to_zone(land, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+                g.add_flag(land, mtg_core::state::ObjFlags::TAPPED);
+                g.add_flag(land, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                mtg_core::rules::bottom_in_random_order(g, p, k);
+                mtg_core::rules::on_permanent_entered(g, land);
+            }
+            None => {
+                // Everything was revealed and nothing hit: it all goes under.
+                let n = g.library(p).len();
+                mtg_core::rules::bottom_in_random_order(g, p, n);
+            }
+        }
+    }
+}
+
+/// Commune with Beavers: dig three for something a beaver would respect;
+/// the rest go under in an order you choose (stage 10 + k = "k left to
+/// order").
+struct CommuneWithBeavers;
+
+impl CommuneWithBeavers {
+    const ORDER_BASE: u16 = 10;
+
+    fn qualifies(g: &Game, o: ObjId) -> bool {
+        let ty = g.card(o).types;
+        ty.has(TypeSet::ARTIFACT) || ty.has(TypeSet::CREATURE) || ty.has(TypeSet::LAND)
+    }
+    fn bottom_stage(g: &mut Game, p: PlayerId, left: usize) -> Resolution {
+        match left {
+            0 => Resolution::Done,
+            1 => {
+                let card = top_n(g, p, 1)[0];
+                g.move_to_zone_bottom(card, mtg_core::ids::ZoneKey::new(ZoneKind::Library, p));
+                Resolution::Done
+            }
+            k => Resolution::NeedsChoice {
+                player: p,
+                stage: Self::ORDER_BASE + k as u16,
+            },
+        }
+    }
+}
+
+impl CardBehavior for CommuneWithBeavers {
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let p = ctx.controller;
+        let w = g.library(p).len().min(3);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        if !top_n(g, p, w).iter().any(|&o| Self::qualifies(g, o)) {
+            return Self::bottom_stage(g, p, w);
+        }
+        Resolution::NeedsChoice { player: p, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        if stage >= Self::ORDER_BASE {
+            let k = (stage - Self::ORDER_BASE) as usize;
+            // "Put this one on the bottom next."
+            return top_n(g, p, k).into_iter().map(Pick::Object).collect();
+        }
+        let w = g.library(p).len().min(3);
+        let mut picks: Vec<Pick> = top_n(g, p, w)
+            .into_iter()
+            .filter(|&o| Self::qualifies(g, o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if stage >= Self::ORDER_BASE {
+            let k = (stage - Self::ORDER_BASE) as usize;
+            if let Pick::Object(o) = pick {
+                g.move_to_zone_bottom(o, mtg_core::ids::ZoneKey::new(ZoneKind::Library, p));
+            }
+            return Self::bottom_stage(g, p, k.saturating_sub(1));
+        }
+        let mut w = g.library(p).len().min(3);
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+            w -= 1;
+        }
+        Self::bottom_stage(g, p, w)
+    }
+}
+
+/// Memories Returning: reveal five, and the players alternate assigning
+/// them — three to your hand, two to your bottom, opponent picking which.
+/// Stage encoding: (window << 3) | step, steps 0/2 yours, 1/3 theirs.
+struct MemoriesReturning;
+
+impl MemoriesReturning {
+    fn window(stage: u16) -> usize {
+        (stage >> 3) as usize
+    }
+    fn step(stage: u16) -> u16 {
+        stage & 7
+    }
+    fn stage(window: usize, step: u16) -> u16 {
+        ((window as u16) << 3) | step
+    }
+    fn chooser(p: PlayerId, step: u16) -> PlayerId {
+        if step % 2 == 0 {
+            p
+        } else {
+            p.opponent()
+        }
+    }
+}
+
+impl CardBehavior for MemoriesReturning {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{7}{U}{U}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let p = ctx.controller;
+        let w = g.library(p).len().min(5);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: p, stage: Self::stage(w, 0) }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        top_n(g, p, Self::window(stage)).into_iter().map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let w = Self::window(stage);
+        let step = Self::step(stage);
+        if let Pick::Object(o) = pick {
+            if step % 2 == 0 {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+            } else {
+                g.move_to_zone_bottom(o, mtg_core::ids::ZoneKey::new(ZoneKind::Library, p));
+            }
+        }
+        let left = w - 1;
+        if step >= 3 || left == 0 {
+            // "Put the other into your hand" — whatever remains of the
+            // reveal is yours (do as much as possible with a short library).
+            for o in top_n(g, p, left) {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+            }
+            return Resolution::Done;
+        }
+        let next = step + 1;
+        Resolution::NeedsChoice {
+            player: Self::chooser(p, next),
+            stage: Self::stage(left, next),
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -7879,8 +8411,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 fronts + 27 transform backs + 5 basics + 9 token cards.
-        assert_eq!(c.total, 348);
+        // 307 fronts + 27 transform backs + 5 basics + 10 token cards.
+        assert_eq!(c.total, 349);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -9296,7 +9828,7 @@ mod tests {
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
         // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Gilgamesh, Master-at-Arms", 4)]).unwrap_err();
+        let err = crate::build_deck(&set.db, &[("Gogo, Master of Mimicry", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -11343,6 +11875,11 @@ mod tests {
             if !mtg_core::rules::advance_to_decision(g, &c) {
                 return;
             }
+            // The suspension can appear *inside* that advance call; stop
+            // before the fallback below eats the first pick.
+            if mtg_core::rules::pending_choice(g).is_some() {
+                return;
+            }
             let actions = legal_actions(g, &c);
             let choice = actions
                 .iter()
@@ -12046,6 +12583,293 @@ mod tests {
         assert_eq!(ra, rb, "same state, same flip");
         assert_eq!(a.hash, b.hash, "and the states stay in lockstep");
         a.assert_hash_consistent();
+    }
+
+    /// Apply the MakeChoice action picking a specific object.
+    fn choose(g: &mut Game, o: ObjId) {
+        let c = ConstraintSet::new();
+        let actions = legal_actions(g, &c);
+        let a = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(x), .. } if *x == o))
+            .unwrap_or_else(|| {
+                panic!(
+                    "picking {o:?} not offered; step={:?} pending={:?} offered={actions:?}",
+                    g.step,
+                    mtg_core::rules::pending_choice(g)
+                )
+            })
+            .clone();
+        apply_action(g, &a);
+    }
+
+    fn lib_card(g: &mut Game, set: &crate::CardSet, name: &str, p: PlayerId) -> ObjId {
+        let id = set.db.find_by_name(name).unwrap_or_else(|| panic!("no card {name}"));
+        g.create_object(id, p, ZoneKey::new(ZoneKind::Library, p), false)
+    }
+
+    #[test]
+    fn ashe_digs_five_for_an_artifact() {
+        let set = fin();
+        let mut g = game(&set);
+        let ashe = put(&mut g, &set, "Ashe, Princess of Dalmasca", PlayerId::P0);
+        for _ in 0..3 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let fist = lib_card(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        lib_card(&mut g, &set, "Forest", PlayerId::P0); // top
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![ashe]));
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, fist);
+        resolve_stack(&mut g);
+
+        assert!(g.hand(PlayerId::P0).contains(&fist), "the artifact is revealed to hand");
+        assert_eq!(g.library(PlayerId::P0).len(), 4, "the other four went under");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ignis_ramps_a_land_and_cooks_food() {
+        let set = fin();
+        let mut g = game(&set);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let forest = lib_card(&mut g, &set, "Forest", PlayerId::P0); // top
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let id = set.db.find_by_name("Ignis Scientia").unwrap();
+        let ignis = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            false,
+        );
+        g.add_flag(ignis, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(&mut g, ignis);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, forest);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(forest), "the land is put onto the battlefield");
+        assert!(g.has_flag(forest, mtg_core::state::ObjFlags::TAPPED), "tapped");
+        assert_eq!(g.library(PlayerId::P0).len(), 2, "the toads went under");
+
+        // The kitchen: exile a creature card from a graveyard, cook a Food.
+        g.clear_flag(ignis, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let dead = set.db.find_by_name("Gigantoad").unwrap();
+        let corpse =
+            g.create_object(dead, PlayerId::P1, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1), false);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cook = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == ignis && targets.as_slice() == [Target::Object(corpse)]))
+            .expect("the recipe is offered")
+            .clone();
+        apply_action(&mut g, &cook);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(corpse), ZoneKind::Exile, "the ingredient is exiled");
+        let foods = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Food");
+        assert_eq!(foods, 1, "a creature ingredient makes a Food");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn food_token_feeds_its_controller() {
+        let set = fin();
+        let mut g = game(&set);
+        let food = put(&mut g, &set, "Food", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let eat = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == food))
+            .expect("eating is offered")
+            .clone();
+        apply_action(&mut g, &eat);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(food), "the Food is eaten");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 23, "and it was nourishing");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn gilgamesh_arms_himself_from_the_top_six() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let f1 = lib_card(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        let f2 = lib_card(&mut g, &set, "Monk's Fist", PlayerId::P0); // top
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let id = set.db.find_by_name("Gilgamesh, Master-at-Arms").unwrap();
+        let gil = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            false,
+        );
+        g.add_flag(gil, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(&mut g, gil);
+
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, f2); // put the first Equipment
+        choose(&mut g, f1); // and the second
+        // No Equipment left in the window: the leftovers go under and the
+        // reflexive attach opens — Gilgamesh is himself the Samurai. The two
+        // placed Fists are interchangeable, so the pick collapses to one
+        // class representative (the first in battlefield order).
+        choose(&mut g, f2); // attach the representative...
+        choose(&mut g, gil); // ...to Gilgamesh
+        // Job select now has its say: each Fist's own ETB was queued when it
+        // hit the battlefield, and resolves *after* Gilgamesh's trigger —
+        // creating a Hero and re-attaching the Fist to it (CR 603.3).
+        resolve_stack(&mut g);
+
+        assert!(g.on_battlefield(f1) && g.on_battlefield(f2), "both Equipment deployed");
+        let heroes: Vec<_> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).name == "Hero")
+            .collect();
+        assert_eq!(heroes.len(), 2, "each Fist's Job select made a Hero");
+        assert!(
+            heroes.contains(&g.objects.attached_to[f1.idx()])
+                && heroes.contains(&g.objects.attached_to[f2.idx()]),
+            "the later Job-select ETBs re-attach both Fists onto their Heroes"
+        );
+        assert_eq!(g.library(PlayerId::P0).len(), 4, "the rest went under");
+        assert_eq!(g.objects.turn_marks[f1.idx()] & (1 << 4), 0, "scratch marks cleared");
+        assert_eq!(g.objects.turn_marks[f2.idx()] & (1 << 4), 0, "scratch marks cleared");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn regalia_reveals_down_to_a_land() {
+        let set = fin();
+        let mut g = game(&set);
+        let regalia = put(&mut g, &set, "The Regalia", PlayerId::P0);
+        g.add_flag(regalia, mtg_core::state::ObjFlags::ANIMATED); // crewed earlier
+        let deep = lib_card(&mut g, &set, "Forest", PlayerId::P0); // below the land: never revealed
+        let land = lib_card(&mut g, &set, "Island", PlayerId::P0);
+        let t1 = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let t2 = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0); // top
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![regalia]));
+        resolve_stack(&mut g);
+
+        assert!(g.on_battlefield(land), "first land revealed is ramped in");
+        assert!(g.has_flag(land, mtg_core::state::ObjFlags::TAPPED));
+        let lib = g.library(PlayerId::P0).to_vec();
+        assert_eq!(lib.len(), 3, "two toads under, the deep Forest untouched");
+        assert_eq!(*lib.last().unwrap(), deep, "unrevealed cards stay on top");
+        assert!(lib.contains(&t1) && lib.contains(&t2));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn commune_with_beavers_digs_and_orders_the_rest() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        let toad = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let isl = lib_card(&mut g, &set, "Island", PlayerId::P0);
+        let mtn = lib_card(&mut g, &set, "Mountain", PlayerId::P0); // top
+        let id = set.db.find_by_name("Commune with Beavers").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, toad); // reveal the creature to hand
+        choose(&mut g, isl); // bottom the Island first...
+        resolve_stack(&mut g); // ...and the Mountain is forced under after it
+
+        assert!(g.hand(PlayerId::P0).contains(&toad));
+        let lib = g.library(PlayerId::P0).to_vec();
+        // Sequential bottoming: each card goes *under* the previous one, so
+        // the forced last card ends up bottom-most.
+        assert_eq!(lib[0], mtn, "bottomed last: bottom-most");
+        assert_eq!(lib[1], isl, "bottomed first sits above it");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn memories_returning_lets_the_opponent_meddle() {
+        let set = fin();
+        let mut g = game(&set);
+        for name in ["Forest", "Island"] {
+            put(&mut g, &set, name, PlayerId::P0);
+            put(&mut g, &set, name, PlayerId::P0);
+        }
+        let c1 = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let c2 = lib_card(&mut g, &set, "Island", PlayerId::P0);
+        let c3 = lib_card(&mut g, &set, "Mountain", PlayerId::P0);
+        let c4 = lib_card(&mut g, &set, "Plains", PlayerId::P0);
+        let c5 = lib_card(&mut g, &set, "Swamp", PlayerId::P0); // top
+        let id = set.db.find_by_name("Memories Returning").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+
+        // You, them, you, them — the machinery hands the pick to the right
+        // player at each step.
+        assert_eq!(mtg_core::rules::pending_choice(&g).unwrap().1, PlayerId::P0);
+        choose(&mut g, c5); // yours, to hand
+        assert_eq!(mtg_core::rules::pending_choice(&g).unwrap().1, PlayerId::P1);
+        choose(&mut g, c1); // theirs, to the bottom
+        assert_eq!(mtg_core::rules::pending_choice(&g).unwrap().1, PlayerId::P0);
+        choose(&mut g, c4); // yours, to hand
+        assert_eq!(mtg_core::rules::pending_choice(&g).unwrap().1, PlayerId::P1);
+        choose(&mut g, c2); // theirs, to the bottom
+        resolve_stack(&mut g); // the last one is yours automatically
+
+        let hand = g.hand(PlayerId::P0).to_vec();
+        assert!(hand.contains(&c5) && hand.contains(&c4) && hand.contains(&c3), "three to hand");
+        let lib = g.library(PlayerId::P0).to_vec();
+        // Each bottomed card goes under the previous one.
+        assert_eq!(lib, vec![c2, c1], "the opponent's discards sit on the bottom");
+        g.assert_hash_consistent();
     }
 }
 
