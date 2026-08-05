@@ -995,6 +995,26 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ultros, Obnoxious Octopus",
         make: || Box::new(Ultros),
     },
+    // "Choose one — • Take the Elevator — Create three 1/1 colorless Hero
+    // creature tokens. • Take 59 Flights of Stairs — Tap up to three target
+    // creatures. Put a stun counter on one of them."
+    NamedBehavior {
+        name: "Aerith Rescue Mission",
+        make: || Box::new(AerithRescueMission),
+    },
+    // "Choose one — • Creatures you control get +3/+3 until end of turn. •
+    // Return up to two target permanent cards from your graveyard to your
+    // hand."
+    NamedBehavior {
+        name: "Rydia's Return",
+        make: || Box::new(RydiasReturn),
+    },
+    // "Return up to two target creature cards from your graveyard to your
+    // hand."
+    NamedBehavior {
+        name: "Fight On!",
+        make: || Box::new(FightOn),
+    },
     // "When this Vehicle enters, create a 1/1 colorless Hero creature token. /
     // Crew 1"
     NamedBehavior {
@@ -2395,6 +2415,134 @@ impl CardBehavior for Cid {
         }
         let n = Self::artificer_count(g, p);
         (n, n)
+    }
+}
+
+/// Aerith Rescue Mission: modal — three Heroes, or tap up to three targets
+/// and stun one of them (the "which one" is its controller's pick at
+/// resolution).
+struct AerithRescueMission;
+
+impl CardBehavior for AerithRescueMission {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 1 {
+            vec![TargetRequirement::new(TargetKind::Creature).optional(); 3]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Take the Elevator", "Take 59 Flights of Stairs"]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if g.spell_mode(ctx.source) == 0 {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Hero", count: 3, who: Scope::You },
+            );
+            return Resolution::Done;
+        }
+        let chosen: Vec<ObjId> = ctx
+            .targets
+            .iter()
+            .filter_map(|t| t.object())
+            .filter(|&o| g.on_battlefield(o))
+            .collect();
+        for &o in &chosen {
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+        }
+        match chosen.len() {
+            0 => Resolution::Done,
+            1 => {
+                g.add_stun_counters(chosen[0], 1);
+                Resolution::Done
+            }
+            _ => Resolution::NeedsChoice { player: ctx.controller, stage: 0 },
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        g.stack_targets(source)
+            .iter()
+            .filter_map(|t| t.object())
+            .filter(|&o| g.on_battlefield(o))
+            .map(Pick::Object)
+            .collect()
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                g.add_stun_counters(o, 1);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Rydia's Return: team pump, or dig up to two permanent cards back to hand.
+struct RydiasReturn;
+
+impl CardBehavior for RydiasReturn {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 1 {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(); 2]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["team +3/+3", "return permanents"]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, _idx: usize, t: Target) -> bool {
+        t.object().map_or(true, |o| g.card(o).types.is_permanent())
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if g.spell_mode(ctx.source) == 0 {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::PumpUntilEndOfTurn { power: 3, toughness: 3, what: Scope::CreaturesYouControl },
+            );
+            return;
+        }
+        for t in &ctx.targets {
+            if let Some(o) = t.object() {
+                // Still where the target was legal: a card that left the
+                // graveyard in response is an illegal target (CR 608.2b).
+                if g.zone_of(o) == mtg_core::ids::ZoneKind::Graveyard {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+                }
+            }
+        }
+    }
+}
+
+/// Fight On!: up to two creature cards back from the graveyard.
+struct FightOn;
+
+impl CardBehavior for FightOn {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(); 2]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, _idx: usize, t: Target) -> bool {
+        t.object().map_or(true, |o| is_creature_card(g, o))
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        for t in &ctx.targets {
+            if let Some(o) = t.object() {
+                if g.zone_of(o) == mtg_core::ids::ZoneKind::Graveyard {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+                }
+            }
+        }
     }
 }
 
@@ -6689,6 +6837,90 @@ mod tests {
         let r = b.resolve_trigger_staged(&mut g, TriggerKind::EndStep, quest, &ctx);
         assert!(matches!(r, Resolution::Done));
         assert_eq!(g.card(quest).name, "Magicked Card");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn aerith_taps_three_and_stuns_a_chosen_one() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..4 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let a = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let b = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let c_ = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1);
+        let id = set.db.find_by_name("Aerith Rescue Mission").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a2| matches!(a2, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell
+                    && targets.iter().filter(|t| t.object().is_some()).count() == 3))
+            .expect("all three targets fillable")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        for o in [a, b, c_] {
+            assert!(g.has_flag(o, mtg_core::state::ObjFlags::TAPPED), "all three tapped");
+        }
+        // The stun recipient is a real pick among the three.
+        let picks = legal_actions(&g, &c);
+        assert!(picks.iter().all(|p| matches!(p, Action::MakeChoice { .. })));
+        let pick = picks
+            .iter()
+            .find(|p| matches!(p, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == b))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &pick);
+        assert_eq!(g.objects.stun_counters[b.idx()], 1);
+        assert_eq!(g.objects.stun_counters[a.idx()], 0);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn fight_on_returns_up_to_two_creature_cards() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let c1 = g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let c2 = g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        // A non-creature card that must never be offered.
+        let crash_id = set.db.find_by_name("Airship Crash").unwrap();
+        let junk = g.create_object(crash_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let id = set.db.find_by_name("Fight On!").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.contains(&Target::Object(junk)))),
+            "the instant in the graveyard is not a creature card"
+        );
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell
+                    && targets.iter().filter(|t| t.object().is_some()).count() == 2))
+            .expect("both creature cards at once")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.zone_of(c1), ZoneKind::Hand);
+        assert_eq!(g.zone_of(c2), ZoneKind::Hand);
         g.assert_hash_consistent();
     }
 

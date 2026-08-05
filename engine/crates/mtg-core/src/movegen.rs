@@ -104,6 +104,7 @@ pub struct ClassKey {
     x_value: u16,
     target0: u32,
     target1: u32,
+    target2: u32,
 }
 
 pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
@@ -124,6 +125,7 @@ pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
         x_value: g.objects.x_value[i],
         target0: g.objects.target0[i],
         target1: g.objects.target1[i],
+        target2: g.objects.target2[i],
     }
 }
 
@@ -325,6 +327,24 @@ fn target_combinations_filtered(
             for o in &opts {
                 if next.len() >= cap {
                     break;
+                }
+                // The same object cannot fill two target slots of one spell
+                // or ability (CR 601.4d).
+                if matches!(o, Target::Object(_)) && c.contains(o) {
+                    continue;
+                }
+                // Canonicalize "up to N" batteries of identical requirements:
+                // filling a later slot while an identical earlier slot was
+                // declined is the same choice re-spelled, so only the
+                // left-packed form is generated.
+                if !matches!(o, Target::None) {
+                    let earlier_identical_declined = c
+                        .iter()
+                        .enumerate()
+                        .any(|(i, t)| *t == Target::None && reqs[i] == *req);
+                    if earlier_identical_declined {
+                        continue;
+                    }
                 }
                 let mut v = c.clone();
                 v.push(*o);

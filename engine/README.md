@@ -88,7 +88,7 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 334 faces imported, 144 verified (41.6%).**
+**Final Fantasy (FIN) status: all 334 faces imported, 146 verified (42.2%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
 included. Data-only cards verify at import; 90+ cards carry hand-confirmed
@@ -122,10 +122,13 @@ abilities on one event (instance-encoded, with the intervening "if" checked
 as the trigger would fire, CR 603.4), and costed mana abilities resolve
 without the stack (CR 605.3). Vehicles crew through the stack
 (CR 702.121) into an until-end-of-turn animation the whole engine sees
-through one derived `is_creature`. The remaining ~200 cards import
-unverified and `build_deck` refuses them — what is left genuinely needs
-machinery that does not exist yet: copy effects, a third target slot,
-play-from-library, extra combat phases, adventures, and meld. Coverage grows card by card, and only
+through one derived `is_creature`. Spells carry up to three targets,
+the same object never fills two slots of one spell (CR 601.4d), and
+batteries of identical "up to N" targets generate only their canonical
+left-packed forms. The remaining ~200 cards import unverified and
+`build_deck` refuses them — what is left genuinely needs machinery that
+does not exist yet: copy effects, play-from-library/exile, cost-reduction
+statics, extra combat phases, adventures, and meld. Coverage grows card by card, and only
 through the verified gate.
 
 ## Measured results

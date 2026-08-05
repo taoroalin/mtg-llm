@@ -20,8 +20,6 @@
 //!   competing effects and no dependency resolution. Type-changing,
 //!   ability-removing, and copy effects would need it.
 //! - **Replacement effects** (CR 614). Nothing intercepts events.
-//! - **Two target slots per spell.** Enough for everything so far; a third is a
-//!   one-line change to the arena.
 //! - **Mulligans** (CR 103.4). Games start from a dealt opening hand.
 //! - **The legend rule's choice** (CR 704.5j). When a player's duplicate legends
 //!   are interchangeable the rule is exact, since no choice exists. When they

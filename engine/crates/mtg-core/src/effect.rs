@@ -134,7 +134,7 @@ pub enum TargetKind {
 
 /// One target requirement on a spell or ability. Multi-target spells list
 /// several; `optional` covers "up to one target".
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetRequirement {
     pub kind: TargetKind,
     pub optional: bool,

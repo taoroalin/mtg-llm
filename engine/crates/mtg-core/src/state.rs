@@ -96,6 +96,7 @@ pub enum ObjField {
     Choice,
     StunCounters,
     CounterKeywords,
+    Target2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -261,6 +262,9 @@ pub struct Objects {
     /// one-line change if a card needs it.
     pub target0: Vec<u32>,
     pub target1: Vec<u32>,
+    /// Third target slot ("tap up to three target creatures"). Hashed in its
+    /// own lazily-paid word since almost nothing uses it.
+    pub target2: Vec<u32>,
     /// For ability objects: which trigger produced this, and the permanent it
     /// came from.
     pub ability_kind: Vec<u8>,
@@ -370,6 +374,9 @@ impl Objects {
         if f != 0 {
             // Counters are rare; most objects pay nothing for this word.
             h ^= mix64(f ^ 0x7C3A_9D42_E1B5_66F7);
+        }
+        if self.target2[i] != TARGET_NONE {
+            h ^= mix64((self.target2[i] as u64) ^ 0x3B57_E6C1_09AD_82F5);
         }
         h
     }
@@ -501,6 +508,7 @@ impl Game {
                     ObjField::CombatOrder => self.objects.combat_order[i] = old as u8,
                     ObjField::StunCounters => self.objects.stun_counters[i] = old as u8,
                     ObjField::CounterKeywords => self.objects.counter_keywords[i] = old,
+                    ObjField::Target2 => self.objects.target2[i] = old,
                 }
             }
             TrailOp::Player { field, player, old } => {
@@ -573,6 +581,7 @@ impl Game {
                 self.objects.combat_order.truncate(n);
                 self.objects.stun_counters.truncate(n);
                 self.objects.counter_keywords.truncate(n);
+                self.objects.target2.truncate(n);
             }
         }
     }
@@ -609,6 +618,7 @@ impl Game {
             ObjField::CombatOrder => self.objects.combat_order[i] as u32,
             ObjField::StunCounters => self.objects.stun_counters[i] as u32,
             ObjField::CounterKeywords => self.objects.counter_keywords[i],
+            ObjField::Target2 => self.objects.target2[i],
         };
         if old == new {
             return; // No-op writes must not grow the trail or perturb the hash.
@@ -643,6 +653,7 @@ impl Game {
             ObjField::CombatOrder => o.combat_order[i] = new as u8,
             ObjField::StunCounters => o.stun_counters[i] = new as u8,
             ObjField::CounterKeywords => o.counter_keywords[i] = new,
+            ObjField::Target2 => o.target2[i] = new,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
     }
@@ -937,6 +948,7 @@ impl Game {
         o.combat_order.push(0);
         o.stun_counters.push(0);
         o.counter_keywords.push(0);
+        o.target2.push(TARGET_NONE);
         self.trail.ops.push(TrailOp::ObjCreate);
 
         self.zones[slot].push(id);
@@ -1158,8 +1170,10 @@ impl Game {
     pub fn set_stack_targets(&mut self, obj: ObjId, targets: &[crate::effect::Target]) {
         let t0 = targets.first().copied().unwrap_or(crate::effect::Target::None);
         let t1 = targets.get(1).copied().unwrap_or(crate::effect::Target::None);
+        let t2 = targets.get(2).copied().unwrap_or(crate::effect::Target::None);
         self.set_obj(obj, ObjField::Target0, pack_target(t0));
         self.set_obj(obj, ObjField::Target1, pack_target(t1));
+        self.set_obj(obj, ObjField::Target2, pack_target(t2));
     }
 
     /// The mode a modal spell was cast with (CR 601.2b, 700.2).
@@ -1175,11 +1189,17 @@ impl Game {
     /// Read back the targets of a stack object.
     pub fn stack_targets(&self, obj: ObjId) -> Vec<crate::effect::Target> {
         let mut v = Vec::new();
-        for raw in [self.objects.target0[obj.idx()], self.objects.target1[obj.idx()]] {
-            if raw == TARGET_NONE {
-                break;
-            }
+        for raw in [
+            self.objects.target0[obj.idx()],
+            self.objects.target1[obj.idx()],
+            self.objects.target2[obj.idx()],
+        ] {
+            // No break on a NONE hole: "up to three targets" may decline the
+            // second slot but fill the third.
             v.push(unpack_target(raw));
+        }
+        while v.last() == Some(&crate::effect::Target::None) {
+            v.pop();
         }
         v
     }
@@ -1301,7 +1321,8 @@ impl Game {
              &self.objects.target0, &self.objects.target1,
              &self.objects.ability_kind, &self.objects.ability_source,
              &self.objects.x_value, &self.objects.combat_order,
-             &self.objects.stun_counters, &self.objects.counter_keywords),
+             (&self.objects.stun_counters, &self.objects.counter_keywords,
+              &self.objects.target2)),
             self.zones,
             self.players.iter().map(|p| (p.life, p.pool, p.lands_played, p.lost)).collect::<Vec<_>>(),
             self.turn,
