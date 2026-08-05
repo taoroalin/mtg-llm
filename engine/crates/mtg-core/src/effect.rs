@@ -474,7 +474,14 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                     // would hash apart on how a dead spell was once cast.
                     g.set_ability_kind(o, 0);
                     g.set_x_value(o, 0);
-                    g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                    // A flashbacked spell leaving the stack goes to exile
+                    // instead, countered or not (CR 702.34a).
+                    let zone = if g.has_flag(o, ObjFlags::FLASHBACK) {
+                        ZoneKind::Exile
+                    } else {
+                        ZoneKind::Graveyard
+                    };
+                    g.move_to_zone(o, crate::ids::ZoneKey::new(zone, owner));
                 }
             }
         }
@@ -640,6 +647,12 @@ pub trait CardBehavior: Send + Sync {
     /// Empty means modes render by number.
     fn mode_labels(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Flashback (CR 702.34): the alternative cost to cast this card from
+    /// its owner's graveyard. `None` means no flashback.
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<crate::mana::ManaCost> {
+        None
     }
 
     /// Whether the printed cost contains `{X}` (CR 107.3). Move generation

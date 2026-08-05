@@ -655,6 +655,70 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         }
     }
 
+    // Flashback (CR 702.34): cards castable from the graveyard for their
+    // flashback cost. The same modal/extra-cost enumeration as hand casts;
+    // the flashback cost replaces every mode's cost.
+    if g.profile.has_custom_behavior {
+        let yard: Vec<ObjId> = g.zone(ZoneKind::Graveyard, p).to_vec();
+        for (_, group) in group_by_class(g, &yard) {
+            let o = group[0];
+            let card = g.card(o);
+            let Some(b) = g.behaviors.get(card.behavior) else { continue };
+            let Some(fb) = b.flashback_cost(g, o) else { continue };
+            let instant_speed = card.types.has(TypeSet::INSTANT);
+            if !instant_speed && !sorcery_speed {
+                continue;
+            }
+            if !b.castable(g, o) {
+                continue;
+            }
+            if !c.allows_cast(g, o) {
+                c.note_pruned(1);
+                continue;
+            }
+            let cost = rules::effective_cast_cost(g, p, o, fb);
+            if !ManaSolver::can_pay(&options, &cost, &pool) {
+                continue;
+            }
+            let n_modes = b.modes(g, o).max(1);
+            for mode in 0..n_modes {
+                let cost_choices: Vec<Option<ObjId>> = match b.extra_cost_candidates(g, o, mode) {
+                    None => vec![None],
+                    Some(cands) => {
+                        if cands.is_empty() {
+                            continue;
+                        }
+                        group_by_class(g, &cands)
+                            .into_iter()
+                            .map(|(_, members)| Some(members[0]))
+                            .collect()
+                    }
+                };
+                let reqs = if b.modes(g, o) > 0 { b.mode_targets(g, o, mode) } else { b.targets(g, o) };
+                let combos = target_combinations_filtered(g, &reqs, p, c.max_target_combos, |g2, idx, t| {
+                    b.mode_target_legal(g2, o, mode, idx, t)
+                });
+                if combos.is_empty() {
+                    continue;
+                }
+                for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
+                    for cost_object in &cost_choices {
+                        for targets in &combos {
+                            out.push(Action::CastSpell {
+                                card: o,
+                                payment: payment.clone(),
+                                targets: targets.clone(),
+                                mode,
+                                x: 0,
+                                cost_object: *cost_object,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     gen_hand_activated(g, c, p, &options, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
@@ -1173,12 +1237,22 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             let mut pool = g.players[p.idx()].pool;
             pay_taps(g, payment, &mut pool);
             // A modal spell pays its mode's total cost, not the printed one;
-            // an X spell adds the chosen X as generic mana (CR 107.3).
+            // an X spell adds the chosen X as generic mana (CR 107.3); a
+            // flashback cast (recognizable by where the card is) pays the
+            // flashback cost instead of any of that.
             let registry = g.behaviors.clone();
-            let mut cost = registry
-                .get(g.card(*card).behavior)
-                .and_then(|b| b.mode_cost(g, *card, *mode))
-                .unwrap_or(g.card(*card).mana_cost);
+            let from_graveyard = g.zone_of(*card) == ZoneKind::Graveyard;
+            let mut cost = if from_graveyard {
+                registry
+                    .get(g.card(*card).behavior)
+                    .and_then(|b| b.flashback_cost(g, *card))
+                    .expect("a graveyard cast without a flashback cost")
+            } else {
+                registry
+                    .get(g.card(*card).behavior)
+                    .and_then(|b| b.mode_cost(g, *card, *mode))
+                    .unwrap_or(g.card(*card).mana_cost)
+            };
             cost.generic = cost.generic.saturating_add(*x);
             let cost = rules::effective_cast_cost(g, p, *card, cost);
             let paid = pool.try_spend(&cost);
@@ -1197,9 +1271,14 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);
             // The chosen mode and X live on the stack object; resolution reads
-            // them back and finishing clears them.
+            // them back and finishing clears them. A flashback cast is marked
+            // so it leaves the stack to exile (CR 702.34a) and so "if this
+            // spell was cast from a graveyard" riders can see it.
             g.set_ability_kind(*card, *mode);
             g.set_x_value(*card, *x as u16);
+            if from_graveyard {
+                g.add_flag(*card, ObjFlags::FLASHBACK);
+            }
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }

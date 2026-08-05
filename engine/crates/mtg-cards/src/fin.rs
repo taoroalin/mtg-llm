@@ -43,7 +43,7 @@ use mtg_core::effect::{
     ResolveCtx, Scope, ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement,
     TriggerKind,
 };
-use mtg_core::ids::{ObjId, PlayerId};
+use mtg_core::ids::{ObjId, PlayerId, ZoneKind};
 use mtg_core::mana::Color;
 use mtg_core::state::Game;
 use std::sync::Arc;
@@ -144,6 +144,24 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         moogle.subtypes = vec![moogle_subtype];
         moogle.verified = true;
         db.add(moogle);
+
+        // "3/3 blue Robot Warrior artifact creature token" (Retrieve the
+        // Esper).
+        let robot_subtypes = vec![db.intern_subtype("Robot"), db.intern_subtype("Warrior")];
+        let mut robot = mtg_core::card::CardData::creature("Robot", "", 3, 3);
+        robot.types = TypeSet::CREATURE.union(TypeSet::ARTIFACT);
+        robot.colors = mtg_core::mana::ColorSet::of(Color::Blue);
+        robot.subtypes = robot_subtypes;
+        robot.verified = true;
+        db.add(robot);
+
+        // "2/2 black Horror creature token" (The Final Days).
+        let horror_subtype = db.intern_subtype("Horror");
+        let mut horror = mtg_core::card::CardData::creature("Horror", "", 2, 2);
+        horror.colors = mtg_core::mana::ColorSet::of(Color::Black);
+        horror.subtypes = vec![horror_subtype];
+        horror.verified = true;
+        db.add(horror);
 
         attach_behaviors(&mut db, &ids);
     }
@@ -1076,6 +1094,82 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Fire Magic",
         make: || Box::new(FireMagic),
+    },
+    // "Create a 2/2 green Bird ... / Flashback {6}{G}"
+    NamedBehavior {
+        name: "Gysahl Greens",
+        make: || {
+            Box::new(Flashbacked {
+                fb: "{6}{G}",
+                script: SpellScript {
+                    targets: vec![],
+                    effects: vec![Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You }],
+                },
+            })
+        },
+    },
+    // "Attacking creatures get +2/+0 until end of turn. / Flashback {2}{W}{W}"
+    NamedBehavior {
+        name: "Auron's Inspiration",
+        make: || Box::new(AuronsInspiration),
+    },
+    // "As an additional cost ..., discard a card. / Draw two cards. /
+    // Flashback {3}{R}"
+    NamedBehavior {
+        name: "Laughing Mad",
+        make: || Box::new(LaughingMad),
+    },
+    // "Surveil 1, then draw a card. / Flashback {3}{U}"
+    NamedBehavior {
+        name: "Dreams of Laguna",
+        make: || Box::new(DreamsOfLaguna),
+    },
+    // "Look at the top three ...; one to hand, the rest to the graveyard. /
+    // Flashback {6}{B}"
+    NamedBehavior {
+        name: "Resentful Revelation",
+        make: || Box::new(ResentfulRevelation),
+    },
+    // "Create a 3/3 blue Robot Warrior artifact creature token; +2 counters
+    // if cast from a graveyard. / Flashback {5}{U}"
+    NamedBehavior {
+        name: "Retrieve the Esper",
+        make: || Box::new(RetrieveTheEsper),
+    },
+    // "Search for a Mountain, then the landfall Bird. / Flashback {5}{R}"
+    NamedBehavior {
+        name: "Call the Mountain Chocobo",
+        make: || Box::new(CallTheMountainChocobo),
+    },
+    // "Two tapped 2/2 Horrors — or graveyard-many when flashbacked. /
+    // Flashback {4}{B}{B}"
+    NamedBehavior {
+        name: "The Final Days",
+        make: || Box::new(TheFinalDays),
+    },
+    // "Chosen creature burns each other creature; from the grave, remake
+    // your hand. / Flashback {5}{R}{R}"
+    NamedBehavior {
+        name: "Nibelheim Aflame",
+        make: || Box::new(NibelheimAflame),
+    },
+    // "Vehicle to hand — battlefield if cast from a graveyard. / Flashback
+    // {4}{W}{W}{W}"
+    NamedBehavior {
+        name: "From Father to Son",
+        make: || Box::new(FromFatherToSon),
+    },
+    // "Return target instant or sorcery card from your graveyard or exiled
+    // card with flashback you own to your hand. Add {R}. / Flashback {4}{R}"
+    NamedBehavior {
+        name: "Sorceress's Schemes",
+        make: || Box::new(SorceresssSchemes),
+    },
+    // "Shuffle, mill four, deploy the milled creatures hastily, return them
+    // at the next end step. / Flashback {6}{R}{R}"
+    NamedBehavior {
+        name: "Random Encounter",
+        make: || Box::new(RandomEncounter),
     },
     // "Tiered ... • Somersault — +2/+2. • Meteor Strikes — double P/T. •
     // Final Heaven — triple P/T, all until end of turn."
@@ -3373,6 +3467,432 @@ impl CardBehavior for ThunderMagic {
     }
 }
 
+// ---------------------------------------------------------------- flashback
+
+/// A flashback card whose front side is plain script: targets + effects,
+/// castable again from the graveyard for the flashback cost.
+struct Flashbacked {
+    fb: &'static str,
+    script: SpellScript,
+}
+
+impl CardBehavior for Flashbacked {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse(self.fb)
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        self.script.targets.clone()
+    }
+    fn script(&self) -> Option<&SpellScript> {
+        Some(&self.script)
+    }
+}
+
+/// Auron's Inspiration: attackers get +2/+0; flashback {2}{W}{W}.
+struct AuronsInspiration;
+
+impl CardBehavior for AuronsInspiration {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{2}{W}{W}")
+    }
+    fn resolve(&self, g: &mut Game, _ctx: &ResolveCtx) {
+        let attackers: Vec<ObjId> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&o| g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING))
+            .collect();
+        for a in attackers {
+            g.pump_until_eot(a, 2, 0);
+        }
+    }
+}
+
+/// Laughing Mad: "as an additional cost ..., discard a card" — the discard is
+/// chosen and paid at cast time, from hand or from the grave alike.
+struct LaughingMad;
+
+impl CardBehavior for LaughingMad {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{3}{R}")
+    }
+    // A single "mode" so the modal branch's extra-cost machinery applies.
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        1
+    }
+    fn extra_cost_candidates(&self, g: &Game, source: ObjId, _mode: u8) -> Option<Vec<ObjId>> {
+        let p = g.objects.controller[source.idx()];
+        Some(g.hand(p).iter().copied().filter(|&o| o != source).collect())
+    }
+    fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
+        discard(g, obj);
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::DrawCards { count: 2, who: Scope::You });
+    }
+}
+
+/// Dreams of Laguna: surveil 1, then draw; flashback {3}{U}.
+struct DreamsOfLaguna;
+
+impl CardBehavior for DreamsOfLaguna {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{3}{U}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if g.library(ctx.controller).is_empty() {
+            mtg_core::rules::draw_card(g, ctx.controller);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        surveil1_options(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        surveil1_apply(g, ctx.controller, pick);
+        mtg_core::rules::draw_card(g, ctx.controller);
+        Resolution::Done
+    }
+}
+
+/// Resentful Revelation: top three — one to hand, the rest to the graveyard;
+/// flashback {6}{B}.
+struct ResentfulRevelation;
+
+impl ResentfulRevelation {
+    fn top3(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        let lib = g.library(p);
+        lib.iter().rev().take(3).copied().collect()
+    }
+}
+
+impl CardBehavior for ResentfulRevelation {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{6}{B}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if g.library(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        Self::top3(g, g.controller(source)).into_iter().map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let looked = Self::top3(g, ctx.controller);
+        if let Pick::Object(chosen) = pick {
+            for o in looked {
+                let owner = g.objects.owner[o.idx()];
+                let zone = if o == chosen { ZoneKind::Hand } else { ZoneKind::Graveyard };
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(zone, owner));
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Retrieve the Esper: a Robot, beefier from the grave; flashback {5}{U}.
+struct RetrieveTheEsper;
+
+impl CardBehavior for RetrieveTheEsper {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{5}{U}")
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(card) = g.db.find_by_name("Robot") else { return };
+        let t = g.create_object(
+            card,
+            ctx.controller,
+            mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller),
+            true,
+        );
+        g.add_flag(t, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        if g.has_flag(ctx.source, mtg_core::state::ObjFlags::FLASHBACK) {
+            mtg_core::rules::put_plus_counters(g, t, 2);
+        }
+        mtg_core::rules::on_permanent_entered(g, t);
+    }
+}
+
+/// Call the Mountain Chocobo: Mountain tutor plus the landfall Bird;
+/// flashback {5}{R}.
+struct CallTheMountainChocobo;
+
+impl CallTheMountainChocobo {
+    fn bird(g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You });
+    }
+}
+
+impl CardBehavior for CallTheMountainChocobo {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{5}{R}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let any = g
+            .library(ctx.controller)
+            .iter()
+            .any(|&o| has_subtype(g, o, "Mountain"));
+        if !any {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            Self::bird(g, ctx);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| has_subtype(g, o, "Mountain"))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
+        Self::bird(g, ctx);
+        Resolution::Done
+    }
+}
+
+/// The Final Days: two tapped Horrors — or a graveyard's worth of them when
+/// cast via flashback ({4}{B}{B}).
+struct TheFinalDays;
+
+impl CardBehavior for TheFinalDays {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{4}{B}{B}")
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let n = if g.has_flag(ctx.source, mtg_core::state::ObjFlags::FLASHBACK) {
+            g.zone(ZoneKind::Graveyard, ctx.controller)
+                .iter()
+                .filter(|&&o| is_creature_card(g, o))
+                .count()
+        } else {
+            2
+        };
+        let Some(card) = g.db.find_by_name("Horror") else { return };
+        for _ in 0..n {
+            let t = g.create_object(
+                card,
+                ctx.controller,
+                mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller),
+                true,
+            );
+            g.add_flag(t, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            g.add_flag(t, mtg_core::state::ObjFlags::TAPPED);
+            mtg_core::rules::on_permanent_entered(g, t);
+        }
+    }
+}
+
+/// Nibelheim Aflame: your creature torches every other creature; from the
+/// grave, you also burn your hand for four. Flashback {5}{R}{R}.
+struct NibelheimAflame;
+
+impl CardBehavior for NibelheimAflame {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{5}{R}{R}")
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature).yours()]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(torch) = ctx.target(0).object() {
+            if g.on_battlefield(torch) {
+                let (power, _) = mtg_core::rules::derived_pt(g, torch);
+                if power > 0 {
+                    let k = mtg_core::rules::derived_keywords(g, torch);
+                    let others: Vec<ObjId> = g
+                        .battlefield()
+                        .iter()
+                        .copied()
+                        .filter(|&o| o != torch && g.is_creature(o))
+                        .collect();
+                    let mut dealt = 0i32;
+                    for o in others {
+                        g.add_damage(o, power as u16);
+                        dealt += power as i32;
+                        if k.has(Keywords::DEATHTOUCH) {
+                            g.add_flag(o, mtg_core::state::ObjFlags::DEALT_DEATHTOUCH);
+                        }
+                    }
+                    if k.has(Keywords::LIFELINK) && dealt > 0 {
+                        mtg_core::rules::gain_life(g, ctx.controller, dealt);
+                    }
+                }
+            }
+        }
+        if g.has_flag(ctx.source, mtg_core::state::ObjFlags::FLASHBACK) {
+            let hand: Vec<ObjId> = g.hand(ctx.controller).to_vec();
+            for o in hand {
+                discard(g, o);
+            }
+            for _ in 0..4 {
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+        }
+    }
+}
+
+/// From Father to Son: Vehicle tutor to hand — to the battlefield when cast
+/// from the grave. Flashback {4}{W}{W}{W}.
+struct FromFatherToSon;
+
+impl CardBehavior for FromFatherToSon {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{4}{W}{W}{W}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let any = g.library(ctx.controller).iter().any(|&o| has_subtype(g, o, "Vehicle"));
+        if !any {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| has_subtype(g, o, "Vehicle"))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let owner = g.objects.owner[o.idx()];
+            if g.has_flag(ctx.source, mtg_core::state::ObjFlags::FLASHBACK) {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner));
+                g.set_controller(o, ctx.controller);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+            } else {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            }
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
+        Resolution::Done
+    }
+}
+
+/// Sorceress's Schemes: recover an instant/sorcery from your graveyard, or a
+/// flashback-exiled card you own; either way it pays you back a red mana.
+/// Flashback {4}{R}.
+struct SorceresssSchemes;
+
+impl SorceresssSchemes {
+    fn instant_or_sorcery(g: &Game, o: ObjId) -> bool {
+        let ty = g.card(o).types;
+        ty.has(TypeSet::INSTANT) || ty.has(TypeSet::SORCERY)
+    }
+}
+
+impl CardBehavior for SorceresssSchemes {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{4}{R}")
+    }
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 0 {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours()]
+        } else {
+            vec![TargetRequirement::new(TargetKind::CardInExile)]
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["from the graveyard", "from exile"]
+    }
+    fn mode_target_legal(&self, g: &Game, source: ObjId, mode: u8, _idx: usize, t: Target) -> bool {
+        let Some(o) = t.object() else { return true };
+        if !Self::instant_or_sorcery(g, o) {
+            return false;
+        }
+        if mode == 1 {
+            // "exiled card with flashback you own"
+            g.has_flag(o, mtg_core::state::ObjFlags::FLASHBACK)
+                && g.objects.owner[o.idx()] == g.objects.controller[source.idx()]
+        } else {
+            true
+        }
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(o) = ctx.target(0).object() {
+            let expected = if g.spell_mode(ctx.source) == 0 {
+                ZoneKind::Graveyard
+            } else {
+                ZoneKind::Exile
+            };
+            if g.zone_of(o) == expected {
+                let owner = g.objects.owner[o.idx()];
+                // The card in hand is just a card again; the flashback mark
+                // must not follow it (it would split hand classes).
+                g.clear_flag(o, mtg_core::state::ObjFlags::FLASHBACK);
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            }
+        }
+        let mut pool = g.players[ctx.controller.idx()].pool;
+        pool.add(Color::Red, 1);
+        g.set_pool(ctx.controller, pool);
+    }
+}
+
+/// Random Encounter: shuffle, mill four, deploy the milled creatures with
+/// haste, and hand them back at the next end step. Flashback {6}{R}{R}.
+struct RandomEncounter;
+
+impl CardBehavior for RandomEncounter {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{6}{R}{R}")
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let p = ctx.controller;
+        mtg_core::rules::shuffle_library(g, p);
+        // "Milled this way" is whatever actually lands in the graveyard,
+        // which stays correct under mill-replacements.
+        let before: Vec<ObjId> = g.zone(ZoneKind::Graveyard, p).to_vec();
+        mtg_core::rules::mill_cards(g, p, 4);
+        let milled: Vec<ObjId> = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .copied()
+            .filter(|o| !before.contains(o))
+            .collect();
+        for o in milled {
+            if !is_creature_card(g, o) {
+                continue;
+            }
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p));
+            g.set_controller(o, p);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            g.add_flag(o, mtg_core::state::ObjFlags::RETURN_AT_END_STEP);
+            g.grant_keywords_until_eot(o, Keywords::HASTE);
+            let ts = g.next_timestamp();
+            g.set_obj_timestamp(o, ts);
+            mtg_core::rules::on_permanent_entered(g, o);
+        }
+    }
+}
+
 /// Fire Magic: Tiered sweeper — 1, 2, or 3 damage to each creature.
 struct FireMagic;
 
@@ -5177,8 +5697,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 fronts + 27 transform backs + 5 basics + 7 token cards.
-        assert_eq!(c.total, 346);
+        // 307 fronts + 27 transform backs + 5 basics + 9 token cards.
+        assert_eq!(c.total, 348);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -8220,6 +8740,177 @@ mod tests {
             .clone();
         apply_action(&mut g, &pick);
         assert_eq!(g.zone_of(held), ZoneKind::Graveyard, "ripped");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn flashback_casts_from_the_grave_and_exiles_after() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..7 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Gysahl Greens").unwrap();
+        let dead =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == dead))
+            .expect("flashback offered from the graveyard")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        let birds = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Bird")
+            .count();
+        assert_eq!(birds, 1);
+        assert_eq!(g.zone_of(dead), ZoneKind::Exile, "flashback exiles on the way out");
+        assert!(
+            g.has_flag(dead, mtg_core::state::ObjFlags::FLASHBACK),
+            "and the mark stays, for Sorceress's Schemes"
+        );
+
+        // Recovery: Sorceress's Schemes mode two pulls it back to hand.
+        for _ in 0..5 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let ss = set.db.find_by_name("Sorceress's Schemes").unwrap();
+        let spell = g.create_object(ss, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let recover = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(dead)]))
+            .expect("the exiled flashback card is recoverable")
+            .clone();
+        apply_action(&mut g, &recover);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.zone_of(dead), ZoneKind::Hand);
+        assert!(
+            !g.has_flag(dead, mtg_core::state::ObjFlags::FLASHBACK),
+            "back in hand it is just a card"
+        );
+        assert_eq!(
+            g.players[PlayerId::P0.idx()].pool.colored[Color::Red as usize],
+            1,
+            "and it paid back {{R}}"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn laughing_mad_charges_a_discard_either_way() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..4 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..4 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let fodder = g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let id = set.db.find_by_name("Laughing Mad").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, cost_object: Some(co), .. }
+                if *card == spell && *co == fodder))
+            .expect("the additional discard is part of the cast")
+            .clone();
+        apply_action(&mut g, &cast);
+        assert_eq!(g.zone_of(fodder), ZoneKind::Graveyard, "paid on casting");
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "drew two");
+
+        // With an empty hand besides itself, the graveyard cast cannot pay
+        // the additional cost — flashback does not waive it (CR 702.34c).
+        let mut g2 = game(&set);
+        for _ in 0..5 {
+            put(&mut g2, &set, "Mountain", PlayerId::P0);
+        }
+        let dead = g2.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        g2.set_step(mtg_core::ids::Step::PreCombatMain);
+        g2.set_priority(PlayerId::P0);
+        assert!(
+            !legal_actions(&g2, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == dead)),
+            "no card to discard: unpayable"
+        );
+        g2.assert_hash_consistent();
+    }
+
+    #[test]
+    fn random_encounter_troops_report_back_at_end_step() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..6 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        // Library: two creatures + two lands to mill.
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..2 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..3 {
+                g.create_object(m, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let id = set.db.find_by_name("Random Encounter").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        let troops: Vec<ObjId> = g
+            .creatures_of(PlayerId::P0)
+            .filter(|&o| g.has_flag(o, mtg_core::state::ObjFlags::RETURN_AT_END_STEP))
+            .collect();
+        assert!(!troops.is_empty(), "some creatures were milled into service");
+        for &t in &troops {
+            assert!(mtg_core::rules::can_attack(&g, t), "hasty");
+        }
+
+        // Drive to end of turn: they return to hand.
+        for _ in 0..200 {
+            if troops.iter().all(|&t| !g.on_battlefield(t)) || g.turn > 1 {
+                break;
+            }
+            if !mtg_core::rules::advance_to_decision(&mut g, &c) {
+                break;
+            }
+            let actions = legal_actions(&g, &c);
+            let a = actions
+                .iter()
+                .find(|a| matches!(a, Action::PassPriority))
+                .unwrap_or(&actions[0])
+                .clone();
+            apply_action(&mut g, &a);
+            g.commit_frame();
+        }
+        for &t in &troops {
+            assert_eq!(g.zone_of(t), ZoneKind::Hand, "reported back at end step");
+        }
         g.assert_hash_consistent();
     }
 

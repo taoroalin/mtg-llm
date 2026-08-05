@@ -69,6 +69,13 @@ bitflags_lite! {
         /// one-shot trigger (CR 603.7) waiting on this permanent. The next
         /// end step (anyone's) queues a real sacrifice trigger for it.
         const SAC_AT_END_STEP  = 1 << 13;
+        /// Cast via flashback (CR 702.34): leaves the stack to exile instead
+        /// of the graveyard, and keeps the mark there ("exiled card with
+        /// flashback").
+        const FLASHBACK        = 1 << 14;
+        /// "Return those creatures to their owner's hand at the beginning of
+        /// the next end step" — the bounce sibling of SAC_AT_END_STEP.
+        const RETURN_AT_END_STEP = 1 << 15;
     }
 }
 

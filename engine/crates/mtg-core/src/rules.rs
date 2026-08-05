@@ -504,6 +504,10 @@ pub const CREW_KIND: u8 = 99;
 /// end step" trigger (CR 603.7). A real stack object: players can respond.
 pub const DELAYED_SAC_KIND: u8 = 98;
 
+/// `ability_kind` for a delayed "return it to its owner's hand at the
+/// beginning of the next end step" trigger (CR 603.7).
+pub const DELAYED_RETURN_KIND: u8 = 97;
+
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
 fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
     ResolveCtx {
@@ -526,7 +530,13 @@ fn finish_resolution(g: &mut Game, obj: ObjId) {
         // them or identical graveyards hash apart.
         g.set_ability_kind(obj, 0);
         g.set_x_value(obj, 0);
-        ZoneKind::Graveyard
+        if g.has_flag(obj, ObjFlags::FLASHBACK) {
+            // Flashback: exile instead, and the mark stays — "exiled card
+            // with flashback" is targetable state (CR 702.34a).
+            ZoneKind::Exile
+        } else {
+            ZoneKind::Graveyard
+        }
     };
     g.move_to_zone(obj, ZoneKey::new(zone, owner));
     g.set_passes(0);
@@ -583,7 +593,18 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, ability);
 
-    let r = if raw_kind == DELAYED_SAC_KIND {
+    let r = if raw_kind == DELAYED_RETURN_KIND {
+        if g.on_battlefield(source) {
+            g.clear_flag(source, ObjFlags::RETURN_AT_END_STEP);
+            let owner = g.objects.owner[source.idx()];
+            if g.has_flag(source, ObjFlags::TOKEN) {
+                g.move_to_zone(source, ZoneKey::new(ZoneKind::Exile, owner));
+            } else {
+                g.move_to_zone(source, ZoneKey::new(ZoneKind::Hand, owner));
+            }
+        }
+        crate::effect::Resolution::Done
+    } else if raw_kind == DELAYED_SAC_KIND {
         if g.on_battlefield(source) {
             g.clear_flag(source, ObjFlags::SAC_AT_END_STEP);
             move_to_graveyard(g, source);
@@ -1261,20 +1282,25 @@ fn begin_step(g: &mut Game) {
             let objs: Vec<ObjId> = g.battlefield().to_vec();
             for o in objs {
                 queue_trigger(g, o, TriggerKind::EndStep, None);
-                // Delayed sacrifices fire at the *next* end step, whoever's
+                // Delayed one-shots fire at the *next* end step, whoever's
                 // turn it is (CR 603.7a) — as real triggers, not culls.
-                if g.has_flag(o, ObjFlags::SAC_AT_END_STEP) {
-                    let controller = g.objects.controller[o.idx()];
-                    let card = g.objects.card[o.idx()];
-                    let ability = g.create_object(
-                        card,
-                        controller,
-                        ZoneKey::new(ZoneKind::PendingTrigger, controller),
-                        true,
-                    );
-                    g.add_flag(ability, ObjFlags::IS_ABILITY);
-                    g.set_ability_kind(ability, DELAYED_SAC_KIND);
-                    g.set_ability_source(ability, o);
+                for (flag, kind) in [
+                    (ObjFlags::SAC_AT_END_STEP, DELAYED_SAC_KIND),
+                    (ObjFlags::RETURN_AT_END_STEP, DELAYED_RETURN_KIND),
+                ] {
+                    if g.has_flag(o, flag) {
+                        let controller = g.objects.controller[o.idx()];
+                        let card = g.objects.card[o.idx()];
+                        let ability = g.create_object(
+                            card,
+                            controller,
+                            ZoneKey::new(ZoneKind::PendingTrigger, controller),
+                            true,
+                        );
+                        g.add_flag(ability, ObjFlags::IS_ABILITY);
+                        g.set_ability_kind(ability, kind);
+                        g.set_ability_source(ability, o);
+                    }
                 }
             }
         }
