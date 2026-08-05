@@ -2605,6 +2605,36 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ultima, Origin of Oblivion",
         make: || Box::new(UltimaOriginOfOblivion),
     },
+    // "Deathtouch / Darkness — Whenever Cecil deals damage, you lose that
+    // much life. Then if your life total is less than or equal to half
+    // your starting life total, untap Cecil and transform it."
+    NamedBehavior {
+        name: "Cecil, Dark Knight",
+        make: || Box::new(CecilDarkKnight),
+    },
+    // "Lifelink / Protect — Whenever Cecil attacks, other attacking
+    // creatures gain indestructible until end of turn." One struct serves
+    // both faces; the face gates which trigger is live.
+    NamedBehavior {
+        name: "Cecil, Redeemed Paladin",
+        make: || Box::new(CecilDarkKnight),
+    },
+    // "Vigilance / Whenever Emet-Selch enters or attacks, draw a card, then
+    // discard a card. / At the beginning of your upkeep, if there are
+    // fourteen or more cards in your graveyard, you may transform
+    // Emet-Selch."
+    NamedBehavior {
+        name: "Emet-Selch, Unsundered",
+        make: || Box::new(EmetSelchUnsundered),
+    },
+    // "Vigilance / Echo of the Lost — During your turn, you may play cards
+    // from your graveyard. / If a card or token would be put into your
+    // graveyard from anywhere, exile it instead." Same struct: the back
+    // face is all statics.
+    NamedBehavior {
+        name: "Hades, Sorcerer of Eld",
+        make: || Box::new(EmetSelchUnsundered),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -14311,6 +14341,14 @@ fn fight(g: &mut Game, a: ObjId, b: ObjId) {
             if g.on_battlefield(v) && amt > 0 {
                 g.add_damage(v, amt as u16);
                 mtg_core::rules::on_damage_dealt(g, v);
+                // The other door through which a creature itself deals
+                // damage (Cecil's Darkness).
+                mtg_core::rules::queue_trigger(
+                    g,
+                    src,
+                    TriggerKind::DealtDamage,
+                    Some(amt.clamp(0, u16::MAX as i32) as u16),
+                );
             }
         }
     }
@@ -16224,6 +16262,177 @@ impl CardBehavior for UltimaOriginOfOblivion {
         let _ = g;
         let _ = self_obj;
         1
+    }
+}
+
+/// Cecil, Dark Knight // Cecil, Redeemed Paladin. The front's Darkness
+/// trigger rides the DealtDamage funnel (payload: damage actually dealt);
+/// the back's Protect is a plain attack trigger. One struct, face-gated.
+struct CecilDarkKnight;
+
+impl CecilDarkKnight {
+    fn is_dark(g: &Game, o: ObjId) -> bool {
+        g.db.find_by_name("Cecil, Dark Knight") == Some(g.objects.card[o.idx()])
+    }
+}
+
+impl CardBehavior for CecilDarkKnight {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::DealtDamage | TriggerKind::Attacks)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        match kind {
+            TriggerKind::DealtDamage => Self::is_dark(g, source),
+            TriggerKind::Attacks => !Self::is_dark(g, source),
+            _ => false,
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::DealtDamage => {
+                mtg_core::rules::lose_life(g, ctx.controller, ctx.x as i32);
+                // Starting life total is always 20 in this engine, so
+                // "half your starting life total" is exactly 10.
+                if g.players[ctx.controller.idx()].life <= 10
+                    && g.on_battlefield(source)
+                    && g.card(source).transforms_into.is_some()
+                {
+                    mtg_core::rules::untap(g, source);
+                    mtg_core::rules::transform(g, source);
+                }
+                mtg_core::rules::state_based_actions(g);
+            }
+            TriggerKind::Attacks => {
+                let others: Vec<ObjId> = g
+                    .battlefield()
+                    .iter()
+                    .copied()
+                    .filter(|&o| {
+                        o != source
+                            && g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING)
+                            && g.is_creature(o)
+                    })
+                    .collect();
+                for o in others {
+                    g.grant_keywords_until_eot(o, Keywords::INDESTRUCTIBLE);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Emet-Selch, Unsundered // Hades, Sorcerer of Eld. The front loots on
+/// enter-or-attack and offers the fourteen-card transform at upkeep; the
+/// back is two statics — the graveyard-play grant and the graveyard-to-
+/// exile redirect — both wired through core hooks.
+struct EmetSelchUnsundered;
+
+impl EmetSelchUnsundered {
+    fn is_front(g: &Game, o: ObjId) -> bool {
+        g.db.find_by_name("Emet-Selch, Unsundered") == Some(g.objects.card[o.idx()])
+    }
+}
+
+impl CardBehavior for EmetSelchUnsundered {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks | TriggerKind::Upkeep
+        )
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        if !Self::is_front(g, source) {
+            return false;
+        }
+        match kind {
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks => true,
+            // Intervening if (CR 603.4): no fourteen cards, no trigger.
+            TriggerKind::Upkeep => {
+                let p = g.controller(source);
+                g.active == p && g.zone(ZoneKind::Graveyard, p).len() >= 14
+            }
+            _ => false,
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+                if g.hand(ctx.controller).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::Upkeep => {
+                // Rechecked on resolution, as an intervening if demands.
+                if g.zone(ZoneKind::Graveyard, ctx.controller).len() < 14
+                    || !g.on_battlefield(source)
+                    || g.card(source).transforms_into.is_none()
+                {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 1 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        if stage == 0 {
+            hand_picks(g, g.controller(source))
+        } else {
+            vec![Pick::Decline, Pick::Index(1)] // "you may transform"
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        if stage == 0 {
+            if let Pick::Object(o) = pick {
+                discard(g, o);
+            }
+        } else if pick == Pick::Index(1) {
+            let source = g.objects.ability_source[ctx.source.idx()];
+            if g.on_battlefield(source) && g.card(source).transforms_into.is_some() {
+                mtg_core::rules::transform(g, source);
+            }
+        }
+        Resolution::Done
+    }
+    // ------------------------------------------------- Hades' two statics
+    fn grave_cast_grant(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        caster: PlayerId,
+        _card: ObjId,
+    ) -> Option<mtg_core::effect::GraveCastGrant> {
+        // "During your turn, you may play cards from your graveyard": no
+        // tax, no rider — just permission while it's your turn. The land
+        // half of "play" goes through the same grant in the move generator.
+        (!Self::is_front(g, self_obj) && caster == g.controller(self_obj) && g.active == caster)
+            .then_some(mtg_core::effect::GraveCastGrant { extra_life: 0, finality: false })
+    }
+    fn redirects_graveyard(&self, g: &Game, self_obj: ObjId) -> bool {
+        !Self::is_front(g, self_obj)
     }
 }
 
@@ -25308,6 +25517,206 @@ mod tests {
             &mut pool,
         );
         assert_eq!(pool.colorless, 2, "an additional {{C}}");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cecil_darkness_drags_him_to_the_light() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_active(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::DeclareBlockers);
+        let cecil = put(&mut g, &set, "Cecil, Dark Knight", PlayerId::P0);
+        g.add_flag(cecil, mtg_core::state::ObjFlags::ATTACKING);
+        g.add_flag(cecil, mtg_core::state::ObjFlags::TAPPED);
+        g.set_life(PlayerId::P0, 12);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // Unblocked: 2 to the opponent, through the real combat funnel.
+        mtg_core::rules::combat_damage(&mut g, false);
+        // Park the game past the damage step so resolving the trigger does
+        // not march through it a second time.
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 18);
+        // Darkness: you lose that much, 12 -> 10 <= half of 20 — the fall
+        // completes and the paladin rises, untapped.
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 10);
+        assert_eq!(g.card(cecil).name, "Cecil, Redeemed Paladin");
+        assert!(!g.has_flag(cecil, mtg_core::state::ObjFlags::TAPPED), "untapped");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cecil_paladin_shields_his_fellows() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_active(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        let cecil = put(&mut g, &set, "Cecil, Redeemed Paladin", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let bystander = put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        g.add_flag(cecil, mtg_core::state::ObjFlags::ATTACKING);
+        g.add_flag(toad, mtg_core::state::ObjFlags::ATTACKING);
+        mtg_core::rules::queue_trigger(&mut g, cecil, TriggerKind::Attacks, None);
+        resolve_stack(&mut g);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, toad).has(Keywords::INDESTRUCTIBLE),
+            "fellow attacker shielded"
+        );
+        assert!(
+            !mtg_core::rules::derived_keywords(&g, cecil).has(Keywords::INDESTRUCTIBLE),
+            "not Cecil himself"
+        );
+        assert!(
+            !mtg_core::rules::derived_keywords(&g, bystander).has(Keywords::INDESTRUCTIBLE),
+            "not the ones who stayed home"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn emet_selch_loots_and_remembers_at_fourteen() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_active(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let emet = put(&mut g, &set, "Emet-Selch, Unsundered", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // Enter-or-attack loot: draw one, discard one.
+        mtg_core::rules::queue_trigger(&mut g, emet, TriggerKind::EntersBattlefield, None);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let toss = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("the loot's discard half")
+            .clone();
+        apply_action(&mut g, &toss);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 1);
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "net card count unchanged");
+
+        // Thirteen more memories: fourteen cards allow the upkeep transform.
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for _ in 0..13 {
+            g.create_object(
+                forest,
+                PlayerId::P0,
+                ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+                false,
+            );
+        }
+        g.set_step(mtg_core::ids::Step::Upkeep);
+        mtg_core::rules::queue_trigger(&mut g, emet, TriggerKind::Upkeep, None);
+        resolve_stack_until_choice(&mut g);
+        let yes = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the may-transform")
+            .clone();
+        apply_action(&mut g, &yes);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(emet).name, "Hades, Sorcerer of Eld");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn hades_opens_the_underworld_and_keeps_its_gate() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_active(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let _hades = put(&mut g, &set, "Hades, Sorcerer of Eld", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let toad = g.create_object(
+            set.db.find_by_name("Gigantoad").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let land = g.create_object(
+            set.db.find_by_name("Swamp").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // "During your turn, you may play cards from your graveyard":
+        // both halves of "play" — the spell and the land.
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == toad))
+            .expect("a creature card rises from the graveyard")
+            .clone();
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::PlayLand(o) if *o == land)),
+            "and so does a land"
+        );
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(toad));
+
+        // The gate: anything bound for your graveyard is exiled instead.
+        mtg_core::rules::move_to_graveyard(&mut g, toad);
+        assert_eq!(g.zone_of(toad), ZoneKind::Exile, "no second death");
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let milled = *g.library(PlayerId::P0).last().unwrap();
+        mtg_core::rules::mill_card(&mut g, PlayerId::P0);
+        assert_eq!(g.zone_of(milled), ZoneKind::Exile, "mills too");
+        // The opponent's graveyard is not your graveyard.
+        let their_top = *g.library(PlayerId::P1).last().unwrap();
+        mtg_core::rules::mill_card(&mut g, PlayerId::P1);
+        assert_eq!(g.zone_of(their_top), ZoneKind::Graveyard);
+
+        // On their turn, the underworld closes: no graveyard casts.
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == land)),
+            "not on the opponent's turn"
+        );
         g.assert_hash_consistent();
     }
 

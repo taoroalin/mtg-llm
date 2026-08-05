@@ -109,6 +109,16 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         return;
     }
 
+    // Hades' graveyard redirect (checked again inside `move_to_zone` for
+    // every other door): the object is exiled instead, so it never dies —
+    // no death count, no dies triggers, no watchers. Checked before the
+    // other death replacements; with at most one such effect per game the
+    // CR 616.1 ordering choice never actually arises.
+    if g.profile.has_custom_behavior && g.graveyard_redirected(owner) {
+        g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
+        return;
+    }
+
     // Battlefield statics that replace deaths outright ("instead exile it
     // and you gain 2 life", CR 614.6). A replaced death is not a death: no
     // dies triggers, no death watchers.
@@ -2210,6 +2220,17 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                     }
                 }
             }
+        }
+        // "Whenever this creature deals damage" watchers on the source
+        // itself (Cecil, Dark Knight's Darkness), with the amount actually
+        // dealt by this hit riding the payload.
+        if dealt > 0 && g.profile.has_custom_behavior {
+            queue_trigger(
+                g,
+                h.source,
+                TriggerKind::DealtDamage,
+                Some(dealt.clamp(0, u16::MAX as i32) as u16),
+            );
         }
         if let Some(p) = h.lifelink_to {
             gain_life(g, p, dealt.max(0));

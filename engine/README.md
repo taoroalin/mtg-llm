@@ -88,7 +88,10 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 357 faces imported, 352 verified (98.6%).**
+**Final Fantasy (FIN) status: all 357 faces imported, 356 verified (99.7%).**
+The one unverified face is Vanille, Cheerful l'Cie, whose meld mechanic is
+deliberately out of scope; she doubles as the deck-builder's sentinel for
+rejecting unverified cards.
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
 included. Data-only cards verify at import; 90+ cards carry hand-confirmed

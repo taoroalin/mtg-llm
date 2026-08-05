@@ -1248,6 +1248,23 @@ impl Game {
     /// positions of every object after the hole must be re-signed since position
     /// is part of their hash contribution.
     pub fn move_to_zone(&mut self, obj: ObjId, dest: ZoneKey) {
+        // "If a card or token would be put into your graveyard from
+        // anywhere, exile it instead" (Hades, Sorcerer of Eld): the redirect
+        // lives at the lowest level so every door into the graveyard —
+        // deaths, discards, mills, countered spells, finished resolutions —
+        // is covered by the one check. Ability objects aren't cards and
+        // pass through untouched. `move_to_graveyard` checks the same
+        // predicate first and skips its death bookkeeping: a replaced death
+        // is not a death (CR 614.6).
+        let dest = if dest.kind == ZoneKind::Graveyard
+            && self.profile.has_custom_behavior
+            && !self.has_flag(obj, ObjFlags::IS_ABILITY)
+            && self.graveyard_redirected(dest.player)
+        {
+            ZoneKey::new(ZoneKind::Exile, dest.player)
+        } else {
+            dest
+        };
         let leaving_battlefield = self.objects.zone[obj.idx()] == ZoneKind::Battlefield as u8
             && dest.kind != ZoneKind::Battlefield;
         self.remove_from_zone(obj);
@@ -1271,6 +1288,20 @@ impl Game {
         if leaving_battlefield {
             self.strip_battlefield_state(obj);
         }
+    }
+
+    /// Whether cards headed for `p`'s graveyard are exiled instead — a
+    /// battlefield permanent `p` controls says so (Hades, Sorcerer of Eld).
+    /// Computed live rather than cached: graveyard moves are rare enough
+    /// that the scan is cheap, and a cache would need state-based upkeep.
+    pub fn graveyard_redirected(&self, p: PlayerId) -> bool {
+        self.battlefield().iter().any(|&w| {
+            self.objects.controller[w.idx()] == p
+                && self
+                    .behaviors
+                    .get(self.db.get(self.objects.card[w.idx()]).behavior)
+                    .is_some_and(|b| b.redirects_graveyard(self, w))
+        })
     }
 
     fn strip_battlefield_state(&mut self, obj: ObjId) {

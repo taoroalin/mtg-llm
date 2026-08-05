@@ -751,6 +751,14 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                     lands.push(top);
                 }
             }
+            // Lands playable from the graveyard under a battlefield grant
+            // (Hades' "you may play cards from your graveyard" — the grant
+            // hook covers plays, not just casts).
+            for &o in g.zone(ZoneKind::Graveyard, p) {
+                if g.card(o).types.has(TypeSet::LAND) && grave_cast_grant_for(g, p, o).is_some() {
+                    lands.push(o);
+                }
+            }
         }
         // One action per distinct land card: two Plains in hand are one choice.
         for (_, group) in group_by_class(g, &lands) {
@@ -1793,7 +1801,13 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 g.set_turn_marks(*o, m & !rules::MARK_PLAYABLE_EXILE);
             }
             let owner = g.objects.owner[o.idx()];
+            // A land played from the graveyard is a graveyard exit
+            // (LeftGraveyard watchers fire, same as a graveyard cast).
+            let from_yard = g.zone_of(*o) == ZoneKind::Graveyard;
             g.move_to_zone(*o, ZoneKey::new(ZoneKind::Battlefield, owner));
+            if from_yard {
+                rules::on_left_graveyard(g, owner);
+            }
             if g.card(*o).enters_tapped {
                 g.add_flag(*o, ObjFlags::TAPPED);
             }

@@ -115,10 +115,15 @@ pub enum TriggerKind {
     /// `ResolveCtx::x` carries the spell object's id (Venat's once-a-turn
     /// draw).
     YouCastLegendary = 28,
+    /// This object dealt damage. `ResolveCtx::x` is the amount actually
+    /// dealt by the event (Cecil, Dark Knight's Darkness). Fired from the
+    /// combat damage loop and the fight helper — the two doors through
+    /// which a creature itself deals damage.
+    DealtDamage = 29,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 28] = [
+    pub const ALL: [TriggerKind; 29] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -147,6 +152,7 @@ impl TriggerKind {
         TriggerKind::FirstMain,
         TriggerKind::OpponentLostLife,
         TriggerKind::YouCastLegendary,
+        TriggerKind::DealtDamage,
     ];
 
     #[inline(always)]
@@ -180,6 +186,7 @@ impl TriggerKind {
             26 => Some(TriggerKind::FirstMain),
             27 => Some(TriggerKind::OpponentLostLife),
             28 => Some(TriggerKind::YouCastLegendary),
+            29 => Some(TriggerKind::DealtDamage),
             _ => None,
         }
     }
@@ -214,6 +221,7 @@ impl TriggerKind {
             TriggerKind::FirstMain => "at the first main phase",
             TriggerKind::OpponentLostLife => "an opponent lost life",
             TriggerKind::YouCastLegendary => "cast a legendary spell",
+            TriggerKind::DealtDamage => "dealt damage",
         }
     }
 }
@@ -1236,6 +1244,16 @@ pub trait CardBehavior: Send + Sync {
         _card: ObjId,
     ) -> Option<GraveCastGrant> {
         None
+    }
+
+    /// "If a card or token would be put into your graveyard from anywhere,
+    /// exile it instead" (Hades, Sorcerer of Eld). While this permanent is
+    /// on the battlefield, every move into its controller's graveyard is
+    /// redirected to exile at the lowest level (`Game::move_to_zone`), so
+    /// the replacement really does apply from anywhere — deaths, discards,
+    /// mills, countered spells, and spells finishing resolution alike.
+    fn redirects_graveyard(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        false
     }
 
     /// Permission for `caster` to play `card` off the top of their library,
