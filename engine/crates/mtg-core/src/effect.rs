@@ -91,10 +91,17 @@ pub enum TriggerKind {
     /// it mid-resolution. `ResolveCtx::x` is a behavior-defined payload;
     /// targets come from `trigger_targets` as usual.
     Reflexive = 21,
+    /// The watcher's controller cast a creature spell. `ResolveCtx::x`
+    /// carries the spell object's id (Torgal's "your first Human creature
+    /// spell each turn", gated by `once_per_turn_trigger`).
+    YouCastCreature = 22,
+    /// The watcher's controller drew their third card this turn — fired
+    /// exactly once, at the third draw (Astrologian's Planisphere).
+    ThirdDraw = 23,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 21] = [
+    pub const ALL: [TriggerKind; 23] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -116,6 +123,8 @@ impl TriggerKind {
         TriggerKind::YouSurveil,
         TriggerKind::CreatureSacrificed,
         TriggerKind::Reflexive,
+        TriggerKind::YouCastCreature,
+        TriggerKind::ThirdDraw,
     ];
 
     #[inline(always)]
@@ -142,6 +151,8 @@ impl TriggerKind {
             19 => Some(TriggerKind::YouSurveil),
             20 => Some(TriggerKind::CreatureSacrificed),
             21 => Some(TriggerKind::Reflexive),
+            22 => Some(TriggerKind::YouCastCreature),
+            23 => Some(TriggerKind::ThirdDraw),
             _ => None,
         }
     }
@@ -169,6 +180,8 @@ impl TriggerKind {
             TriggerKind::YouSurveil => "scried or surveiled",
             TriggerKind::CreatureSacrificed => "a creature was sacrificed",
             TriggerKind::Reflexive => "when you do",
+            TriggerKind::YouCastCreature => "cast a creature spell",
+            TriggerKind::ThirdDraw => "drew a third card",
         }
     }
 }
@@ -881,6 +894,13 @@ pub trait CardBehavior: Send + Sync {
         _ctx: &ResolveCtx,
     ) {
     }
+
+    /// Called right after an activation's costs are paid, before
+    /// state-based actions run — the one moment a behavior can snapshot
+    /// state its costs just changed (Zack Fair records which Equipment was
+    /// attached to him before his own sacrifice orphans it). `ability` is
+    /// the stack object; stash on it with journaled setters only.
+    fn on_activation_paid(&self, _g: &mut Game, _ability: ObjId, _source: ObjId) {}
 
     /// Resolve hand ability `index`; may suspend. The default replays the
     /// spec's effect list, which covers plain cycling's "draw a card".

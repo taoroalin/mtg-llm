@@ -58,6 +58,16 @@ pub fn draw_card(g: &mut Game, p: PlayerId) {
         return;
     };
     g.move_to_zone(top, ZoneKey::new(ZoneKind::Hand, p));
+    let n = g.players[p.idx()].cards_drawn_this_turn.saturating_add(1);
+    g.set_cards_drawn_this_turn(p, n);
+    // "Whenever you draw your third card each turn" (Astrologian's
+    // Planisphere) — fired exactly at the third, not on later draws.
+    if n == 3 && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+        for w in watchers {
+            queue_trigger(g, w, TriggerKind::ThirdDraw, None);
+        }
+    }
 }
 
 /// Untap a permanent, honoring stun counters: a permanent with one that would
@@ -124,8 +134,11 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
 
     // Last-known information (CR 608.2h): the zone change strips counters,
     // so the dies trigger carries the count it died with in `x` (Aerith's
-    // "where X is the number of +1/+1 counters on ~").
+    // "where X is the number of +1/+1 counters on ~"). Death watchers get a
+    // wider snapshot stamped onto their trigger objects below.
     let last_counters = g.objects.plus_counters[o.idx()].max(0) as u16;
+    let last_power = derived_pt(g, o).0.clamp(0, 255) as u8;
+    let last_subtype_override = g.objects.subtype_override[o.idx()];
 
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
@@ -138,11 +151,18 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
 
     // Death watchers, everywhere. The dead object itself is offered the
     // trigger too ("when this or another creature you control dies").
+    // Each watcher's trigger object carries the dead object's last-known
+    // power (combat_order) and subtype override (eot_toughness) — Jenova's
+    // "whenever a Mutant you control dies ... draw cards equal to its
+    // power" reads both after the strip has erased them from the corpse.
     if g.profile.has_custom_behavior {
         let mut watchers: Vec<ObjId> = g.battlefield().to_vec();
         watchers.push(o);
         for w in watchers {
-            queue_trigger(g, w, TriggerKind::SomethingDied, Some(o.0));
+            for t in queue_trigger(g, w, TriggerKind::SomethingDied, Some(o.0)) {
+                g.set_combat_order(t, last_power);
+                g.set_eot_toughness(t, last_subtype_override as i16);
+            }
         }
     }
 }
@@ -2101,9 +2121,13 @@ pub fn resolve_top(g: &mut Game) {
             g.grant_keywords_until_eot(top, Keywords::HASTE);
         }
         if plus {
-            // "Enters with an additional +1/+1 counter" — through the
-            // replacement funnel, so doublers apply.
-            put_plus_counters(g, top, 1);
+            // "Enters with additional +1/+1 counters" — through the
+            // replacement funnel, so doublers apply. combat_order carries a
+            // count above one (Torgal's per-Dog/Wolf bonus); zero means the
+            // legacy single counter.
+            let n = (g.objects.combat_order[top.idx()] as i16).max(1);
+            g.set_combat_order(top, 0);
+            put_plus_counters(g, top, n);
         }
         g.set_controller(top, controller);
         // Every permanent gets the marker: a Vehicle that entered this turn
@@ -2177,6 +2201,7 @@ fn begin_step(g: &mut Game) {
                 g.set_life_gained_this_turn(p, 0);
                 g.set_flipped_coins_this_turn(p, false);
                 g.set_legendary_damaged_this_turn(p, false);
+                g.set_cards_drawn_this_turn(p, 0);
             }
             g.set_creatures_died_this_turn(0);
             g.set_combats_this_turn(0);

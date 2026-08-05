@@ -2178,6 +2178,45 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Cloud, Planet's Champion",
         make: || Box::new(CloudPlanetsChampion),
     },
+    // "Whenever you cast your first Human creature spell each turn, that
+    // creature enters with an additional +1/+1 counter on it for each Dog
+    // and/or Wolf you control. / {T}: Add one mana of any color."
+    NamedBehavior {
+        name: "Torgal, A Fine Hound",
+        make: || Box::new(TorgalAFineHound),
+    },
+    // "At the beginning of combat on your turn, put a number of +1/+1
+    // counters equal to Jenova's power on up to one other target creature.
+    // That creature becomes a Mutant in addition to its other types. /
+    // Whenever a Mutant you control dies during your turn, you draw cards
+    // equal to its power."
+    NamedBehavior {
+        name: "Jenova, Ancient Calamity",
+        make: || Box::new(JenovaAncientCalamity),
+    },
+    // "Job select / Equipped creature is a Wizard in addition to its other
+    // types and has 'Whenever you cast a noncreature spell and whenever you
+    // draw your third card each turn, put a +1/+1 counter on this
+    // creature.' / Diana — Equip {2}"
+    NamedBehavior {
+        name: "Astrologian's Planisphere",
+        make: || Box::new(AstrologiansPlanisphere),
+    },
+    // "Flying / {T}: You may put a land card from your hand onto the
+    // battlefield. / {3}: Until end of turn, this creature's base power
+    // becomes equal to the number of Towns you control."
+    NamedBehavior {
+        name: "PuPu UFO",
+        make: || Box::new(PupuUfo),
+    },
+    // "Zack Fair enters with a +1/+1 counter on it. / {1}, Sacrifice Zack
+    // Fair: Target creature you control gains indestructible until end of
+    // turn. Put Zack Fair's counters on that creature and attach an
+    // Equipment that was attached to Zack Fair to that creature."
+    NamedBehavior {
+        name: "Zack Fair",
+        make: || Box::new(ZackFair),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -12367,6 +12406,335 @@ impl CardBehavior for CloudPlanetsChampion {
     }
 }
 
+// ------------------------- draw/cast watchers, donated counters, base power
+
+/// Torgal, A Fine Hound: the pack rewards your first Human of the turn
+/// with a counter per Dog and Wolf. The any-color tap is data.
+struct TorgalAFineHound;
+
+impl CardBehavior for TorgalAFineHound {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouCastCreature
+    }
+    fn once_per_turn_trigger(&self, kind: TriggerKind) -> bool {
+        // "Your first Human creature spell each turn" — the mark is only
+        // consumed when the trigger actually fires, so a non-Human cast
+        // does not spend it.
+        kind == TriggerKind::YouCastCreature
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        _source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::YouCastCreature
+            || x.is_some_and(|id| has_subtype(g, ObjId(id), "Human"))
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::YouCastCreature {
+            return;
+        }
+        let spell = ObjId(ctx.x as u16); // payload always set for this kind
+        if g.zone_of(spell) != ZoneKind::Stack {
+            return; // countered or already resolved — nothing to mark
+        }
+        let pack = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| has_subtype(g, o, "Dog") || has_subtype(g, o, "Wolf"))
+            .count();
+        // "For each Dog and/or Wolf you control" — counted as the trigger
+        // resolves (the entry replacement is armed here; a pack that
+        // changes before the spell resolves is a documented collapse).
+        if pack > 0 {
+            let m = g.objects.turn_marks[spell.idx()];
+            g.set_turn_marks(spell, m | mtg_core::rules::MARK_PLUS_ON_ENTER);
+            g.set_combat_order(spell, pack.min(255) as u8);
+        }
+    }
+}
+
+/// Jenova, Ancient Calamity: seeds a Mutant with counters at each of your
+/// combats, and pays out cards when your Mutants die on your turn.
+struct JenovaAncientCalamity;
+
+impl CardBehavior for JenovaAncientCalamity {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::BeginCombat | TriggerKind::SomethingDied)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        if kind != TriggerKind::SomethingDied {
+            return true;
+        }
+        // "A Mutant you control ... during your turn." Controller survives
+        // the death strip; Mutant-ness is re-checked at resolution from the
+        // last-known stamp (the strip has erased a granted subtype by now).
+        let me = g.controller(source);
+        x.is_some_and(|id| {
+            let dead = ObjId(id);
+            dead != source && g.objects.controller[dead.idx()] == me && g.active == me
+        })
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat {
+            vec![TargetRequirement::new(TargetKind::Creature).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        // "... on up to one OTHER target creature."
+        kind != TriggerKind::BeginCombat || t.object() != Some(source)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::BeginCombat => {
+                let Some(t) = ctx.target(0).object() else { return };
+                if !g.on_battlefield(t) || !g.on_battlefield(source) {
+                    return;
+                }
+                let (power, _) = mtg_core::rules::derived_pt(g, source);
+                mtg_core::rules::put_plus_counters(g, t, power.max(0));
+                // "Becomes a Mutant in addition to its other types" —
+                // in-addition override (no SUBTYPE_REPLACES flag), permanent
+                // for as long as it stays on the battlefield.
+                if let Some(id) = g.db.find_subtype("Mutant") {
+                    g.set_subtype_override(t, Some(id));
+                }
+            }
+            TriggerKind::SomethingDied => {
+                // Last-known information stamped on this trigger object:
+                // combat_order = power, eot_toughness = subtype override.
+                let power = g.objects.combat_order[ctx.source.idx()] as i32;
+                let override_raw = g.objects.eot_toughness[ctx.source.idx()] as u16;
+                let dead = ObjId(ctx.x as u16); // payload always set for this kind
+                let mutant_id = g.db.find_subtype("Mutant");
+                let printed = g.card(dead).subtypes.iter().any(|s| Some(*s) == mutant_id);
+                let granted =
+                    mutant_id.is_some_and(|id| override_raw == id.0 + 1);
+                if !(printed || granted) {
+                    return;
+                }
+                let me = g.objects.controller[source.idx()];
+                for _ in 0..power {
+                    mtg_core::rules::draw_card(g, me);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Astrologian's Planisphere: a Job select star chart — the wielder turns
+/// Wizard and grows on noncreature spells and on your third draw each turn.
+struct AstrologiansPlanisphere;
+
+impl AstrologiansPlanisphere {
+    fn inner() -> Equipment {
+        Equipment::job("{2}", (0, 0), "Wizard")
+    }
+    fn wielder(g: &Game, source: ObjId) -> Option<ObjId> {
+        let to = g.objects.attached_to[source.idx()];
+        (to.is_some() && g.on_battlefield(source) && g.on_battlefield(to) && g.is_creature(to))
+            .then_some(to)
+    }
+}
+
+impl CardBehavior for AstrologiansPlanisphere {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        Self::inner().abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        Self::inner().resolve_activated(g, index, source, ctx);
+    }
+    fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
+        Self::inner().granted_subtypes(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield | TriggerKind::CastNoncreature | TriggerKind::ThirdDraw
+        )
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // The granted trigger only exists while a creature wields the
+        // chart. ("You" is collapsed to the Equipment's controller — an
+        // equipped enemy creature is out of scope for FIN boards.)
+        kind == TriggerKind::EntersBattlefield || Self::wielder(g, source).is_some()
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                Self::inner().resolve_trigger(g, kind, source, ctx);
+            }
+            TriggerKind::CastNoncreature | TriggerKind::ThirdDraw => {
+                if let Some(w) = Self::wielder(g, source) {
+                    mtg_core::rules::put_plus_counters(g, w, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// PuPu UFO: beams lands down from your hand, and its saucer's power dial
+/// reads the Town census until end of turn.
+struct PupuUfo;
+
+impl CardBehavior for PupuUfo {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("").tap(), AbilitySpec::new("{3}")]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match index {
+            0 => {
+                let any_land = g
+                    .hand(ctx.controller)
+                    .iter()
+                    .any(|&o| g.card(o).types.has(TypeSet::LAND));
+                if !any_land {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            _ => {
+                if !g.on_battlefield(source) {
+                    return Resolution::Done;
+                }
+                // "Base power becomes the number of Towns you control":
+                // its printed base is 0 and nothing else sets it, so pinning
+                // the until-end-of-turn pump total to the census is exact —
+                // unless something else eot-pumps the saucer the same turn
+                // (documented collapse).
+                let towns = g
+                    .permanents_of(g.controller(source))
+                    .filter(|&o| has_subtype(g, o, "Town"))
+                    .count() as i16;
+                let cur = g.objects.eot_power[source.idx()];
+                g.pump_until_eot(source, towns - cur, 0);
+                Resolution::Done
+            }
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .hand(p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.zone_of(o) == ZoneKind::Hand {
+                let p = ctx.controller;
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+                g.set_controller(o, p);
+                if g.card(o).enters_tapped {
+                    g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                }
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Zack Fair: enters decorated, and goes out passing everything he has —
+/// counters, blade, and a shield of indestructibility — to a brother in arms.
+struct ZackFair;
+
+impl CardBehavior for ZackFair {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        // "Enters with a +1/+1 counter" — replacement collapsed to an
+        // immediate entry trigger.
+        if kind == TriggerKind::EntersBattlefield && g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{1}")
+            .sac_self()
+            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+    }
+    fn on_activation_paid(&self, g: &mut Game, ability: ObjId, source: ObjId) {
+        // Snapshot before state-based actions orphan it: the Equipment that
+        // was attached to Zack. "An Equipment" is the controller's choice,
+        // collapsed to the lowest object id. Stashed as id+1 (0 = none).
+        let eq = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&e| g.objects.attached_to[e.idx()] == source && has_subtype(g, e, "Equipment"))
+            .min();
+        if let Some(e) = eq {
+            g.set_eot_toughness(ability, e.0 as i16 + 1);
+        }
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) {
+            return;
+        }
+        g.grant_keywords_until_eot(t, Keywords::INDESTRUCTIBLE);
+        // His counters, snapshotted at activation (combat_order stamp).
+        let n = g.objects.combat_order[ctx.source.idx()] as i16;
+        if n > 0 {
+            mtg_core::rules::put_plus_counters(g, t, n);
+        }
+        // His blade, snapshotted before the orphan rule wiped the link.
+        let stash = g.objects.eot_toughness[ctx.source.idx()];
+        if stash > 0 {
+            let eq = ObjId(stash as u16 - 1);
+            if g.on_battlefield(eq) && has_subtype(g, eq, "Equipment") {
+                g.set_attached_to(eq, t);
+            }
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -15797,17 +16165,21 @@ mod tests {
         for _ in 0..6 {
             put(&mut g, &set, "Mountain", PlayerId::P0);
         }
-        // Library: two creatures + two lands to mill.
+        // An all-creature library: whatever the hash-seeded order picks,
+        // the mill finds troops (the exact hash shifts as engine state
+        // grows, so a mixed library would make this test brittle).
         let toad_id = set.db.find_by_name("Gigantoad").unwrap();
         let m = set.db.find_by_name("Mountain").unwrap();
-        for _ in 0..2 {
-            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
-            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        for _ in 0..7 {
+            g.create_object(
+                toad_id,
+                PlayerId::P0,
+                ZoneKey::new(ZoneKind::Library, PlayerId::P0),
+                false,
+            );
         }
-        for p in [PlayerId::P0, PlayerId::P1] {
-            for _ in 0..3 {
-                g.create_object(m, p, ZoneKey::new(ZoneKind::Library, p), false);
-            }
+        for _ in 0..3 {
+            g.create_object(m, PlayerId::P1, ZoneKey::new(ZoneKind::Library, PlayerId::P1), false);
         }
         let id = set.db.find_by_name("Random Encounter").unwrap();
         let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
@@ -19570,6 +19942,258 @@ mod tests {
         assert!(
             !mtg_core::rules::derived_keywords(&g, cloud).has(Keywords::INDESTRUCTIBLE),
             "the champion stands down on the defensive"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn torgal_rewards_the_first_human_of_the_turn() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "Torgal, A Fine Hound", PlayerId::P0); // a Wolf: pack of one
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let hand = |g: &mut Game, name: &str| {
+            let id = set.db.find_by_name(name).unwrap();
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false)
+        };
+        let cactuar = hand(&mut g, "Cactuar");
+        let zack = hand(&mut g, "Zack Fair");
+        let snow = hand(&mut g, "Snow Villiers");
+        let c = ConstraintSet::new();
+        let cast_it = |g: &mut Game, card: ObjId| {
+            let a = legal_actions(g, &c)
+                .iter()
+                .find(|a| matches!(a, Action::CastSpell { card: x, .. } if *x == card))
+                .expect("castable")
+                .clone();
+            apply_action(g, &a);
+            resolve_stack(g);
+            g.set_priority(PlayerId::P0);
+            g.set_passes(0);
+        };
+        // A non-Human first: no bonus, and the once-a-turn mark survives.
+        cast_it(&mut g, cactuar);
+        assert_eq!(g.objects.plus_counters[cactuar.idx()], 0);
+        // The first Human: his own entry counter plus one for the pack.
+        cast_it(&mut g, zack);
+        assert_eq!(g.objects.plus_counters[zack.idx()], 2, "1 printed + 1 for Torgal");
+        // The second Human the same turn goes unrewarded.
+        cast_it(&mut g, snow);
+        assert_eq!(g.objects.plus_counters[snow.idx()], 0);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn jenova_seeds_a_mutant_and_reaps_the_cards() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let jenova = put(&mut g, &set, "Jenova, Ancient Calamity", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        mtg_core::rules::queue_trigger(&mut g, jenova, TriggerKind::BeginCombat, None);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(cactuar)]))
+            .expect("the seed can aim at the Cactuar, never at Jenova herself")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[cactuar.idx()], 1, "counters equal her power");
+        assert!(
+            mtg_core::rules::has_subtype_derived(&g, cactuar, "Mutant"),
+            "made a Mutant, in addition"
+        );
+
+        // The Mutant dies on your turn: 3/3 + 1 counter = 4 cards.
+        mtg_core::rules::destroy_permanent(&mut g, cactuar);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 5, "4 drawn + the parked land");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn planisphere_counts_spells_and_third_draws() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let chart = enter(&mut g, &set, "Astrologian's Planisphere", PlayerId::P0);
+        resolve_stack(&mut g); // Job select: Hero token, attached
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let hero = g.objects.attached_to[chart.idx()];
+        assert!(hero.is_some() && g.on_battlefield(hero), "the chart found a wielder");
+        assert!(
+            mtg_core::rules::has_subtype_derived(&g, hero, "Wizard"),
+            "the wielder turns Wizard"
+        );
+
+        // A noncreature spell: one star.
+        let elixir = g.create_object(
+            set.db.find_by_name("Elixir").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == elixir))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[hero.idx()], 1);
+
+        // The third draw of the turn: another star, exactly once.
+        for _ in 0..4 {
+            mtg_core::rules::draw_card(&mut g, PlayerId::P0);
+        }
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[hero.idx()], 2, "third draw only");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn pupu_beams_lands_and_reads_the_census() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ufo = put(&mut g, &set, "PuPu UFO", PlayerId::P0);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // Two hand lands: one to beam down, one parked to stop the driver.
+        let land = g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        put(&mut g, &set, "Treno, Dark City", PlayerId::P0);
+        put(&mut g, &set, "Crossroads Village", PlayerId::P0); // second Town
+        let c = ConstraintSet::new();
+        let beam = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 0, .. } if *source == ufo))
+            .expect("the beam")
+            .clone();
+        apply_action(&mut g, &beam);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, land);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(land), "beamed down");
+
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let dial = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 1, .. } if *source == ufo))
+            .expect("the power dial")
+            .clone();
+        apply_action(&mut g, &dial);
+        resolve_stack(&mut g);
+        assert_eq!(
+            mtg_core::rules::derived_pt(&g, ufo).0,
+            2,
+            "base power reads the Town census"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn zack_passes_the_torch() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let zack = enter(&mut g, &set, "Zack Fair", PlayerId::P0);
+        resolve_stack(&mut g); // his entry counter
+        assert_eq!(g.objects.plus_counters[zack.idx()], 1);
+        mtg_core::rules::put_plus_counters(&mut g, zack, 1); // a second, for drama
+        let blade = put(&mut g, &set, "Excalibur II", PlayerId::P0);
+        g.set_attached_to(blade, zack);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let torch = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == zack && targets.as_slice() == [Target::Object(cactuar)]))
+            .expect("the last act")
+            .clone();
+        apply_action(&mut g, &torch);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(zack), ZoneKind::Graveyard);
+        assert_eq!(g.objects.plus_counters[cactuar.idx()], 2, "his counters, passed on");
+        assert_eq!(g.objects.attached_to[blade.idx()], cactuar, "his blade, passed on");
+        assert!(
+            mtg_core::rules::derived_keywords(&g, cactuar).has(Keywords::INDESTRUCTIBLE),
+            "and a shield until end of turn"
         );
         g.assert_hash_consistent();
     }

@@ -1785,8 +1785,10 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // source's characteristics after the source is sacrificed sees
             // them as they last existed on the battlefield. Snapshot power
             // before any cost is paid; the ability object carries it in
-            // x_value.
+            // x_value, and the +1/+1 counter count in combat_order (Zack
+            // Fair moves his counters, not his power).
             let (last_power, _) = rules::derived_pt(g, *source);
+            let last_counters = g.objects.plus_counters[source.idx()].clamp(0, 255) as u8;
 
             // Costs are paid on activation (CR 602.2b), before resolution.
             let mut pool = g.players[p.idx()].pool;
@@ -1863,6 +1865,12 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 g.set_x_value(ability, *x as u16);
             } else {
                 g.set_x_value(ability, last_power.max(0) as u16);
+            }
+            g.set_combat_order(ability, last_counters);
+            // Post-cost snapshot hook (Zack Fair records his Equipment
+            // before state-based actions orphan it).
+            if let Some(b) = g.behaviors.clone().get(behavior_id) {
+                b.on_activation_paid(g, ability, *source);
             }
             rules::fire_ward_triggers(g, ability, p);
             g.set_passes(0);
@@ -2184,6 +2192,13 @@ pub fn perform_cast(
     rules::fire_ward_triggers(g, card, p);
     if !g.card(card).types.has(TypeSet::CREATURE) {
         rules::on_cast_noncreature(g, p, card);
+    } else if g.profile.has_custom_behavior {
+        // "Whenever you cast a (your first) creature spell" watchers
+        // (Torgal). The payload names the spell.
+        let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+        for w in watchers {
+            rules::queue_trigger(g, w, crate::effect::TriggerKind::YouCastCreature, Some(card.0));
+        }
     }
     // Floating "when you next cast" watchers see every cast.
     rules::fire_cast_watchers(g, p, card);

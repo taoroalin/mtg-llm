@@ -155,6 +155,7 @@ pub enum PlayerField {
     FlippedCoinsThisTurn,
     LegendaryDamagedThisTurn,
     DamageDoubled,
+    CardsDrawnThisTurn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,6 +275,9 @@ pub struct PlayerState {
     /// Lightning's Stagger: sources deal double damage to this player and
     /// their permanents. Expires when the staggerer's next turn begins.
     pub damage_doubled: bool,
+    /// Cards drawn this turn ("whenever you draw your third card each
+    /// turn" watchers). Reset at each turn's start.
+    pub cards_drawn_this_turn: u8,
 }
 
 impl Default for PlayerState {
@@ -290,6 +294,7 @@ impl Default for PlayerState {
             flipped_coins_this_turn: false,
             legendary_damaged_this_turn: false,
             damage_doubled: false,
+            cards_drawn_this_turn: 0,
         }
     }
 }
@@ -627,6 +632,7 @@ impl Game {
                         p.legendary_damaged_this_turn = old != 0
                     }
                     PlayerField::DamageDoubled => p.damage_doubled = old != 0,
+                    PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn = old as u8,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -848,6 +854,7 @@ impl Game {
             PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn as i32,
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn as i32,
             PlayerField::DamageDoubled => p.damage_doubled as i32,
+            PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn as i32,
         };
         if old == new {
             return;
@@ -865,6 +872,7 @@ impl Game {
             PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn = new != 0,
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn = new != 0,
             PlayerField::DamageDoubled => p.damage_doubled = new != 0,
+            PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn = new as u8,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -910,6 +918,10 @@ impl Game {
     #[inline]
     pub fn set_damage_doubled(&mut self, p: PlayerId, v: bool) {
         self.set_player(p, PlayerField::DamageDoubled, v as i32);
+    }
+    #[inline]
+    pub fn set_cards_drawn_this_turn(&mut self, p: PlayerId, v: u8) {
+        self.set_player(p, PlayerField::CardsDrawnThisTurn, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1387,6 +1399,14 @@ impl Game {
         )
     }
 
+    /// Raw write to the `eot_toughness` column. Besides its pump role, the
+    /// column doubles as scratch on stack objects (a dead creature's
+    /// last-known subtype override rides a death watcher's trigger here).
+    #[inline]
+    pub fn set_eot_toughness(&mut self, obj: ObjId, v: i16) {
+        self.set_obj(obj, ObjField::EotToughness, v as i32 as u32);
+    }
+
     /// Apply a temporary P/T modification lasting until the cleanup step.
     #[inline]
     pub fn pump_until_eot(&mut self, obj: ObjId, power: i16, toughness: i16) {
@@ -1525,6 +1545,11 @@ impl Game {
                 p,
                 PlayerField::DamageDoubled,
                 ps.damage_doubled as i32,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::CardsDrawnThisTurn,
+                ps.cards_drawn_this_turn as i32,
             ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }
