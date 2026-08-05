@@ -442,6 +442,31 @@ pub fn arm_cast_watcher(
 /// A spell was cast: every armed watcher of its caster whose filter matches
 /// consumes itself and becomes a pending trigger above the spell. Called for
 /// *every* cast, creature or not.
+/// "Whenever one or more cards leave your graveyard" (Fang): fired once
+/// per event, to permanents controlled by the graveyard's owner. Every
+/// graveyard-exit path calls this — casts from the graveyard, returns to
+/// hand or battlefield, exiles from the graveyard, shuffles back into the
+/// library. Milling and discarding are arrivals, not exits.
+pub fn on_left_graveyard(g: &mut Game, whose: PlayerId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.permanents_of(whose).collect();
+    for w in watchers {
+        queue_trigger(g, w, TriggerKind::LeftGraveyard, None);
+    }
+}
+
+/// Move one card out of the graveyard, firing the leave-graveyard watchers.
+/// Multi-card exits (Elixir's shuffle-back) should instead move the cards
+/// and call [`on_left_graveyard`] once — "one or more cards" is one event.
+pub fn leave_graveyard(g: &mut Game, o: ObjId, dest: ZoneKey) {
+    debug_assert_eq!(g.zone_of(o), ZoneKind::Graveyard, "not a graveyard exit");
+    let whose = g.objects.zone_player[o.idx()];
+    g.move_to_zone(o, dest);
+    on_left_graveyard(g, whose);
+}
+
 /// Arm a floating "when <watched> dies this turn" watcher (Galuf's Final
 /// Act's granted dies-trigger). Lives in the command zone; when the watched
 /// object dies, `move_to_graveyard` turns it into a `Reflexive` pending

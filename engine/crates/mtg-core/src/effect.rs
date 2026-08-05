@@ -98,10 +98,13 @@ pub enum TriggerKind {
     /// The watcher's controller drew their third card this turn — fired
     /// exactly once, at the third draw (Astrologian's Planisphere).
     ThirdDraw = 23,
+    /// One or more cards left the watcher's controller's graveyard —
+    /// fired once per event via `rules::on_left_graveyard` (Fang).
+    LeftGraveyard = 24,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 23] = [
+    pub const ALL: [TriggerKind; 24] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -125,6 +128,7 @@ impl TriggerKind {
         TriggerKind::Reflexive,
         TriggerKind::YouCastCreature,
         TriggerKind::ThirdDraw,
+        TriggerKind::LeftGraveyard,
     ];
 
     #[inline(always)]
@@ -153,6 +157,7 @@ impl TriggerKind {
             21 => Some(TriggerKind::Reflexive),
             22 => Some(TriggerKind::YouCastCreature),
             23 => Some(TriggerKind::ThirdDraw),
+            24 => Some(TriggerKind::LeftGraveyard),
             _ => None,
         }
     }
@@ -182,6 +187,7 @@ impl TriggerKind {
             TriggerKind::Reflexive => "when you do",
             TriggerKind::YouCastCreature => "cast a creature spell",
             TriggerKind::ThirdDraw => "drew a third card",
+            TriggerKind::LeftGraveyard => "cards left the graveyard",
         }
     }
 }

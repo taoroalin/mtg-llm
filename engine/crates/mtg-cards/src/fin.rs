@@ -2247,6 +2247,12 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Clash of the Eikons",
         make: || Box::new(ClashOfTheEikons),
     },
+    // "Whenever one or more cards leave your graveyard, you draw a card and
+    // you lose 1 life. This ability triggers only once each turn."
+    NamedBehavior {
+        name: "Fang, Fearless l'Cie",
+        make: || Box::new(FangFearlessLCie),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -2426,7 +2432,11 @@ impl CardBehavior for EvilReawakened {
             return; // moved before resolution; fizzle
         }
         let owner = g.objects.owner[o.idx()];
-        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner));
+        mtg_core::rules::leave_graveyard(
+            g,
+            o,
+            mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner),
+        );
         g.set_controller(o, ctx.controller);
         g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
         if g.card(o).enters_tapped {
@@ -3630,7 +3640,11 @@ impl CardBehavior for RydiasReturn {
                 // graveyard in response is an illegal target (CR 608.2b).
                 if g.zone_of(o) == mtg_core::ids::ZoneKind::Graveyard {
                     let owner = g.objects.owner[o.idx()];
-                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+                    mtg_core::rules::leave_graveyard(
+                        g,
+                        o,
+                        mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner),
+                    );
                 }
             }
         }
@@ -3652,7 +3666,11 @@ impl CardBehavior for FightOn {
             if let Some(o) = t.object() {
                 if g.zone_of(o) == mtg_core::ids::ZoneKind::Graveyard {
                     let owner = g.objects.owner[o.idx()];
-                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+                    mtg_core::rules::leave_graveyard(
+                        g,
+                        o,
+                        mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner),
+                    );
                 }
             }
         }
@@ -4492,7 +4510,11 @@ impl CardBehavior for Yuna {
         if g.zone_of(o) != ZoneKind::Graveyard {
             return;
         }
-        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller));
+        mtg_core::rules::leave_graveyard(
+            g,
+            o,
+            mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller),
+        );
         g.set_controller(o, ctx.controller);
         g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
         let ts = g.next_timestamp();
@@ -5288,8 +5310,12 @@ impl CardBehavior for Elixir {
             .filter(|&o| !g.card(o).types.has(TypeSet::LAND))
             .collect();
         let n = cards.len() as i32;
-        for o in cards {
-            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+        for o in &cards {
+            g.move_to_zone(*o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+        }
+        if n > 0 {
+            // One shuffle-back is one "cards left your graveyard" event.
+            mtg_core::rules::on_left_graveyard(g, p);
         }
         mtg_core::rules::shuffle_library(g, p);
         mtg_core::rules::gain_life(g, p, n);
@@ -5417,7 +5443,11 @@ impl CardBehavior for Golbez {
                 }
                 let power = g.card(o).power.max(0) as i32;
                 let owner = g.objects.owner[o.idx()];
-                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    o,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
+                );
                 if Self::artifacts(g, ctx.controller) >= 8 {
                     g.lose_life(ctx.controller.opponent(), power);
                 }
@@ -5835,7 +5865,11 @@ impl CardBehavior for RagnarokDD {
         if let Some(o) = ctx.target(1).object() {
             if g.zone_of(o) == ZoneKind::Graveyard {
                 let p = ctx.controller;
-                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p));
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    o,
+                    mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p),
+                );
                 g.set_controller(o, p);
                 g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
                 let ts = g.next_timestamp();
@@ -6848,7 +6882,8 @@ impl CardBehavior for PhoenixDown {
                     return; // left the graveyard before resolution; fizzle
                 }
                 let owner = g.objects.owner[o.idx()];
-                g.move_to_zone(
+                mtg_core::rules::leave_graveyard(
+                    g,
                     o,
                     mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, owner),
                 );
@@ -9286,7 +9321,8 @@ impl CardBehavior for SquallSeedMercenary {
             TriggerKind::CombatDamageToPlayer => {
                 if let Some(o) = ctx.target(0).object() {
                     if g.zone_of(o) == ZoneKind::Graveyard {
-                        g.move_to_zone(
+                        mtg_core::rules::leave_graveyard(
+                            g,
                             o,
                             mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller),
                         );
@@ -10203,7 +10239,11 @@ impl CardBehavior for ShamblingCieth {
                 g.set_pool(p, pool);
                 if g.zone_of(source) == ZoneKind::Graveyard {
                     let owner = g.objects.owner[source.idx()];
-                    g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                    mtg_core::rules::leave_graveyard(
+                        g,
+                        source,
+                        mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
+                    );
                 }
             }
         }
@@ -10612,7 +10652,11 @@ impl CardBehavior for AncientAdamantoise {
         // "Exile it and create ten tapped Treasure tokens."
         if g.zone_of(source) == ZoneKind::Graveyard {
             let owner = g.objects.owner[source.idx()];
-            g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+            mtg_core::rules::leave_graveyard(
+                g,
+                source,
+                mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner),
+            );
         }
         let Some(card) = g.db.find_by_name("Treasure") else { return };
         for _ in 0..10 {
@@ -12221,7 +12265,11 @@ impl CardBehavior for RelentlessXAtm092 {
             return; // left the graveyard before resolution — fizzle
         }
         let owner = g.objects.owner[source.idx()];
-        g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        mtg_core::rules::leave_graveyard(
+            g,
+            source,
+            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+        );
         g.set_controller(source, owner);
         let ts = g.next_timestamp();
         g.set_obj_timestamp(source, ts);
@@ -12379,7 +12427,11 @@ impl CardBehavior for QutrubForayer {
                     return Resolution::Done;
                 }
                 let owner = g.objects.owner[o.idx()];
-                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    o,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner),
+                );
                 // "From a single graveyard" — the second pick stays home.
                 if Self::yard_cards(g, yard).is_empty() {
                     return Resolution::Done;
@@ -12390,7 +12442,11 @@ impl CardBehavior for QutrubForayer {
                 if let Pick::Object(o) = pick {
                     if g.zone_of(o) == ZoneKind::Graveyard {
                         let owner = g.objects.owner[o.idx()];
-                        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                        mtg_core::rules::leave_graveyard(
+                            g,
+                            o,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner),
+                        );
                     }
                 }
                 Resolution::Done
@@ -12881,7 +12937,11 @@ impl CardBehavior for EdenSeatOfTheSanctum {
         let Some(o) = ctx.target(0).object() else { return };
         if g.zone_of(o) == ZoneKind::Graveyard {
             let owner = g.objects.owner[o.idx()];
-            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            mtg_core::rules::leave_graveyard(
+                g,
+                o,
+                mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
+            );
         }
     }
 }
@@ -12964,7 +13024,11 @@ impl CardBehavior for RydiaSummonerOfMist {
             return; // left the graveyard (or a stale pairing): fizzle
         }
         let owner = g.objects.owner[o.idx()];
-        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        mtg_core::rules::leave_graveyard(
+            g,
+            o,
+            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+        );
         g.set_controller(o, ctx.controller);
         let ts = g.next_timestamp();
         g.set_obj_timestamp(o, ts);
@@ -13087,6 +13151,29 @@ impl CardBehavior for ClashOfTheEikons {
                 }
             }
         }
+    }
+}
+
+/// Fang, Fearless l'Cie: feeds on the archive's traffic — cards leaving
+/// your graveyard pay out a card and a point of blood, once a turn. (Her
+/// meld line with Vanille is reminder text for a pairing this engine does
+/// not model.)
+struct FangFearlessLCie;
+
+impl CardBehavior for FangFearlessLCie {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::LeftGraveyard
+    }
+    fn once_per_turn_trigger(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::LeftGraveyard
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::LeftGraveyard {
+            return;
+        }
+        mtg_core::rules::draw_card(g, ctx.controller);
+        g.lose_life(ctx.controller, 1);
+        mtg_core::rules::state_based_actions(g);
     }
 }
 
@@ -20762,6 +20849,58 @@ mod tests {
         assert_eq!(g.objects.damage[toad.idx()], 3, "took the 3/3's swing");
         assert_eq!(g.objects.x_value[saga1.idx()], 1, "one lore removed, no chapter");
         assert_eq!(g.objects.x_value[saga2.idx()], 2, "one lore added");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn fang_feeds_on_graveyard_traffic_once_a_turn() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "Fang, Fearless l'Cie", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let dead1 = g.create_object(
+            set.db.find_by_name("Cactuar").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let dead2 = g.create_object(
+            set.db.find_by_name("Gigantoad").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        // First exit this turn: draw a card, lose 1 life.
+        mtg_core::rules::leave_graveyard(
+            &mut g,
+            dead1,
+            ZoneKey::new(ZoneKind::Exile, PlayerId::P0),
+        );
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "parked land + Fang's card");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 19);
+        // Second exit the same turn: nothing — once each turn.
+        mtg_core::rules::leave_graveyard(
+            &mut g,
+            dead2,
+            ZoneKey::new(ZoneKind::Exile, PlayerId::P0),
+        );
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "the well is dry until next turn");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 19);
         g.assert_hash_consistent();
     }
 

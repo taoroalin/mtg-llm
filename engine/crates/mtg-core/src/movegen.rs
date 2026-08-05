@@ -2170,6 +2170,10 @@ pub fn perform_cast(
         }
     }
     g.move_to_zone(card, ZoneKey::new(ZoneKind::Stack, p));
+    if from_graveyard {
+        // A flashback cast is a graveyard exit (Fang's watchers).
+        rules::on_left_graveyard(g, g.objects.owner[card.idx()]);
+    }
     g.set_controller(card, p);
     g.set_stack_targets(card, targets);
     // The chosen mode and X live on the stack object; resolution reads
