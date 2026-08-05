@@ -76,10 +76,13 @@ pub enum TriggerKind {
     /// whether it cares (Sleep Magic's "when enchanted creature is dealt
     /// damage").
     TookDamage = 17,
+    /// The watcher's controller cast a spell they don't own (Vaan's
+    /// "whenever you cast a spell you don't own").
+    YouCastUnowned = 18,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 17] = [
+    pub const ALL: [TriggerKind; 18] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -97,6 +100,7 @@ impl TriggerKind {
         TriggerKind::YourArtifactEnters,
         TriggerKind::LosesControl,
         TriggerKind::TookDamage,
+        TriggerKind::YouCastUnowned,
     ];
 
     #[inline(always)]
@@ -119,6 +123,7 @@ impl TriggerKind {
             15 => Some(TriggerKind::YourArtifactEnters),
             16 => Some(TriggerKind::LosesControl),
             17 => Some(TriggerKind::TookDamage),
+            18 => Some(TriggerKind::YouCastUnowned),
             _ => None,
         }
     }
@@ -142,6 +147,7 @@ impl TriggerKind {
             TriggerKind::YourArtifactEnters => "an artifact entered",
             TriggerKind::LosesControl => "an opponent gained control from you",
             TriggerKind::TookDamage => "took damage",
+            TriggerKind::YouCastUnowned => "cast a spell you don't own",
         }
     }
 }

@@ -1462,85 +1462,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             x,
             cost_object,
         } => {
-            // Mana abilities resolve first, putting mana into the pool; the
-            // cost is then paid from the pool (CR 601.2g-h). Routing through the
-            // pool rather than cancelling taps against the cost directly is what
-            // makes leftover mana float for the rest of the step.
-            let mut pool = g.players[p.idx()].pool;
-            pay_taps(g, payment, &mut pool);
-            // A modal spell pays its mode's total cost, not the printed one;
-            // an X spell adds the chosen X as generic mana (CR 107.3); a
-            // flashback cast (recognizable by where the card is) pays the
-            // flashback cost instead of any of that.
-            let registry = g.behaviors.clone();
-            let from_graveyard = g.zone_of(*card) == ZoneKind::Graveyard;
-            let fb = registry
-                .get(g.card(*card).behavior)
-                .and_then(|b| b.flashback_cost(g, *card));
-            // A graveyard cast without flashback rides a battlefield grant:
-            // pay its tax and remember any enters-with-finality rider.
-            if from_graveyard && fb.is_none() {
-                let grant = grave_cast_grant_for(g, p, *card)
-                    .expect("a graveyard cast with neither flashback nor a grant");
-                if grant.extra_life > 0 {
-                    g.lose_life(p, grant.extra_life);
-                }
-                if grant.finality {
-                    let m = g.objects.turn_marks[card.idx()];
-                    g.set_turn_marks(*card, m | rules::MARK_FINALITY_ON_ENTER);
-                }
-            }
-            let mut cost = if from_graveyard && fb.is_some() {
-                fb.expect("checked")
-            } else {
-                registry
-                    .get(g.card(*card).behavior)
-                    .and_then(|b| b.mode_cost(g, *card, *mode))
-                    .unwrap_or(g.card(*card).mana_cost)
-            };
-            cost.generic = cost.generic.saturating_add(*x);
-            let cost = rules::effective_cast_cost(g, p, *card, cost);
-            let paid = pool.try_spend(&cost);
-            debug_assert!(paid, "move generator produced an unpayable payment");
-            g.set_pool(p, pool);
-
-            // Non-mana additional cost (kicker's sacrifice/bounce): paid while
-            // casting (CR 601.2h), before anyone can respond.
-            if let Some(co) = cost_object {
-                if let Some(b) = registry.get(g.card(*card).behavior) {
-                    b.pay_extra_cost(g, *card, *mode, *co);
-                }
-            }
-
-            {
-                let m = g.objects.turn_marks[card.idx()];
-                if m & rules::MARK_PLAYABLE_EXILE != 0 {
-                    g.set_turn_marks(*card, m & !rules::MARK_PLAYABLE_EXILE);
-                }
-            }
-            g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
-            g.set_controller(*card, p);
-            g.set_stack_targets(*card, targets);
-            // The chosen mode and X live on the stack object; resolution reads
-            // them back and finishing clears them. A flashback cast is marked
-            // so it leaves the stack to exile (CR 702.34a) and so "if this
-            // spell was cast from a graveyard" riders can see it.
-            g.set_ability_kind(*card, *mode);
-            g.set_x_value(*card, *x as u16);
-            if from_graveyard {
-                g.add_flag(*card, ObjFlags::FLASHBACK);
-            }
-            // Warded opposing targets get their say (CR 702.21a).
-            rules::fire_ward_triggers(g, *card, p);
-            if !g.card(*card).types.has(TypeSet::CREATURE) {
-                rules::on_cast_noncreature(g, p, *card);
-            }
-            {
-                // Floating "when you next cast" watchers see every cast.
-                rules::fire_cast_watchers(g, p, *card);
-            }
-            g.set_passes(0);
-            g.set_priority(p);
+            perform_cast(g, p, *card, payment, targets, *mode, *x, *cost_object, None);
         }
         Action::MakeChoice { object, pick } => {
             rules::apply_pick(g, *object, *pick);
@@ -1814,4 +1736,194 @@ pub fn apply_action(g: &mut Game, a: &Action) {
 #[inline]
 pub fn undo_action(g: &mut Game) {
     g.undo_frame();
+}
+
+
+/// How a resolution-time cast is paid ("you may cast it ...").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastGrant {
+    /// "... without paying its mana cost".
+    pub free: bool,
+    /// "... and mana of any type can be spent to cast it".
+    pub any_color: bool,
+    /// "If that spell would be put into a graveyard, exile it instead" —
+    /// carried by the same FLASHBACK mark real graveyard casts use.
+    pub exile_after: bool,
+}
+
+/// The one door every cast walks through: pay, move to the stack, stamp
+/// mode and X, fire wards and cast watchers. `grant` marks a cast made as
+/// part of a resolution (CR 608.2f) — timing rules don't apply and the
+/// grant decides the cost.
+#[allow(clippy::too_many_arguments)]
+pub fn perform_cast(
+    g: &mut Game,
+    p: PlayerId,
+    card: ObjId,
+    payment: &Payment,
+    targets: &[Target],
+    mode: u8,
+    x: u8,
+    cost_object: Option<ObjId>,
+    grant: Option<CastGrant>,
+) {
+    // Mana abilities resolve first, putting mana into the pool; the
+    // cost is then paid from the pool (CR 601.2g-h). Routing through the
+    // pool rather than cancelling taps against the cost directly is what
+    // makes leftover mana float for the rest of the step.
+    let mut pool = g.players[p.idx()].pool;
+    pay_taps(g, payment, &mut pool);
+    let registry = g.behaviors.clone();
+    let from_graveyard = g.zone_of(card) == ZoneKind::Graveyard;
+    let fb = registry
+        .get(g.card(card).behavior)
+        .and_then(|b| b.flashback_cost(g, card));
+    // A graveyard cast without flashback rides a battlefield grant (or a
+    // resolution grant): pay its tax and remember any finality rider.
+    if from_graveyard && fb.is_none() && grant.is_none() {
+        let g2 = grave_cast_grant_for(g, p, card)
+            .expect("a graveyard cast with neither flashback nor a grant");
+        if g2.extra_life > 0 {
+            g.lose_life(p, g2.extra_life);
+        }
+        if g2.finality {
+            let m = g.objects.turn_marks[card.idx()];
+            g.set_turn_marks(card, m | rules::MARK_FINALITY_ON_ENTER);
+        }
+    }
+    let mut cost = if let Some(gr) = grant {
+        if gr.free {
+            crate::mana::ManaCost::FREE
+        } else {
+            let base = registry
+                .get(g.card(card).behavior)
+                .and_then(|b| b.mode_cost(g, card, mode))
+                .unwrap_or(g.card(card).mana_cost);
+            if gr.any_color {
+                let mut c = crate::mana::ManaCost::FREE;
+                c.generic = base.mana_value();
+                c
+            } else {
+                base
+            }
+        }
+    } else if from_graveyard && fb.is_some() {
+        fb.expect("checked")
+    } else {
+        registry
+            .get(g.card(card).behavior)
+            .and_then(|b| b.mode_cost(g, card, mode))
+            .unwrap_or(g.card(card).mana_cost)
+    };
+    cost.generic = cost.generic.saturating_add(x);
+    // Cost reducers apply to any cast that pays mana (CR 601.2f); a free
+    // cast has nothing to reduce.
+    let cost = if grant.is_some_and(|gr| gr.free) {
+        cost
+    } else {
+        rules::effective_cast_cost(g, p, card, cost)
+    };
+    let paid = pool.try_spend(&cost);
+    debug_assert!(paid, "cast enumeration produced an unpayable payment");
+    g.set_pool(p, pool);
+
+    // Non-mana additional cost (kicker's sacrifice/bounce): paid while
+    // casting (CR 601.2h), before anyone can respond.
+    if let Some(co) = cost_object {
+        if let Some(b) = registry.get(g.card(card).behavior) {
+            b.pay_extra_cost(g, card, mode, co);
+        }
+    }
+
+    {
+        let m = g.objects.turn_marks[card.idx()];
+        if m & rules::MARK_PLAYABLE_EXILE != 0 {
+            g.set_turn_marks(card, m & !rules::MARK_PLAYABLE_EXILE);
+        }
+    }
+    g.move_to_zone(card, ZoneKey::new(ZoneKind::Stack, p));
+    g.set_controller(card, p);
+    g.set_stack_targets(card, targets);
+    // The chosen mode and X live on the stack object; resolution reads
+    // them back and finishing clears them. A flashback or exile-after cast
+    // is marked so it leaves the stack to exile (CR 702.34a) and so "if
+    // this spell was cast from a graveyard" riders can see it.
+    g.set_ability_kind(card, mode);
+    g.set_x_value(card, x as u16);
+    if from_graveyard || grant.is_some_and(|gr| gr.exile_after) {
+        g.add_flag(card, ObjFlags::FLASHBACK);
+    }
+    // A cast of a card you don't own has its own watchers (Vaan).
+    if p != g.objects.owner[card.idx()] && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+        for w in watchers {
+            rules::queue_trigger(g, w, crate::effect::TriggerKind::YouCastUnowned, None);
+        }
+    }
+    // Warded opposing targets get their say (CR 702.21a).
+    rules::fire_ward_triggers(g, card, p);
+    if !g.card(card).types.has(TypeSet::CREATURE) {
+        rules::on_cast_noncreature(g, p, card);
+    }
+    // Floating "when you next cast" watchers see every cast.
+    rules::fire_cast_watchers(g, p, card);
+    g.set_passes(0);
+    g.set_priority(p);
+}
+
+/// Every legal way to cast one specific card right now under a resolution
+/// grant (CR 608.2f): one action per mode x payment x target combination.
+/// X stays 0 — a cast "without paying its mana cost" fixes X at zero
+/// (CR 107.3i), and no granted cast in the pool wants a paid X.
+pub fn casts_of_card(g: &Game, o: ObjId, p: PlayerId, grant: CastGrant) -> Vec<Action> {
+    let card = g.card(o);
+    let registry = &g.behaviors;
+    let behavior = registry.get(card.behavior);
+    let options = mana_options(g, p);
+    let pool = g.players[p.idx()].pool;
+    let modes = behavior.map_or(0, |b| b.modes(g, o));
+    let mode_list: Vec<u8> = if modes == 0 { vec![0] } else { (0..modes).collect() };
+    let mut out = Vec::new();
+    for mode in mode_list {
+        let base = behavior
+            .and_then(|b| b.mode_cost(g, o, mode))
+            .unwrap_or(card.mana_cost);
+        let cost = if grant.free {
+            crate::mana::ManaCost::FREE
+        } else if grant.any_color {
+            let mut c = crate::mana::ManaCost::FREE;
+            c.generic = base.mana_value();
+            rules::effective_cast_cost(g, p, o, c)
+        } else {
+            rules::effective_cast_cost(g, p, o, base)
+        };
+        if !ManaSolver::can_pay(&options, &cost, &pool) {
+            continue;
+        }
+        let payments = if cost == crate::mana::ManaCost::FREE {
+            vec![Payment::default()]
+        } else {
+            ManaSolver::payments(&options, &cost, 4)
+        };
+        let reqs = if modes == 0 {
+            behavior.map_or(Vec::new(), |b| b.targets(g, o))
+        } else {
+            behavior.map_or(Vec::new(), |b| b.mode_targets(g, o, mode))
+        };
+        let combos =
+            target_combinations(g, &reqs, p, 16, behavior.map(|b| (b, o)));
+        for payment in &payments {
+            for targets in &combos {
+                out.push(Action::CastSpell {
+                    card: o,
+                    payment: payment.clone(),
+                    targets: targets.clone(),
+                    mode,
+                    x: 0,
+                    cost_object: None,
+                });
+            }
+        }
+    }
+    out
 }

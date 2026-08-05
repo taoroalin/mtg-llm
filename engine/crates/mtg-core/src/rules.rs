@@ -1869,7 +1869,15 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                     let dealer_controller = g.objects.controller[h.source.idx()];
                     let watchers: Vec<ObjId> = g.permanents_of(dealer_controller).collect();
                     for w in watchers {
-                        queue_trigger(g, w, TriggerKind::CombatDamageToPlayer, Some(h.source.0));
+                        let queued =
+                            queue_trigger(g, w, TriggerKind::CombatDamageToPlayer, Some(h.source.0));
+                        // The damage amount rides the trigger's combat_order
+                        // column ("mana value less than or equal to that
+                        // damage" riders, Buster Sword) — x already carries
+                        // the dealer's identity.
+                        for a in queued {
+                            g.set_combat_order(a, amt.min(u8::MAX as i32) as u8);
+                        }
                     }
                 }
             }

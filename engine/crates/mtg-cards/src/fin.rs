@@ -2018,6 +2018,41 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "The Masamune",
         make: || Box::new(TheMasamune { inner: Equipment::plain("{2}", (0, 0)) }),
     },
+    // "Blue Magic — When Quistis Trepe enters, you may cast target instant
+    // or sorcery card from a graveyard, and mana of any type can be spent
+    // to cast that spell. If that spell would be put into a graveyard,
+    // exile it instead."
+    NamedBehavior {
+        name: "Quistis Trepe",
+        make: || Box::new(QuistisTrepe),
+    },
+    // "Whenever a creature you control attacks alone, it gains double
+    // strike until end of turn. / Fire Cross — Whenever Seifer Almasy deals
+    // combat damage to a player, you may cast target instant or sorcery
+    // card with mana value 3 or less from your graveyard without paying its
+    // mana cost. If that spell would be put into your graveyard, exile it
+    // instead."
+    NamedBehavior {
+        name: "Seifer Almasy",
+        make: || Box::new(SeiferAlmasy),
+    },
+    // "Whenever one or more Scouts, Pirates, and/or Rogues you control deal
+    // combat damage to a player, exile the top card of that player's
+    // library. You may cast it. If you don't, create a Treasure token. /
+    // Whenever you cast a spell you don't own, put a +1/+1 counter on each
+    // Scout, Pirate, and Rogue you control."
+    NamedBehavior {
+        name: "Vaan, Street Thief",
+        make: || Box::new(VaanStreetThief),
+    },
+    // "Equipped creature gets +3/+2. / Whenever equipped creature deals
+    // combat damage to a player, draw a card, then you may cast a spell
+    // from your hand with mana value less than or equal to that damage
+    // without paying its mana cost. / Equip {2}"
+    NamedBehavior {
+        name: "Buster Sword",
+        make: || Box::new(BusterSword { inner: Equipment::plain("{2}", (3, 2)) }),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -10765,6 +10800,423 @@ impl CardBehavior for TheMasamune {
     }
 }
 
+// ------------------------------------------------ casts during resolutions
+
+use mtg_core::movegen::CastGrant;
+
+/// Picks for "you may cast <card> as part of this resolution" — one index
+/// per legal (mode, payment, targets) combination, plus Decline.
+fn resolution_cast_picks(g: &Game, card: ObjId, p: PlayerId, grant: CastGrant) -> Vec<Pick> {
+    let n = mtg_core::movegen::casts_of_card(g, card, p, grant).len();
+    let mut picks: Vec<Pick> =
+        (0..n.min(u8::MAX as usize)).map(|i| Pick::Index(i as u8)).collect();
+    picks.push(Pick::Decline);
+    picks
+}
+
+/// Apply pick `i` of the same enumeration. Returns false on Decline or a
+/// stale index.
+fn resolution_cast_apply(g: &mut Game, card: ObjId, p: PlayerId, grant: CastGrant, i: u8) -> bool {
+    let acts = mtg_core::movegen::casts_of_card(g, card, p, grant);
+    if let Some(mtg_core::movegen::Action::CastSpell {
+        card, payment, targets, mode, x, cost_object,
+    }) = acts.get(i as usize)
+    {
+        mtg_core::movegen::perform_cast(
+            g, p, *card, payment, targets, *mode, *x, *cost_object, Some(grant),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn is_instant_or_sorcery(g: &Game, o: ObjId) -> bool {
+    let ty = g.card(o).types;
+    ty.has(TypeSet::INSTANT) || ty.has(TypeSet::SORCERY)
+}
+
+/// Quistis Trepe: Blue Magic — replay someone's instant or sorcery out of
+/// a graveyard on entry, colors optional, exile guaranteed.
+struct QuistisTrepe;
+
+const QUISTIS_GRANT: CastGrant = CastGrant { free: false, any_color: true, exile_after: true };
+
+impl CardBehavior for QuistisTrepe {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::EntersBattlefield {
+            return true;
+        }
+        matches!(t, Target::Object(o) if is_instant_or_sorcery(g, o))
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let Some(o) = ctx.target(0).object() else {
+            return Resolution::Done;
+        };
+        if g.zone_of(o) != ZoneKind::Graveyard
+            || mtg_core::movegen::casts_of_card(g, o, ctx.controller, QUISTIS_GRANT).is_empty()
+        {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        let Some((watcher, _, _)) = mtg_core::rules::pending_choice(g) else {
+            return vec![Pick::Decline];
+        };
+        let Some(o) = g.stack_targets(watcher).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        resolution_cast_picks(g, o, g.controller(watcher), QUISTIS_GRANT)
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let (Pick::Index(i), Some(o)) = (pick, ctx.target(0).object()) {
+            resolution_cast_apply(g, o, ctx.controller, QUISTIS_GRANT, i);
+        }
+        Resolution::Done
+    }
+}
+
+/// Seifer Almasy: lone attackers cut twice, and Fire Cross replays a cheap
+/// spell from your graveyard for free when he connects.
+struct SeiferAlmasy;
+
+const SEIFER_GRANT: CastGrant = CastGrant { free: true, any_color: false, exile_after: true };
+
+impl CardBehavior for SeiferAlmasy {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YouAttack | TriggerKind::CombatDamageToPlayer)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        match kind {
+            TriggerKind::YouAttack => {
+                g.battlefield()
+                    .iter()
+                    .filter(|&&o| g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING))
+                    .count()
+                    == 1
+            }
+            TriggerKind::CombatDamageToPlayer => x == Some(source.0),
+            _ => true,
+        }
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::CombatDamageToPlayer {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return true;
+        }
+        matches!(t, Target::Object(o)
+            if is_instant_or_sorcery(g, o) && g.card(o).mana_cost.mana_value() <= 3)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::YouAttack => {
+                let attackers: Vec<ObjId> = g
+                    .battlefield()
+                    .iter()
+                    .copied()
+                    .filter(|&o| g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING))
+                    .collect();
+                if let [lone] = attackers.as_slice() {
+                    g.grant_keywords_until_eot(*lone, Keywords::DOUBLE_STRIKE);
+                }
+                Resolution::Done
+            }
+            TriggerKind::CombatDamageToPlayer => {
+                let Some(o) = ctx.target(0).object() else {
+                    return Resolution::Done;
+                };
+                if g.zone_of(o) != ZoneKind::Graveyard {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        let Some((watcher, _, _)) = mtg_core::rules::pending_choice(g) else {
+            return vec![Pick::Decline];
+        };
+        let Some(o) = g.stack_targets(watcher).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        resolution_cast_picks(g, o, g.controller(watcher), SEIFER_GRANT)
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let (Pick::Index(i), Some(o)) = (pick, ctx.target(0).object()) {
+            resolution_cast_apply(g, o, ctx.controller, SEIFER_GRANT, i);
+        }
+        Resolution::Done
+    }
+}
+
+/// Vaan, Street Thief: his crew's connects steal the top of the victim's
+/// library — cast it now or fence it for a Treasure — and casting what you
+/// don't own emboldens every Scout, Pirate, and Rogue you run.
+struct VaanStreetThief;
+
+const VAAN_GRANT: CastGrant = CastGrant { free: false, any_color: false, exile_after: false };
+
+fn is_vaan_crew(g: &Game, o: ObjId) -> bool {
+    has_subtype(g, o, "Scout") || has_subtype(g, o, "Pirate") || has_subtype(g, o, "Rogue")
+}
+
+impl CardBehavior for VaanStreetThief {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::CombatDamageToPlayer | TriggerKind::YouCastUnowned)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return true;
+        }
+        let Some(v) = x else { return false };
+        let dealer = ObjId(v);
+        if g.controller(dealer) != g.controller(source) || !is_vaan_crew(g, dealer) {
+            return false;
+        }
+        // "One or more ... deal combat damage" is one event: a second
+        // qualifying dealer in the same damage batch is folded into the
+        // trigger already pending.
+        let me = g.controller(source);
+        !g.zone(ZoneKind::PendingTrigger, me).iter().any(|&t| {
+            g.objects.card[t.idx()] == g.objects.card[source.idx()]
+                && g.objects.ability_kind[t.idx()] & 0x1F
+                    == TriggerKind::CombatDamageToPlayer as u8
+        })
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::YouCastUnowned => {
+                let crew: Vec<ObjId> = g
+                    .permanents_of(ctx.controller)
+                    .filter(|&o| is_vaan_crew(g, o))
+                    .collect();
+                for o in crew {
+                    mtg_core::rules::put_plus_counters(g, o, 1);
+                }
+                Resolution::Done
+            }
+            TriggerKind::CombatDamageToPlayer => {
+                let victim = ctx.controller.opponent();
+                let Some(&top) = g.library(victim).last() else {
+                    return Resolution::Done;
+                };
+                let owner = g.objects.owner[top.idx()];
+                g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                // Remember the loot in the watcher's own target slot.
+                g.set_stack_targets(ctx.source, &[Target::Object(top)]);
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        let Some((watcher, _, _)) = mtg_core::rules::pending_choice(g) else {
+            return vec![Pick::Decline];
+        };
+        let Some(o) = g.stack_targets(watcher).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        resolution_cast_picks(g, o, g.controller(watcher), VAAN_GRANT)
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let loot = g.stack_targets(ctx.source).first().and_then(|t| t.object());
+        let cast = match (pick, loot) {
+            (Pick::Index(i), Some(o)) => {
+                resolution_cast_apply(g, o, ctx.controller, VAAN_GRANT, i)
+            }
+            _ => false,
+        };
+        if !cast {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You },
+            );
+        }
+        Resolution::Done
+    }
+}
+
+/// Buster Sword: the bearer's connects draw a card and swing the sword's
+/// weight in free spellwork from your hand.
+struct BusterSword {
+    inner: Equipment,
+}
+
+const BUSTER_GRANT: CastGrant = CastGrant { free: true, any_color: false, exile_after: false };
+
+impl BusterSword {
+    /// Flattened (card, cast-option) list for hand cards within the damage
+    /// budget — recomputed identically at options and resume time.
+    fn hand_casts(g: &Game, p: PlayerId, max_mv: u8) -> Vec<(ObjId, usize)> {
+        let mut out = Vec::new();
+        let hand: Vec<ObjId> = g.hand(p).to_vec();
+        for o in hand {
+            if g.card(o).mana_cost.mana_value() > max_mv {
+                continue;
+            }
+            let n = mtg_core::movegen::casts_of_card(g, o, p, BUSTER_GRANT).len();
+            for i in 0..n {
+                out.push((o, i));
+            }
+        }
+        out
+    }
+}
+
+impl CardBehavior for BusterSword {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.inner.static_pt_bonus(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::CombatDamageToPlayer
+            || (g.objects.attached_to[source.idx()].is_some()
+                && x == Some(g.objects.attached_to[source.idx()].0))
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        mtg_core::rules::draw_card(g, ctx.controller);
+        let budget = g.objects.combat_order[ctx.source.idx()];
+        if budget == 0 || Self::hand_casts(g, ctx.controller, budget).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        let Some((watcher, _, _)) = mtg_core::rules::pending_choice(g) else {
+            return vec![Pick::Decline];
+        };
+        let budget = g.objects.combat_order[watcher.idx()];
+        let n = BusterSword::hand_casts(g, g.controller(watcher), budget).len();
+        let mut picks: Vec<Pick> =
+            (0..n.min(u8::MAX as usize)).map(|i| Pick::Index(i as u8)).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Index(i) = pick {
+            let budget = g.objects.combat_order[ctx.source.idx()];
+            if let Some(&(card, opt)) =
+                BusterSword::hand_casts(g, ctx.controller, budget).get(i as usize)
+            {
+                let acts = mtg_core::movegen::casts_of_card(g, card, ctx.controller, BUSTER_GRANT);
+                if let Some(mtg_core::movegen::Action::CastSpell {
+                    card, payment, targets, mode, x, cost_object,
+                }) = acts.get(opt)
+                {
+                    mtg_core::movegen::perform_cast(
+                        g,
+                        ctx.controller,
+                        *card,
+                        payment,
+                        targets,
+                        *mode,
+                        *x,
+                        *cost_object,
+                        Some(BUSTER_GRANT),
+                    );
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -12451,7 +12903,7 @@ mod tests {
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
         // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Vaan, Street Thief", 4)]).unwrap_err();
+        let err = crate::build_deck(&set.db, &[("Sephiroth, Fabled SOLDIER", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -17013,6 +17465,219 @@ mod tests {
             2,
             "the Rat Tail trigger fired twice"
         );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn quistis_replays_from_any_graveyard() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let overkill_id = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(
+            overkill_id,
+            PlayerId::P1,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1),
+            false,
+        );
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        for _ in 0..3 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        enter(&mut g, &set, "Quistis Trepe", PlayerId::P0);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(spell)]))
+            .expect("the buried Overkill is a target")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack_until_choice(&mut g);
+        // Blue Magic: cast it — Islands pay {2}{B} because mana of any type
+        // can be spent.
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("casting is offered")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        // The pick's index is opaque, so the victim may be either creature —
+        // the pin is that the replayed removal resolved and killed one.
+        let survivors = g.battlefield().iter().filter(|&&o| g.is_creature(o)).count();
+        assert_eq!(survivors, 1, "the replayed removal resolved");
+        let _ = toad;
+        assert_eq!(g.zone_of(spell), ZoneKind::Exile, "and was exiled, not re-buried");
+        assert_eq!(g.controller(spell), PlayerId::P0, "cast under her keeper's control");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn seifer_fire_cross_replays_for_free() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let seifer = put(&mut g, &set, "Seifer Almasy", PlayerId::P0);
+        let overkill_id = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(
+            overkill_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        // No lands at all: the cast is free.
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            seifer,
+            TriggerKind::CombatDamageToPlayer,
+            Some(seifer.0),
+        );
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(spell)]))
+            .expect("the graveyard Overkill is a target")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack_until_choice(&mut g);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("the free cast is offered")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        let survivors = g.battlefield().iter().filter(|&&o| g.is_creature(o)).count();
+        assert_eq!(survivors, 1, "Fire Cross burned one down for free");
+        let _ = toad;
+        assert_eq!(g.zone_of(spell), ZoneKind::Exile);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn vaan_steals_casts_and_emboldens_the_crew() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let vaan = put(&mut g, &set, "Vaan, Street Thief", PlayerId::P0);
+        let loot = lib_card(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                g.create_object(forest_id, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        // Wait — the loot must stay on top of the victim's library.
+        let loot2 = lib_card(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let _ = loot;
+        let loot = loot2;
+        // A parked land drop keeps the driver inside the turn.
+        g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            vaan,
+            TriggerKind::CombatDamageToPlayer,
+            Some(vaan.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        assert_eq!(g.zone_of(loot), ZoneKind::Exile, "the top card is lifted");
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("casting the stolen card is offered")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(loot), "the stolen summon resolved");
+        assert_eq!(g.controller(loot), PlayerId::P0, "under the thief's control");
+        assert_eq!(g.objects.owner[loot.idx()], PlayerId::P1, "still owned by its victim");
+        assert_eq!(
+            g.objects.plus_counters[vaan.idx()],
+            1,
+            "casting what you don't own emboldens the crew"
+        );
+
+        // Fencing instead: decline and take the Treasure.
+        lib_card(&mut g, &set, "Forest", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            vaan,
+            TriggerKind::CombatDamageToPlayer,
+            Some(vaan.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        let decline = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Decline, .. }))
+            .expect("fencing is always an option")
+            .clone();
+        apply_action(&mut g, &decline);
+        resolve_stack(&mut g);
+        assert_eq!(
+            count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure"),
+            1,
+            "declined loot fences for a Treasure"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn buster_sword_swings_free_spells_from_hand() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let sword = put(&mut g, &set, "Buster Sword", PlayerId::P0);
+        g.set_attached_to(sword, bearer);
+        let guard_id = set.db.find_by_name("Dwarven Castle Guard").unwrap();
+        let freebie = g.create_object(
+            guard_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer]));
+        resolve_stack_until_choice(&mut g);
+        // 7 combat damage dealt: the budget covers the two-mana Guard.
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 13, "4 + 3 from the sword");
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("the free cast is offered")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(freebie), "cast for free off the sword's swing");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "and the draw stayed in hand");
         g.assert_hash_consistent();
     }
 
