@@ -32,9 +32,10 @@ pub const fn mix64(mut z: u64) -> u64 {
 }
 
 bitflags_lite! {
-    /// Per-object mutable flags. Packed into one `u16` so the whole flag word is
-    /// a single hash input and a single journal entry.
-    pub struct ObjFlags: u16 {
+    /// Per-object mutable flags. Packed into one word so the whole flag word is
+    /// a single hash input and a single journal entry. The signature packs this
+    /// at bit 40 of word `a`, so at most 24 bits may ever be defined.
+    pub struct ObjFlags: u32 {
         const TAPPED           = 1 << 0;
         /// Entered the battlefield this turn and has not been controlled since
         /// the turn began (CR 302.6).
@@ -76,6 +77,15 @@ bitflags_lite! {
         /// "Return those creatures to their owner's hand at the beginning of
         /// the next end step" — the bounce sibling of SAC_AT_END_STEP.
         const RETURN_AT_END_STEP = 1 << 15;
+        /// A "gain control ... until end of turn" effect holds this permanent
+        /// (CR 611.2c). Cleanup ends the effect: control reverts to the owner
+        /// — sound while the pool has no permanent control-change effects,
+        /// since once every until-EOT effect ends, layer 2 is empty and
+        /// control falls back to the default (CR 613.7).
+        const CONTROL_UNTIL_EOT = 1 << 16;
+        /// "Unattach it at the beginning of the next end step" — the
+        /// Equipment sibling of SAC_AT_END_STEP (CR 603.7).
+        const UNATTACH_AT_END_STEP = 1 << 17;
     }
 }
 
@@ -120,6 +130,7 @@ pub enum PlayerField {
     Lost,
     DrewFromEmpty,
     LifeGainedThisTurn,
+    FlippedCoinsThisTurn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,6 +234,10 @@ pub struct PlayerState {
     /// Set when a draw was attempted from an empty library; the loss is applied
     /// by state-based actions, not immediately (CR 104.3c).
     pub drew_from_empty: bool,
+    /// Whether this player has flipped one or more coins this turn ("the
+    /// first time you flip ... each turn" watchers). Reset at each turn's
+    /// start.
+    pub flipped_coins_this_turn: bool,
 }
 
 impl Default for PlayerState {
@@ -236,6 +251,7 @@ impl Default for PlayerState {
             lost: false,
             drew_from_empty: false,
             life_gained_this_turn: 0,
+            flipped_coins_this_turn: false,
         }
     }
 }
@@ -519,7 +535,7 @@ impl Game {
                     ObjField::Controller => self.objects.controller[i] = PlayerId(old as u8),
                     ObjField::Zone => self.objects.zone[i] = old as u8,
                     ObjField::ZonePlayer => self.objects.zone_player[i] = PlayerId(old as u8),
-                    ObjField::Flags => self.objects.flags[i] = ObjFlags(old as u16),
+                    ObjField::Flags => self.objects.flags[i] = ObjFlags(old),
                     ObjField::Damage => self.objects.damage[i] = old as u16,
                     ObjField::PlusCounters => self.objects.plus_counters[i] = old as i32 as i16,
                     ObjField::AttachedTo => self.objects.attached_to[i] = ObjId(old as u16),
@@ -552,6 +568,7 @@ impl Game {
                     PlayerField::Lost => p.lost = old != 0,
                     PlayerField::DrewFromEmpty => p.drew_from_empty = old != 0,
                     PlayerField::LifeGainedThisTurn => p.life_gained_this_turn = old,
+                    PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn = old != 0,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -672,7 +689,7 @@ impl Game {
             ObjField::Controller => o.controller[i] = PlayerId(new as u8),
             ObjField::Zone => o.zone[i] = new as u8,
             ObjField::ZonePlayer => o.zone_player[i] = PlayerId(new as u8),
-            ObjField::Flags => o.flags[i] = ObjFlags(new as u16),
+            ObjField::Flags => o.flags[i] = ObjFlags(new),
             ObjField::Damage => o.damage[i] = new as u16,
             ObjField::PlusCounters => o.plus_counters[i] = new as i32 as i16,
             ObjField::AttachedTo => o.attached_to[i] = ObjId(new as u16),
@@ -763,6 +780,7 @@ impl Game {
             PlayerField::Lost => p.lost as i32,
             PlayerField::DrewFromEmpty => p.drew_from_empty as i32,
             PlayerField::LifeGainedThisTurn => p.life_gained_this_turn,
+            PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn as i32,
         };
         if old == new {
             return;
@@ -777,6 +795,7 @@ impl Game {
             PlayerField::Lost => p.lost = new != 0,
             PlayerField::DrewFromEmpty => p.drew_from_empty = new != 0,
             PlayerField::LifeGainedThisTurn => p.life_gained_this_turn = new,
+            PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn = new != 0,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -810,6 +829,10 @@ impl Game {
     #[inline]
     pub fn set_life_gained_this_turn(&mut self, p: PlayerId, v: i32) {
         self.set_player(p, PlayerField::LifeGainedThisTurn, v);
+    }
+    #[inline]
+    pub fn set_flipped_coins_this_turn(&mut self, p: PlayerId, v: bool) {
+        self.set_player(p, PlayerField::FlippedCoinsThisTurn, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1362,6 +1385,11 @@ impl Game {
                 p,
                 PlayerField::LifeGainedThisTurn,
                 ps.life_gained_this_turn,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::FlippedCoinsThisTurn,
+                ps.flipped_coins_this_turn as i32,
             ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }

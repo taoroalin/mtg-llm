@@ -1565,6 +1565,43 @@ const BEHAVIORS: &[NamedBehavior] = &[
             )
         },
     },
+    // "When Zidane enters, gain control of target creature an opponent
+    // controls until end of turn. Untap it. It gains lifelink and haste
+    // until end of turn. / Whenever an opponent gains control of a permanent
+    // from you, you create a Treasure token."
+    NamedBehavior {
+        name: "Zidane, Tantalus Thief",
+        make: || Box::new(ZidaneTantalusThief),
+    },
+    // "Gain control of target creature until end of turn. Untap that
+    // creature. It gains haste until end of turn. You may attach an
+    // Equipment you control to that creature. If you do, unattach it at the
+    // beginning of the next end step."
+    NamedBehavior {
+        name: "Unexpected Request",
+        make: || Box::new(UnexpectedRequest),
+    },
+    // "Choose target creature you control and target Equipment. Gain control
+    // of that Equipment until end of turn. Attach it to the chosen creature.
+    // When you lose control of that Equipment this turn, if it's attached to
+    // a creature you control, unattach it."
+    NamedBehavior {
+        name: "Stolen Uniform",
+        make: || Box::new(StolenUniform),
+    },
+    // "When Edgar enters, draw a card for each artifact you control. /
+    // Two-Headed Coin — The first time you flip one or more coins each turn,
+    // those coins come up heads and you win those flips."
+    NamedBehavior {
+        name: "Edgar, King of Figaro",
+        make: || Box::new(EdgarKingOfFigaro),
+    },
+    // "{T}: Add {C}. / {2}, {T}: Flip a coin. If you win the flip, create a
+    // Treasure token. / {3}, {T}, Sacrifice two artifacts: Draw a card."
+    NamedBehavior {
+        name: "The Gold Saucer",
+        make: || Box::new(TheGoldSaucer),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -7573,6 +7610,197 @@ impl CardBehavior for Shantotto {
     }
 }
 
+// ------------------------------------------------- control changes and coins
+
+/// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
+/// lifelink + haste, back at cleanup), and every time an opponent takes a
+/// permanent *from* you — including taking back what Zidane borrowed when
+/// the until-end-of-turn effect expires — you pocket a Treasure.
+struct ZidaneTantalusThief;
+
+impl CardBehavior for ZidaneTantalusThief {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::LosesControl)
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                if let Some(t) = ctx.target(0).object() {
+                    if g.on_battlefield(t) {
+                        mtg_core::rules::gain_control(g, t, ctx.controller, true);
+                        mtg_core::rules::untap(g, t);
+                        g.grant_keywords_until_eot(t, Keywords::LIFELINK.union(Keywords::HASTE));
+                    }
+                }
+            }
+            TriggerKind::LosesControl => {
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You },
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Unexpected Request: threaten target creature; optionally strap one of
+/// your Equipment onto it, taking the Equipment back at the next end step.
+struct UnexpectedRequest;
+
+fn equipment_of(g: &Game, p: PlayerId) -> Vec<ObjId> {
+    g.permanents_of(p).filter(|&o| has_subtype(g, o, "Equipment")).collect()
+}
+
+impl CardBehavior for UnexpectedRequest {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(t) = ctx.target(0).object() else {
+            return Resolution::Done;
+        };
+        if !g.on_battlefield(t) {
+            return Resolution::Done;
+        }
+        mtg_core::rules::gain_control(g, t, ctx.controller, true);
+        mtg_core::rules::untap(g, t);
+        g.grant_keywords_until_eot(t, Keywords::HASTE);
+        if equipment_of(g, ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let mut picks: Vec<Pick> =
+            equipment_of(g, g.controller(source)).into_iter().map(Pick::Object).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(e) = pick {
+            if let Some(t) = ctx.target(0).object() {
+                if g.on_battlefield(t) && g.on_battlefield(e) {
+                    g.set_attached_to(e, t);
+                    // "If you do, unattach it at the beginning of the next
+                    // end step" — a delayed one-shot (CR 603.7).
+                    g.add_flag(e, mtg_core::state::ObjFlags::UNATTACH_AT_END_STEP);
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Stolen Uniform: borrow any Equipment for the turn and strap it onto one
+/// of your creatures; the armed rider slides it off if you lose the
+/// Equipment again this turn while it sits on your creature.
+struct StolenUniform;
+
+impl CardBehavior for StolenUniform {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![
+            TargetRequirement::new(TargetKind::Creature).yours(),
+            TargetRequirement::new(TargetKind::Artifact),
+        ]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, idx: usize, t: Target) -> bool {
+        match (idx, t) {
+            (1, Target::Object(o)) => has_subtype(g, o, "Equipment"),
+            _ => true,
+        }
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(e) = ctx.target(1).object() else {
+            return;
+        };
+        if !g.on_battlefield(e) {
+            return;
+        }
+        mtg_core::rules::gain_control(g, e, ctx.controller, true);
+        // Arm "when you lose control of that Equipment this turn" before
+        // anything else can move it.
+        let m = g.objects.turn_marks[e.idx()];
+        g.set_turn_marks(e, m | mtg_core::rules::MARK_UNATTACH_ON_LOSS);
+        // A partially-fizzled resolution still does what it can (CR 608.2c):
+        // the Equipment is stolen even if the chosen creature is gone.
+        if let Some(c) = ctx.target(0).object() {
+            if g.on_battlefield(c) && g.is_creature(c) {
+                g.set_attached_to(e, c);
+            }
+        }
+    }
+}
+
+/// Edgar, King of Figaro: ETB draws per artifact; Two-Headed Coin rigs his
+/// controller's first coin-flip event each turn.
+struct EdgarKingOfFigaro;
+
+impl CardBehavior for EdgarKingOfFigaro {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        let n = count_of(g, ctx.controller, |g, o| g.card(o).types.has(TypeSet::ARTIFACT));
+        for _ in 0..n {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+    }
+    fn rigs_first_coin_flip(&self, g: &Game, self_obj: ObjId, p: PlayerId) -> bool {
+        g.controller(self_obj) == p
+    }
+}
+
+/// The Gold Saucer: gamble a coin for a Treasure, or cash in two artifacts
+/// for a card. The "{T}: Add {C}" half is data.
+struct TheGoldSaucer;
+
+fn is_artifact(g: &Game, o: ObjId) -> bool {
+    g.card(o).types.has(TypeSet::ARTIFACT)
+}
+
+impl CardBehavior for TheGoldSaucer {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![
+            AbilitySpec::new("{2}").tap(),
+            AbilitySpec::new("{3}").tap().sac_others(is_artifact, 2),
+        ]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        match index {
+            0 => {
+                if mtg_core::rules::flip_coins(g, ctx.controller, 1) == 1 {
+                    apply_effect(
+                        g,
+                        ctx,
+                        &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You },
+                    );
+                }
+            }
+            1 => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8227,7 +8455,7 @@ mod tests {
         let act = actions
             .iter()
             .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice, .. }
-                if *source == ahriman && *sacrifice == Some(fodder)))
+                if *source == ahriman && sacrifice.as_slice() == [fodder]))
             .expect("sacrifice choice enumerated")
             .clone();
         apply_action(&mut g, &act);
@@ -8238,7 +8466,7 @@ mod tests {
         let solo_actions = legal_actions(&g, &c);
         assert!(
             !solo_actions.iter().any(|a| matches!(a, Action::ActivateAbility { sacrifice, .. }
-                if *sacrifice == Some(ahriman))),
+                if sacrifice.contains(&ahriman))),
             "'another' excludes the source"
         );
     }
@@ -10005,8 +10233,8 @@ mod tests {
         let c = ConstraintSet::new();
         let act = legal_actions(&g, &c)
             .iter()
-            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice: Some(s), .. }
-                if *source == train && *s == fodder))
+            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice, .. }
+                if *source == train && sacrifice.as_slice() == [fodder]))
             .expect("the sacrifice activation is offered")
             .clone();
         apply_action(&mut g, &act);
@@ -11560,5 +11788,263 @@ mod tests {
         assert_eq!(g.objects.counter_keywords[toad.idx()], 0);
         assert_eq!(g.objects.eot_power[toad.idx()], 0);
         g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn zidane_threatens_and_treasures_when_control_reverts() {
+        let set = fin();
+        let mut g = game(&set);
+        // Libraries so the next draw steps do not deck anyone.
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..10 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.add_flag(toad, mtg_core::state::ObjFlags::TAPPED);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let id = set.db.find_by_name("Zidane, Tantalus Thief").unwrap();
+        let zidane = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            false,
+        );
+        g.add_flag(zidane, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(&mut g, zidane);
+        resolve_stack(&mut g);
+
+        assert_eq!(g.controller(toad), PlayerId::P0, "threatened");
+        assert!(!g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "untapped by the theft");
+        assert!(
+            g.has_flag(toad, mtg_core::state::ObjFlags::SUMMONING_SICK),
+            "not under the thief's control since the turn began (CR 302.6)"
+        );
+        let kw = mtg_core::rules::derived_keywords(&g, toad);
+        assert!(kw.has(Keywords::LIFELINK) && kw.has(Keywords::HASTE));
+        g.assert_hash_consistent();
+
+        // Turn ends: cleanup gives the toad back, and that revert is an
+        // opponent gaining control of a permanent from you — the Treasure
+        // clause pays out during the cleanup trigger round (CR 514.3a).
+        pass_turn(&mut g);
+        assert_eq!(g.controller(toad), PlayerId::P1, "returned at cleanup");
+        // (The revert marks the toad summoning-sick, but pass_turn has already
+        // run P1's untap step, which rightly clears it for its new turn.)
+        let treasures = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure");
+        assert_eq!(treasures, 1, "the revert pays out");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn unexpected_request_lends_an_equipment_until_end_step() {
+        let set = fin();
+        let mut g = game(&set);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let fist = put(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Unexpected Request").unwrap();
+        let spell = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(toad)]))
+            .expect("Unexpected Request castable at the opposing creature")
+            .clone();
+        apply_action(&mut g, &cast);
+        settle(&mut g);
+
+        // "You may attach an Equipment you control" is a real pick.
+        let actions = legal_actions(&g, &c);
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::MakeChoice { pick: Pick::Decline, .. })),
+            "declining the attach is always an option: {actions:?}"
+        );
+        let attach = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == fist))
+            .expect("attaching the Fist is offered")
+            .clone();
+        apply_action(&mut g, &attach);
+
+        assert_eq!(g.controller(toad), PlayerId::P0, "borrowed");
+        assert!(mtg_core::rules::derived_keywords(&g, toad).has(Keywords::HASTE));
+        assert_eq!(g.objects.attached_to[fist.idx()], toad);
+        g.assert_hash_consistent();
+
+        // The next end step takes the Fist back; cleanup returns the toad.
+        pass_turn(&mut g);
+        assert!(g.objects.attached_to[fist.idx()].is_none(), "unattached at the end step");
+        assert!(g.on_battlefield(fist));
+        assert_eq!(g.controller(fist), PlayerId::P0, "the Fist itself never changed hands");
+        assert_eq!(g.controller(toad), PlayerId::P1, "the toad went home at cleanup");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn stolen_uniform_takes_back_the_equipment_on_control_loss() {
+        let set = fin();
+        let mut g = game(&set);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let fist = put(&mut g, &set, "Monk's Fist", PlayerId::P1);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        let id = set.db.find_by_name("Stolen Uniform").unwrap();
+        let spell = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell
+                    && targets.as_slice() == [Target::Object(bearer), Target::Object(fist)]))
+            .expect("Stolen Uniform castable at my creature and their Equipment")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+
+        assert_eq!(g.controller(fist), PlayerId::P0, "the Equipment is borrowed");
+        assert_eq!(g.objects.attached_to[fist.idx()], bearer, "and strapped on");
+        g.assert_hash_consistent();
+
+        // Cleanup: control reverts to the owner — "you lose control of that
+        // Equipment this turn" — and since it sits on a creature you still
+        // control, the armed rider slides it off.
+        pass_turn(&mut g);
+        assert_eq!(g.controller(fist), PlayerId::P1, "back with its owner");
+        assert!(g.objects.attached_to[fist.idx()].is_none(), "and unattached");
+        assert_eq!(g.controller(bearer), PlayerId::P0, "the bearer never moved");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn edgar_draws_per_artifact_and_rigs_the_first_flip() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for _ in 0..5 {
+            g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        put(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        put(&mut g, &set, "Monk's Fist", PlayerId::P0);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let id = set.db.find_by_name("Edgar, King of Figaro").unwrap();
+        let edgar = g.create_object(
+            id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            false,
+        );
+        g.add_flag(edgar, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(&mut g, edgar);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "a card per artifact");
+
+        // Two-Headed Coin: the first flip event of the turn is all wins —
+        // no matter how many coins it flips.
+        assert_eq!(mtg_core::rules::flip_coins(&mut g, PlayerId::P0, 3), 3);
+        assert!(g.players[PlayerId::P0.idx()].flipped_coins_this_turn);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn gold_saucer_gambles_and_cashes_out() {
+        let set = fin();
+        // A rigged gamble: Edgar guarantees the turn's first flip.
+        let mut g = game(&set);
+        put(&mut g, &set, "Edgar, King of Figaro", PlayerId::P0);
+        let saucer = put(&mut g, &set, "The Gold Saucer", PlayerId::P0);
+        for _ in 0..2 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let flip = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 0, .. } if *source == saucer))
+            .expect("the {2}, {T} gamble is payable")
+            .clone();
+        apply_action(&mut g, &flip);
+        resolve_stack(&mut g);
+        let treasures = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure");
+        assert_eq!(treasures, 1, "a won flip pays a Treasure");
+        g.assert_hash_consistent();
+
+        // Cashing out: {3}, {T}, sacrifice two artifacts draws a card.
+        let mut g = game(&set);
+        let saucer = put(&mut g, &set, "The Gold Saucer", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let f1 = put(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        let f2 = put(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let actions = legal_actions(&g, &c);
+        let draws: Vec<Action> = actions
+            .iter()
+            .filter(|a| matches!(a, Action::ActivateAbility { source, index: 1, sacrifice, .. }
+                if *source == saucer && sacrifice.len() == 2))
+            .cloned()
+            .collect();
+        // Two identical Fists are one equivalence class: exactly one pairing.
+        assert_eq!(draws.len(), 1, "one sacrifice pairing, not two: {draws:?}");
+        apply_action(&mut g, &draws[0]);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(f1) && !g.on_battlefield(f2), "both Fists paid the cost");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "and a card came back");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn coin_flips_are_deterministic_functions_of_state() {
+        let set = fin();
+        let build = || {
+            let mut g = game(&set);
+            put(&mut g, &set, "Gigantoad", PlayerId::P1);
+            g
+        };
+        let mut a = build();
+        let mut b = build();
+        assert_eq!(a.hash, b.hash, "identical setups hash identically");
+        // No rigger on the battlefield: the flip is a pure function of the
+        // state hash, the same convention as shuffle_library.
+        let ra = mtg_core::rules::flip_coins(&mut a, PlayerId::P1, 1);
+        let rb = mtg_core::rules::flip_coins(&mut b, PlayerId::P1, 1);
+        assert_eq!(ra, rb, "same state, same flip");
+        assert_eq!(a.hash, b.hash, "and the states stay in lockstep");
+        a.assert_hash_consistent();
     }
 }

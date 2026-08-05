@@ -60,13 +60,21 @@ pub enum TriggerKind {
     /// once per combat, not per attacker ("whenever you attack", CR 508.1).
     YouAttack = 14,
     /// An artifact entered under the watcher's controller.
-    /// `ResolveCtx::x` carries the entering object's id. Kind 15 is the last
-    /// value the kind nibble can hold; a 16th kind needs a wider encoding.
+    /// `ResolveCtx::x` carries the entering object's id.
     YourArtifactEnters = 15,
+    /// An opponent of the watcher's controller gained control of a permanent
+    /// from that controller ("whenever an opponent gains control of a
+    /// permanent from you"). Fired to the loser's permanents *after* the
+    /// change, per CR 603.3a's post-event evaluation — so the moved permanent
+    /// itself, now under the opponent, does not see its own departure.
+    /// `ResolveCtx::x` carries the moved object's id. Fired for any control
+    /// change, including an until-end-of-turn effect expiring at cleanup
+    /// (reverting is the *owner* gaining control from the thief).
+    LosesControl = 16,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 15] = [
+    pub const ALL: [TriggerKind; 16] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -82,6 +90,7 @@ impl TriggerKind {
         TriggerKind::BeginCombat,
         TriggerKind::YouAttack,
         TriggerKind::YourArtifactEnters,
+        TriggerKind::LosesControl,
     ];
 
     #[inline(always)]
@@ -102,6 +111,7 @@ impl TriggerKind {
             13 => Some(TriggerKind::BeginCombat),
             14 => Some(TriggerKind::YouAttack),
             15 => Some(TriggerKind::YourArtifactEnters),
+            16 => Some(TriggerKind::LosesControl),
             _ => None,
         }
     }
@@ -123,6 +133,7 @@ impl TriggerKind {
             TriggerKind::BeginCombat => "at the beginning of combat",
             TriggerKind::YouAttack => "you attacked",
             TriggerKind::YourArtifactEnters => "an artifact entered",
+            TriggerKind::LosesControl => "an opponent gained control from you",
         }
     }
 }
@@ -537,6 +548,10 @@ pub struct AbilitySpec {
     pub exile_self: bool,
     /// "Sacrifice another <filter>:" — the activation chooses which.
     pub sacrifice_other: Option<fn(&Game, ObjId) -> bool>,
+    /// How many permanents `sacrifice_other` consumes ("Sacrifice two
+    /// artifacts:" is the same filter with a count of 2). Ignored when
+    /// `sacrifice_other` is `None`.
+    pub sacrifice_other_n: u8,
     /// "Pay N life:".
     pub life: i32,
     /// "Activate only as a sorcery."
@@ -571,6 +586,7 @@ impl AbilitySpec {
             sacrifice_self: false,
             exile_self: false,
             sacrifice_other: None,
+            sacrifice_other_n: 1,
             life: 0,
             sorcery_only: false,
             targets: Vec::new(),
@@ -596,6 +612,11 @@ impl AbilitySpec {
     }
     pub fn sac_other(mut self, f: fn(&Game, ObjId) -> bool) -> Self {
         self.sacrifice_other = Some(f);
+        self
+    }
+    pub fn sac_others(mut self, f: fn(&Game, ObjId) -> bool, n: u8) -> Self {
+        self.sacrifice_other = Some(f);
+        self.sacrifice_other_n = n;
         self
     }
     pub fn pay_life(mut self, n: i32) -> Self {
@@ -805,6 +826,15 @@ pub trait CardBehavior: Send + Sync {
 
     /// "Prevent all combat damage that would be dealt to this creature."
     fn combat_damage_immune(&self) -> bool {
+        false
+    }
+
+    /// Replacement: "the first time you flip one or more coins each turn,
+    /// those coins come up heads and you win those flips" (Edgar's
+    /// Two-Headed Coin). Consulted on the battlefield when `p` flips for the
+    /// first time in a turn; any `true` makes every coin in that flip event a
+    /// won flip.
+    fn rigs_first_coin_flip(&self, _g: &Game, _self_obj: ObjId, _p: PlayerId) -> bool {
         false
     }
 

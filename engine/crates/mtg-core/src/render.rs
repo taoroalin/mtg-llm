@@ -157,7 +157,7 @@ pub fn render_action(g: &Game, a: &Action) -> String {
         }
         Action::ActivateAbility { source, sacrifice, targets, .. } => {
             let mut s = format!("activate {}", g.card(*source).name);
-            if let Some(sac) = sacrifice {
+            for sac in sacrifice {
                 s.push_str(&format!(", sacrificing {}", g.card(*sac).name));
             }
             if !targets.is_empty() {

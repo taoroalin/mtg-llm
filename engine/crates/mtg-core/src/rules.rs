@@ -154,8 +154,8 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
 
     // A card may have several triggered abilities for the same event (Ultros
     // has two cast triggers with different thresholds). Each instance is its
-    // own ability object; the instance number rides the high nibble of
-    // `ability_kind` (kinds stay below 16, and 5 * 16 + 13 < ACTIVATED_BASE).
+    // own ability object; the instance number rides above the five kind bits
+    // of `ability_kind` (kinds stay below 32, and 5 * 32 + 31 < TRIGGER_ENCODING_LIMIT).
     let controller = g.objects.controller[source.idx()];
     // "That ability triggers an additional time": battlefield watchers can
     // add whole extra copies of each instance.
@@ -169,7 +169,7 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
     }
     let mut out = Vec::new();
     for instance in 0..b.trigger_instances(kind) {
-        debug_assert!(instance < 6, "trigger instance encoding overflows into ACTIVATED_BASE");
+        debug_assert!(instance < 6, "trigger instance encoding overflows into the special kinds");
         // The intervening "if" is checked as the trigger would fire
         // (CR 603.4): a condition that is false with the event's payload
         // means no ability exists at all.
@@ -184,7 +184,7 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
                 true,
             );
             g.add_flag(ability, ObjFlags::IS_ABILITY);
-            g.set_ability_kind(ability, kind as u8 | (instance << 4));
+            g.set_ability_kind(ability, kind as u8 | (instance << 5));
             g.set_ability_source(ability, source);
             if let Some(v) = x {
                 g.set_x_value(ability, v);
@@ -218,7 +218,7 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
 #[inline]
 pub fn trigger_instance(g: &Game, ability: ObjId) -> u8 {
     let raw = g.objects.ability_kind[ability.idx()];
-    if raw < ACTIVATED_BASE { raw >> 4 } else { 0 }
+    if raw < TRIGGER_ENCODING_LIMIT { raw >> 5 } else { 0 }
 }
 
 /// A permanent arrived on the battlefield: fire its own ETB trigger and any
@@ -475,17 +475,17 @@ fn trigger_owes_targets(g: &Game, ability: ObjId) -> bool {
         return false;
     }
     let raw = g.objects.ability_kind[ability.idx()];
-    if raw >= ACTIVATED_BASE {
+    if raw >= TRIGGER_ENCODING_LIMIT {
         return false;
     }
-    let Some(kind) = TriggerKind::from_u8(raw & 0x0F) else {
+    let Some(kind) = TriggerKind::from_u8(raw & 0x1F) else {
         return false;
     };
     let source = g.objects.ability_source[ability.idx()];
     let Some(b) = g.behaviors.get(g.db.get(g.objects.card[ability.idx()]).behavior) else {
         return false;
     };
-    !b.trigger_targets_n(g, kind, raw >> 4, source).is_empty()
+    !b.trigger_targets_n(g, kind, raw >> 5, source).is_empty()
 }
 
 /// The first pending trigger, APNAP, that owes a target choice.
@@ -524,32 +524,42 @@ pub fn put_triggers_on_stack(g: &mut Game) -> bool {
     moved
 }
 
+/// `ability_kind` values below this are a trigger encoding: kind in the low
+/// five bits, same-kind instance number shifted above it. Kinds stay below
+/// 32 and instances below 6, so encodings stay under `5 * 32 + 31 = 191`.
+pub const TRIGGER_ENCODING_LIMIT: u8 = 192;
+
 /// `ability_kind` values at or above this encode "activated ability number
 /// `kind - ACTIVATED_BASE`" rather than a [`TriggerKind`].
-pub const ACTIVATED_BASE: u8 = 100;
+pub const ACTIVATED_BASE: u8 = 200;
 
 /// `ability_kind` values at or above this encode "hand ability number
 /// `kind - HAND_ACTIVATED_BASE`" — cycling and friends (CR 702.29).
-pub const HAND_ACTIVATED_BASE: u8 = 200;
+pub const HAND_ACTIVATED_BASE: u8 = 228;
 
 /// `ability_kind` for a crew ability on the stack (CR 702.121b). Sits below
-/// ACTIVATED_BASE but above every kind-and-instance encoding (instances are
-/// capped at six, so trigger encodings stay under 96).
-pub const CREW_KIND: u8 = 99;
+/// ACTIVATED_BASE but above every kind-and-instance encoding.
+pub const CREW_KIND: u8 = 199;
 
 /// `ability_kind` for a delayed "sacrifice it at the beginning of the next
 /// end step" trigger (CR 603.7). A real stack object: players can respond.
-pub const DELAYED_SAC_KIND: u8 = 98;
+pub const DELAYED_SAC_KIND: u8 = 198;
 
 /// `ability_kind` for a delayed "return it to its owner's hand at the
 /// beginning of the next end step" trigger (CR 603.7).
-pub const DELAYED_RETURN_KIND: u8 = 97;
+pub const DELAYED_RETURN_KIND: u8 = 197;
 
 /// `ability_kind` for a ward trigger (CR 702.21): counter the targeting
 /// spell unless its controller pays. The ward ability's target0 names the
 /// targeting spell; x_value carries the cost (values below 1000 are generic
 /// mana, 1000+n is "pay n life").
-pub const WARD_KIND: u8 = 96;
+pub const WARD_KIND: u8 = 196;
+
+/// `ability_kind` for a delayed "unattach it" trigger (CR 603.7): x_value 0
+/// unattaches unconditionally (Unexpected Request's end-step rider); 1 only
+/// if the Equipment is attached to a creature the trigger's controller
+/// controls (Stolen Uniform's lose-control rider).
+pub const DELAYED_UNATTACH_KIND: u8 = 195;
 
 /// Bit 1 of `turn_marks`: this exiled card may be played by its controller
 /// ("exile the top card; you may play it until your next end step"). The
@@ -558,12 +568,115 @@ pub const MARK_PLAYABLE_EXILE: u8 = 1 << 1;
 /// Bit 2 of `turn_marks` on a stack object: the permanent enters with a
 /// finality counter (a Noctis-taxed graveyard cast).
 pub const MARK_FINALITY_ON_ENTER: u8 = 1 << 2;
+/// Bit 3 of `turn_marks`: a "when you lose control of that Equipment this
+/// turn, if it's attached to a creature you control, unattach it" delayed
+/// trigger (Stolen Uniform) is armed on this permanent. One-shot: consumed
+/// by the first control loss, whether or not the intervening "if" lets the
+/// trigger exist (CR 603.7b). Expires with the turn like every turn mark.
+pub const MARK_UNATTACH_ON_LOSS: u8 = 1 << 3;
 
 /// Grant `p` permission to play `card` from exile until their next end step.
 pub fn mark_playable_from_exile(g: &mut Game, card: ObjId, p: PlayerId) {
     g.set_controller(card, p);
     let m = g.objects.turn_marks[card.idx()];
     g.set_turn_marks(card, m | MARK_PLAYABLE_EXILE);
+}
+
+/// A player takes control of a battlefield permanent (CR 701.7). Every
+/// control change funnels through here: the "steal until end of turn"
+/// spells, and cleanup's revert when those effects end.
+///
+/// The permanent becomes summoning-sick — it has not been under the new
+/// controller's control since their most recent turn began (CR 302.6) — and
+/// leaves combat if it was in it (CR 506.4c). If `until_eot`, cleanup gives
+/// it back to its owner; that revert is itself a control change, so
+/// "an opponent gains control of a permanent from you" watchers (Zidane) and
+/// the armed Stolen-Uniform unattach rider fire on it like any other.
+pub fn gain_control(g: &mut Game, obj: ObjId, to: PlayerId, until_eot: bool) {
+    if !g.on_battlefield(obj) {
+        return;
+    }
+    if until_eot && to != g.objects.owner[obj.idx()] {
+        g.add_flag(obj, ObjFlags::CONTROL_UNTIL_EOT);
+    }
+    let from = g.controller(obj);
+    if from == to {
+        // The effect applies, but no control-change *event* occurs, so no
+        // watcher sees anything ("gain control of a permanent you already
+        // control" rulings).
+        return;
+    }
+    g.set_controller(obj, to);
+    g.add_flag(obj, ObjFlags::SUMMONING_SICK);
+    if g.has_flag(obj, ObjFlags::BLOCKING) {
+        // Blockers record what they block in `attached_to`; clear both.
+        g.clear_flag(obj, ObjFlags::BLOCKING);
+        g.set_attached_to(obj, ObjId::NONE);
+    }
+    g.clear_flag(obj, ObjFlags::ATTACKING);
+
+    // Stolen Uniform's armed rider: "when you lose control of that Equipment
+    // this turn, if it's attached to a creature you control, unattach it."
+    // One-shot — the first loss consumes the mark (CR 603.7b); the
+    // intervening "if" decides whether a trigger exists at all (CR 603.4).
+    if g.objects.turn_marks[obj.idx()] & MARK_UNATTACH_ON_LOSS != 0 {
+        let m = g.objects.turn_marks[obj.idx()];
+        g.set_turn_marks(obj, m & !MARK_UNATTACH_ON_LOSS);
+        let a = g.objects.attached_to[obj.idx()];
+        if a.is_some() && g.on_battlefield(a) && g.controller(a) == from {
+            let card = g.objects.card[obj.idx()];
+            let ability =
+                g.create_object(card, from, ZoneKey::new(ZoneKind::PendingTrigger, from), true);
+            g.add_flag(ability, ObjFlags::IS_ABILITY);
+            g.set_ability_kind(ability, DELAYED_UNATTACH_KIND);
+            g.set_ability_source(ability, obj);
+            g.set_x_value(ability, 1);
+        }
+    }
+
+    // "Whenever an opponent gains control of a permanent from you" — the
+    // event is evaluated after the change (CR 603.3a), so the moved permanent
+    // itself, now the opponent's, is not among the loser's watchers.
+    if g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.permanents_of(from).collect();
+        for w in watchers {
+            queue_trigger(g, w, TriggerKind::LosesControl, Some(obj.0));
+        }
+    }
+}
+
+/// Flip `n` coins for `p` as one flip event (CR 705): the number `p` won.
+///
+/// Deterministic like [`shuffle_library`]: a state-keyed xorshift stream, no
+/// RNG in the game state. "The first time you flip one or more coins each
+/// turn" watchers (Edgar's Two-Headed Coin) are consulted before the flip;
+/// any rigger turns the whole event into won flips.
+pub fn flip_coins(g: &mut Game, p: PlayerId, n: u8) -> u8 {
+    let first = !g.players[p.idx()].flipped_coins_this_turn;
+    g.set_flipped_coins_this_turn(p, true);
+    if first && g.profile.has_custom_behavior {
+        let registry = g.behaviors.clone();
+        let rigged = g.battlefield().iter().any(|&o| {
+            registry
+                .get(g.card(o).behavior)
+                .is_some_and(|b| b.rigs_first_coin_flip(g, o, p))
+        });
+        if rigged {
+            return n;
+        }
+    }
+    let mut seed = g.hash | 1;
+    let mut wins = 0;
+    for _ in 0..n {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // A middle bit rather than bit 0: xorshift's low bits are its weakest.
+        if (seed >> 32) & 1 == 1 {
+            wins += 1;
+        }
+    }
+    wins
 }
 
 /// The ward protecting a permanent, if any: its own behavior's, or one
@@ -828,6 +941,24 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
             move_to_graveyard(g, source);
         }
         crate::effect::Resolution::Done
+    } else if raw_kind == DELAYED_UNATTACH_KIND {
+        if g.on_battlefield(source) {
+            g.clear_flag(source, ObjFlags::UNATTACH_AT_END_STEP);
+            let a = g.objects.attached_to[source.idx()];
+            // x_value 1: only "if it's attached to a creature you control"
+            // (you = the trigger's controller, re-checked on resolution per
+            // CR 603.4). x_value 0: unattach wherever it sits.
+            let ok = if g.objects.x_value[ability.idx()] == 1 {
+                let who = g.objects.controller[ability.idx()];
+                a.is_some() && g.on_battlefield(a) && g.controller(a) == who
+            } else {
+                a.is_some()
+            };
+            if ok {
+                g.set_attached_to(source, ObjId::NONE);
+            }
+        }
+        crate::effect::Resolution::Done
     } else if raw_kind == CREW_KIND {
         // Crew resolving: the Vehicle becomes an artifact creature for the
         // turn — if it is still around (CR 702.121b).
@@ -848,8 +979,9 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
             None => crate::effect::Resolution::Done,
         }
     } else {
-        // Low nibble is the kind; high nibble the same-kind instance number.
-        match (TriggerKind::from_u8(raw_kind & 0x0F), g.behaviors.clone().get(behavior)) {
+        // Low five bits are the kind; the bits above them the same-kind
+        // instance number.
+        match (TriggerKind::from_u8(raw_kind & 0x1F), g.behaviors.clone().get(behavior)) {
             (Some(kind), Some(b)) => b.resolve_trigger_staged(g, kind, source, &ctx),
             _ => crate::effect::Resolution::Done,
         }
@@ -1026,8 +1158,8 @@ pub fn state_based_actions(g: &mut Game) -> bool {
                     let o = ObjId(i as u16);
                     g.has_flag(o, ObjFlags::IS_ABILITY)
                         && g.objects.ability_source[i] == saga
-                        && g.objects.ability_kind[i] < ACTIVATED_BASE
-                        && g.objects.ability_kind[i] & 0x0F == TriggerKind::Chapter as u8
+                        && g.objects.ability_kind[i] < TRIGGER_ENCODING_LIMIT
+                        && g.objects.ability_kind[i] & 0x1F == TriggerKind::Chapter as u8
                         && matches!(
                             g.zone_of(o),
                             ZoneKind::Stack | ZoneKind::PendingTrigger
@@ -1460,6 +1592,7 @@ fn begin_step(g: &mut Game) {
             }
             for p in [PlayerId::P0, PlayerId::P1] {
                 g.set_life_gained_this_turn(p, 0);
+                g.set_flipped_coins_this_turn(p, false);
             }
             g.set_creatures_died_this_turn(0);
             let ap = g.active;
@@ -1544,6 +1677,7 @@ fn begin_step(g: &mut Game) {
                 for (flag, kind) in [
                     (ObjFlags::SAC_AT_END_STEP, DELAYED_SAC_KIND),
                     (ObjFlags::RETURN_AT_END_STEP, DELAYED_RETURN_KIND),
+                    (ObjFlags::UNATTACH_AT_END_STEP, DELAYED_UNATTACH_KIND),
                 ] {
                     if g.has_flag(o, flag) {
                         let controller = g.objects.controller[o.idx()];
@@ -1572,6 +1706,23 @@ fn begin_step(g: &mut Game) {
                 g.clear_flag(o, ObjFlags::DEALT_DEATHTOUCH);
             }
             g.clear_eot_effects();
+            // "Gain control ... until end of turn" ends now (CR 514.2):
+            // control reverts to the owner — with no permanent control
+            // effects in the pool, ending every until-EOT effect leaves
+            // layer 2 empty (CR 613.7). The revert is a real control-change
+            // event: it can queue triggers (Zidane's Treasure), which open a
+            // cleanup priority round below (CR 514.3a).
+            let stolen: Vec<ObjId> = g
+                .battlefield()
+                .iter()
+                .copied()
+                .filter(|&o| g.has_flag(o, ObjFlags::CONTROL_UNTIL_EOT))
+                .collect();
+            for o in stolen {
+                g.clear_flag(o, ObjFlags::CONTROL_UNTIL_EOT);
+                let owner = g.objects.owner[o.idx()];
+                gain_control(g, o, owner, false);
+            }
         }
         _ => {}
     }
@@ -1760,19 +1911,33 @@ pub fn advance_to_decision_actions(
             return Some(crate::movegen::legal_actions(g, filter));
         }
 
-        if g.step.skips_priority() {
+        // Untap and cleanup normally skip priority — but a trigger during
+        // cleanup (a control-until-EOT effect ending) puts something on the
+        // stack, and then players DO receive priority in that cleanup step
+        // (CR 514.3a). Fall through to the normal priority machinery in that
+        // case instead of advancing over a live stack.
+        if g.step.skips_priority() && g.stack().is_empty() {
             advance_step(g);
             sba_after_step(g);
             continue;
         }
 
-
         // Two consecutive passes resolve the stack, or move to the next step
         // when it is empty (CR 117.4).
         if g.consecutive_passes >= 2 {
             if g.stack().is_empty() {
-                advance_step(g);
-                sba_after_step(g);
+                if g.step == Step::Cleanup {
+                    // A cleanup that saw triggers repeats once the round
+                    // closes (CR 514.3a): damage wear-off and until-EOT
+                    // expiry run again for anything the round created, and
+                    // the hand-size check is re-offered. `begin_step` on the
+                    // same step is exactly that repeat.
+                    begin_step(g);
+                    sba_after_step(g);
+                } else {
+                    advance_step(g);
+                    sba_after_step(g);
+                }
             } else {
                 // resolve_top runs state-based actions itself.
                 resolve_top(g);

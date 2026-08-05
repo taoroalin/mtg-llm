@@ -69,13 +69,13 @@ pub enum Action {
     /// Choose targets for a pending triggered ability (CR 603.3d).
     ChooseTriggerTargets { ability: ObjId, targets: Vec<Target> },
     /// Activate a non-mana activated ability (CR 602). `index` selects among
-    /// the source's abilities; `sacrifice` names the extra permanent a
-    /// "sacrifice another ..." cost consumes.
+    /// the source's abilities; `sacrifice` names the extra permanent(s) a
+    /// "sacrifice another ..." / "sacrifice two ..." cost consumes.
     ActivateAbility {
         source: ObjId,
         index: u8,
         payment: Payment,
-        sacrifice: Option<ObjId>,
+        sacrifice: Vec<ObjId>,
         targets: Vec<Target>,
     },
 }
@@ -89,7 +89,7 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ClassKey {
     card: CardId,
-    flags: u16,
+    flags: u32,
     damage: u16,
     counters: i16,
     eot_power: i16,
@@ -442,10 +442,10 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         let raw = g.objects.ability_kind[ability.idx()];
         out.clear();
         if let (Some(kind), Some(b)) = (
-            crate::effect::TriggerKind::from_u8(raw & 0x0F),
+            crate::effect::TriggerKind::from_u8(raw & 0x1F),
             g.behaviors.get(g.card(ability).behavior),
         ) {
-            let reqs = b.trigger_targets_n(g, kind, raw >> 4, source);
+            let reqs = b.trigger_targets_n(g, kind, raw >> 5, source);
             for targets in
                 target_combinations_filtered(g, &reqs, controller, c.max_target_combos, |g2, idx, t| {
                     b.trigger_target_legal(g2, kind, source, idx, t)
@@ -1029,21 +1029,36 @@ fn gen_activated(
                 continue;
             }
 
-            // "Sacrifice another <filter>" cost: one action per candidate class.
-            let sac_choices: Vec<Option<ObjId>> = match spec.sacrifice_other {
-                None => vec![None],
+            // "Sacrifice another <filter>" cost: one action per candidate
+            // class — or per unordered pair of classes for two-permanent
+            // costs ("Sacrifice two artifacts").
+            let sac_choices: Vec<Vec<ObjId>> = match spec.sacrifice_other {
+                None => vec![Vec::new()],
                 Some(f) => {
                     let cands: Vec<ObjId> = g
                         .permanents_of(p)
                         .filter(|&x| x != o && f(g, x))
                         .collect();
-                    if cands.is_empty() {
+                    if cands.len() < spec.sacrifice_other_n as usize {
                         continue; // cost cannot be paid
                     }
-                    group_by_class(g, &cands)
-                        .into_iter()
-                        .map(|(_, members)| Some(members[0]))
-                        .collect()
+                    let groups = group_by_class(g, &cands);
+                    match spec.sacrifice_other_n {
+                        1 => groups.into_iter().map(|(_, m)| vec![m[0]]).collect(),
+                        2 => {
+                            let mut out = Vec::new();
+                            for i in 0..groups.len() {
+                                if groups[i].1.len() >= 2 {
+                                    out.push(vec![groups[i].1[0], groups[i].1[1]]);
+                                }
+                                for j in i + 1..groups.len() {
+                                    out.push(vec![groups[i].1[0], groups[j].1[0]]);
+                                }
+                            }
+                            out
+                        }
+                        n => unimplemented!("sacrifice_other_n = {n} has no enumerator yet"),
+                    }
                 }
             };
 
@@ -1070,7 +1085,7 @@ fn gen_activated(
                             source: o,
                             index: index as u8,
                             payment: payment.clone(),
-                            sacrifice: *sac,
+                            sacrifice: sac.clone(),
                             targets: targets.clone(),
                         });
                     }
@@ -1500,7 +1515,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if spec.tap_self {
                 g.add_flag(*source, ObjFlags::TAPPED);
             }
-            if let Some(sac) = sacrifice {
+            for sac in sacrifice {
                 rules::move_to_graveyard(g, *sac);
             }
             if spec.sacrifice_self {
