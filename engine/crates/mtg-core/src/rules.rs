@@ -1585,7 +1585,9 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
 }
 
 pub fn destroy_permanent(g: &mut Game, o: ObjId) {
-    if g.keywords(o).has(Keywords::INDESTRUCTIBLE) {
+    // Derived, not raw: statically granted indestructibility (Cloud armed
+    // on his turn, Hydaelyn's blessing) protects too.
+    if derived_keywords(g, o).has(Keywords::INDESTRUCTIBLE) {
         return;
     }
     move_to_graveyard(g, o);
@@ -2685,7 +2687,14 @@ fn advance_step(g: &mut Game) {
             begin_step(g);
         }
         None => {
-            let next_player = g.active.opponent();
+            // An extra turn (Ultimecia's Time Compression) keeps the same
+            // active player for the next turn.
+            let next_player = if g.extra_turns > 0 {
+                g.set_extra_turns(g.extra_turns - 1);
+                g.active
+            } else {
+                g.active.opponent()
+            };
             let turn = g.turn + 1;
             g.set_turn(turn);
             g.set_active(next_player);

@@ -2208,16 +2208,31 @@ pub fn perform_cast(
     }
     // Warded opposing targets get their say (CR 702.21a).
     rules::fire_ward_triggers(g, card, p);
-    if !g.card(card).types.has(TypeSet::CREATURE) {
-        rules::on_cast_noncreature(g, p, card);
-    } else if g.profile.has_custom_behavior {
+    if g.profile.has_custom_behavior
+        && g.card(card).supertypes.has(crate::card::SuperTypes::LEGENDARY)
+    {
         // "The first legendary creature spell you cast each turn costs
         // {2} less" (Serah) reads this count at enumeration; incremented
         // after effective_cast_cost has already been applied to this cast.
-        if g.card(card).supertypes.has(crate::card::SuperTypes::LEGENDARY) {
+        // (Only creature casts feed Serah's count, but "whenever you cast
+        // a legendary spell" watchers see every legendary cast.)
+        if g.card(card).types.has(TypeSet::CREATURE) {
             let n = g.players[p.idx()].legendary_casts_this_turn.saturating_add(1);
             g.set_legendary_casts_this_turn(p, n);
         }
+        let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+        for w in watchers {
+            rules::queue_trigger(
+                g,
+                w,
+                crate::effect::TriggerKind::YouCastLegendary,
+                Some(card.0),
+            );
+        }
+    }
+    if !g.card(card).types.has(TypeSet::CREATURE) {
+        rules::on_cast_noncreature(g, p, card);
+    } else if g.profile.has_custom_behavior {
         // "Whenever you cast a (your first) creature spell" watchers
         // (Torgal). The payload names the spell.
         let watchers: Vec<ObjId> = g.permanents_of(p).collect();

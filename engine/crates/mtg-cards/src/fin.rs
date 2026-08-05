@@ -2511,6 +2511,46 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Summon: Leviathan",
         make: || Box::new(SummonLeviathan),
     },
+    // "{T}: Add {U} or {R}. Spend this mana only to cast a noncreature
+    // spell. / Big noncreature casts stack counters; at three, hell."
+    NamedBehavior {
+        name: "The Emperor of Palamecia",
+        make: || Box::new(TheEmperorOfPalamecia),
+    },
+    // "Starfall — Whenever The Lord Master of Hell attacks, it deals X
+    // damage to each opponent, where X is the number of noncreature,
+    // nonland cards in your graveyard."
+    NamedBehavior {
+        name: "The Lord Master of Hell",
+        make: || Box::new(TheEmperorOfPalamecia),
+    },
+    // "Whenever you cast a legendary spell, draw a card. Only once each
+    // turn. / Hero's Sundering — {7}, {T}: Exile target nonland permanent.
+    // Transform Venat. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Venat, Heart of Hydaelyn",
+        make: || Box::new(VenatHeartOfHydaelyn),
+    },
+    // "Blessing of Light — At the beginning of combat on your turn, put a
+    // +1/+1 counter on another target creature you control. Until your
+    // next turn, it gains indestructible. If it is legendary, draw a card."
+    NamedBehavior {
+        name: "Hydaelyn, the Mothercrystal",
+        make: || Box::new(VenatHeartOfHydaelyn),
+    },
+    // "Whenever Ultimecia enters or attacks, surveil 2. / At the beginning
+    // of your end step, you may pay {4}{U}{U}{B}{B} and exile eight cards
+    // from your graveyard. If you do, transform Ultimecia."
+    NamedBehavior {
+        name: "Ultimecia, Time Sorceress",
+        make: || Box::new(UltimeciaTimeSorceress),
+    },
+    // "Menace / Time Compression — When this creature transforms into
+    // Ultimecia, Omnipotent, take an extra turn after this one."
+    NamedBehavior {
+        name: "Ultimecia, Omnipotent",
+        make: || Box::new(UltimeciaTimeSorceress),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -15410,6 +15450,373 @@ impl CardBehavior for SummonLeviathan {
     }
 }
 
+// ------------------------------------------- Emperor, Venat, Ultimecia
+
+/// The Emperor of Palamecia // The Lord Master of Hell: restricted mana
+/// for spellcraft, counters for big spells, hell at three.
+struct TheEmperorOfPalamecia;
+
+impl CardBehavior for TheEmperorOfPalamecia {
+    fn has_restricted_mana(&self) -> bool {
+        true
+    }
+    fn restricted_mana(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        purpose: SpendPurpose,
+    ) -> Option<mtg_core::mana::ManaOption> {
+        // Only the front face has the mana ability.
+        if g.card(self_obj).transforms_into.is_none() {
+            return None;
+        }
+        let ok = match purpose {
+            SpendPurpose::Cast(card) => !g.card(card).types.has(TypeSet::CREATURE),
+            SpendPurpose::Ability { .. } => false,
+        };
+        ok.then_some(mtg_core::mana::ManaOption {
+            source: self_obj,
+            produces: mtg_core::mana::ColorSet::of(Color::Blue)
+                .union(mtg_core::mana::ColorSet::of(Color::Red)),
+            amount: 1,
+            colorless: false,
+        })
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::CastNoncreature | TriggerKind::Attacks)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::CastNoncreature => {
+                // Front face: "if at least four mana was spent to cast it."
+                if g.card(source).transforms_into.is_none()
+                    || ctx.x < 4
+                    || !g.on_battlefield(source)
+                {
+                    return;
+                }
+                mtg_core::rules::put_plus_counters(g, source, 1);
+                if g.objects.plus_counters[source.idx()] >= 3 {
+                    mtg_core::rules::transform(g, source);
+                }
+            }
+            TriggerKind::Attacks => {
+                // Back face: Starfall.
+                if g.card(source).transforms_into.is_some() {
+                    return;
+                }
+                let me = ctx.controller;
+                let x = g
+                    .zone(ZoneKind::Graveyard, me)
+                    .iter()
+                    .filter(|&&o| {
+                        let ty = g.card(o).types;
+                        !ty.has(TypeSet::CREATURE) && !ty.has(TypeSet::LAND)
+                    })
+                    .count() as i32;
+                if x > 0 {
+                    let (_, vp, amt) =
+                        mtg_core::rules::replace_damage(g, source, None, Some(me.opponent()), x);
+                    if let Some(p) = vp {
+                        mtg_core::rules::lose_life(g, p, amt);
+                    }
+                    mtg_core::rules::state_based_actions(g);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Venat, Heart of Hydaelyn // Hydaelyn, the Mothercrystal: a legendary
+/// scholar's cantrip, a Sundering, and the crystal's combat blessings.
+struct VenatHeartOfHydaelyn;
+
+impl VenatHeartOfHydaelyn {
+    /// Hydaelyn's blessing in x_value: bits 0..11 the blessed object id+1,
+    /// bits 12..15 the grant turn (mod 16). "Until your next turn" is two
+    /// turns of validity in a two-player game.
+    fn blessing(g: &Game, o: ObjId) -> Option<ObjId> {
+        let v = g.objects.x_value[o.idx()];
+        if v & 0xFFF == 0 {
+            return None;
+        }
+        let grant_turn = (v >> 12) & 0xF;
+        let diff = (g.turn as u16).wrapping_sub(grant_turn) & 0xF;
+        (diff <= 1).then(|| ObjId((v & 0xFFF) - 1))
+    }
+}
+
+impl CardBehavior for VenatHeartOfHydaelyn {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YouCastLegendary | TriggerKind::BeginCombat)
+    }
+    fn once_per_turn_trigger(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouCastLegendary
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        match kind {
+            // The cantrip is the front face's; the blessing the back's.
+            TriggerKind::YouCastLegendary => g.card(source).transforms_into.is_some(),
+            TriggerKind::BeginCombat => g.card(source).transforms_into.is_none(),
+            _ => true,
+        }
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat && g.card(source).transforms_into.is_none() {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::BeginCombat || t.object() != Some(source) // "another"
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::YouCastLegendary => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+            TriggerKind::BeginCombat => {
+                let Some(t) = ctx.target(0).object() else { return };
+                if !g.on_battlefield(t) || !g.on_battlefield(source) {
+                    return;
+                }
+                mtg_core::rules::put_plus_counters(g, t, 1);
+                // The blessing: indestructible until your next turn, held as
+                // a static grant keyed on this object's x_value.
+                let v = ((g.turn as u16 & 0xF) << 12) | ((t.0 + 1) & 0xFFF);
+                g.set_x_value(source, v);
+                if g.card(t).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY) {
+                    mtg_core::rules::draw_card(g, ctx.controller);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        // Back face only; the blessing dies with the crystal (a documented
+        // collapse — the printed grant would survive her leaving).
+        if g.card(self_obj).transforms_into.is_none()
+            && Self::blessing(g, self_obj) == Some(other)
+        {
+            Keywords::INDESTRUCTIBLE
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        if g.card(source).transforms_into.is_none() {
+            return Vec::new(); // the crystal has no Sundering
+        }
+        vec![AbilitySpec::new("{7}")
+            .tap()
+            .sorcery()
+            .target(TargetRequirement::new(TargetKind::NonlandPermanent))]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                let owner = g.objects.owner[t.idx()];
+                g.move_to_zone(t, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+            }
+        }
+        if g.on_battlefield(source) {
+            mtg_core::rules::transform(g, source);
+        }
+    }
+}
+
+/// Ultimecia, Time Sorceress // Ultimecia, Omnipotent: surveil engine,
+/// and an end-step ritual that compresses time itself.
+struct UltimeciaTimeSorceress;
+
+impl UltimeciaTimeSorceress {
+    const SURV_A: u16 = 2;
+    const SURV_B_KEPT: u16 = 3;
+    const SURV_B_MILLED: u16 = 4;
+    const SURV_ORDER: u16 = 5;
+    /// Ritual stages: 1 = the pay choice; 10+n = exile n more cards.
+    const EXILE_BASE: u16 = 10;
+
+    fn ritual_cost() -> mtg_core::mana::ManaCost {
+        mtg_core::mana::ManaCost::parse("{4}{U}{U}{B}{B}").unwrap_or_default()
+    }
+}
+
+impl CardBehavior for UltimeciaTimeSorceress {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks | TriggerKind::EndStep
+        )
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let me = ctx.controller;
+        match kind {
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks => {
+                if g.library(me).is_empty() {
+                    return Resolution::Done;
+                }
+                mtg_core::rules::on_scry_or_surveil(g, me);
+                Resolution::NeedsChoice { player: me, stage: Self::SURV_A }
+            }
+            TriggerKind::EndStep => {
+                // Front face, your end step, eight in the yard, mana in
+                // reach: the ritual is on offer.
+                if g.active != me
+                    || !g.on_battlefield(source)
+                    || g.card(source).transforms_into.is_none()
+                    || g.zone(ZoneKind::Graveyard, me).len() < 8
+                {
+                    return Resolution::Done;
+                }
+                let options = mtg_core::movegen::mana_options(g, me);
+                let pool = g.players[me.idx()].pool;
+                if !mtg_core::mana::ManaSolver::can_pay(&options, &Self::ritual_cost(), &pool) {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: me, stage: 1 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let me = g.objects.controller[source.idx()];
+        match stage {
+            1 => {
+                let options = mtg_core::movegen::mana_options(g, me);
+                let n =
+                    mtg_core::mana::ManaSolver::payments(&options, &Self::ritual_cost(), 8).len();
+                let mut picks = vec![Pick::Decline];
+                picks.extend((1..=n).map(|i| Pick::Index(i as u8)));
+                picks
+            }
+            s if s >= Self::EXILE_BASE => g
+                .zone(ZoneKind::Graveyard, me)
+                .iter()
+                .copied()
+                .map(Pick::Object)
+                .collect(),
+            Self::SURV_A | Self::SURV_B_MILLED | Self::SURV_B_KEPT | Self::SURV_ORDER => {
+                vec![Pick::Index(0), Pick::Index(1)]
+            }
+            _ => vec![Pick::Decline],
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let me = ctx.controller;
+        match stage {
+            1 => {
+                let Pick::Index(i) = pick else { return Resolution::Done };
+                if i == 0 {
+                    return Resolution::Done;
+                }
+                let options = mtg_core::movegen::mana_options(g, me);
+                let payments =
+                    mtg_core::mana::ManaSolver::payments(&options, &Self::ritual_cost(), 8);
+                let Some(payment) = payments.get(i as usize - 1) else {
+                    return Resolution::Done;
+                };
+                let mut pool = g.players[me.idx()].pool;
+                mtg_core::movegen::pay_taps(g, payment, &mut pool);
+                let paid = pool.try_spend(&Self::ritual_cost());
+                debug_assert!(paid, "offered an unpayable ritual");
+                g.set_pool(g.objects.controller[ctx.source.idx()], pool);
+                Resolution::NeedsChoice { player: me, stage: Self::EXILE_BASE + 8 }
+            }
+            s if s >= Self::EXILE_BASE => {
+                if let Pick::Object(o) = pick {
+                    if g.zone_of(o) == ZoneKind::Graveyard {
+                        let owner = g.objects.owner[o.idx()];
+                        mtg_core::rules::leave_graveyard(
+                            g,
+                            o,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner),
+                        );
+                    }
+                }
+                let left = s - Self::EXILE_BASE - 1;
+                if left > 0 && !g.zone(ZoneKind::Graveyard, me).is_empty() {
+                    return Resolution::NeedsChoice { player: me, stage: Self::EXILE_BASE + left };
+                }
+                // Time Compression: godhood, and an extra turn after this
+                // one (the transform trigger collapsed to the same moment).
+                let ult = g.objects.ability_source[ctx.source.idx()];
+                if g.on_battlefield(ult) {
+                    mtg_core::rules::transform(g, ult);
+                    let n = g.extra_turns;
+                    g.set_extra_turns(n + 1);
+                }
+                Resolution::Done
+            }
+            // The surveil-2 machine, shared shape with Namazu Trader.
+            Self::SURV_A => {
+                let yard = pick == Pick::Index(1);
+                let had_second = g.library(me).len() >= 2;
+                if yard {
+                    mtg_core::rules::mill_card(g, me);
+                }
+                if !had_second {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice {
+                    player: me,
+                    stage: if yard { Self::SURV_B_MILLED } else { Self::SURV_B_KEPT },
+                }
+            }
+            Self::SURV_B_MILLED => {
+                if pick == Pick::Index(1) {
+                    mtg_core::rules::mill_card(g, me);
+                }
+                Resolution::Done
+            }
+            Self::SURV_B_KEPT => {
+                let n = g.library(me).len();
+                let b = g.library(me)[n - 2];
+                if pick == Pick::Index(1) {
+                    let owner = g.objects.owner[b.idx()];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: me, stage: Self::SURV_ORDER }
+            }
+            Self::SURV_ORDER => {
+                if pick == Pick::Index(1) {
+                    let n = g.library(me).len();
+                    let b = g.library(me)[n - 2];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Library, me));
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -24055,6 +24462,209 @@ mod tests {
         mtg_core::rules::queue_trigger(&mut g, levi, TriggerKind::Attacks, None);
         resolve_stack(&mut g);
         assert_eq!(g.hand(PlayerId::P0).len(), before + 1, "the song pays");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn emperor_spends_on_spellcraft_and_descends() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let emperor = put(&mut g, &set, "The Emperor of Palamecia", PlayerId::P0);
+        put(&mut g, &set, "Cactuar", PlayerId::P1); // a target for Thunder
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let bolt = g.create_object(
+            set.db.find_by_name("Thunder Magic").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let bomb = g.create_object(
+            set.db.find_by_name("Blazing Bomb").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let acts = legal_actions(&g, &c);
+        assert!(
+            acts.iter().any(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == bolt && payment.sources().any(|s| s == emperor))),
+            "his mana casts noncreature spells"
+        );
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::CastSpell { card, .. } if *card == bomb)),
+            "never creatures"
+        );
+
+        // Three big spells: the demon.
+        for _ in 0..3 {
+            mtg_core::rules::queue_trigger(
+                &mut g,
+                emperor,
+                TriggerKind::CastNoncreature,
+                Some(4),
+            );
+            resolve_stack(&mut g);
+        }
+        assert_eq!(g.card(emperor).name, "The Lord Master of Hell");
+
+        // Starfall reads the graveyard's spell count.
+        for _ in 0..2 {
+            g.create_object(
+                set.db.find_by_name("Fire Magic").unwrap(),
+                PlayerId::P0,
+                ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+                false,
+            );
+        }
+        mtg_core::rules::queue_trigger(&mut g, emperor, TriggerKind::Attacks, None);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 18, "Starfall for two");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn venat_draws_once_and_hydaelyn_blesses() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let venat = put(&mut g, &set, "Venat, Heart of Hydaelyn", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let relic = put(&mut g, &set, "Elixir", PlayerId::P1);
+        for _ in 0..10 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let fang = g.create_object(
+            set.db.find_by_name("Fang, Fearless l'Cie").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == fang))
+            .expect("castable")
+            .clone();
+        let before = g.hand(PlayerId::P0).len();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        // Fang left the hand (-1), Venat's cantrip drew (+1).
+        assert_eq!(g.hand(PlayerId::P0).len(), before, "a legendary cast pays a card");
+
+        // Hero's Sundering: exile the relic, become the crystal.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let sunder = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == venat && targets.as_slice() == [Target::Object(relic)]))
+            .expect("Hero's Sundering")
+            .clone();
+        apply_action(&mut g, &sunder);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(relic), ZoneKind::Exile);
+        assert_eq!(g.card(venat).name, "Hydaelyn, the Mothercrystal");
+
+        // Blessing of Light: the Cactuar shrugs off destruction until the
+        // controller's next turn.
+        mtg_core::rules::queue_trigger(&mut g, venat, TriggerKind::BeginCombat, None);
+        settle(&mut g);
+        let bless = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(cactuar)]))
+            .expect("the blessing")
+            .clone();
+        apply_action(&mut g, &bless);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[cactuar.idx()], 1);
+        mtg_core::rules::destroy_permanent(&mut g, cactuar);
+        assert!(g.on_battlefield(cactuar), "blessed: indestructible");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ultimecia_compresses_time() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::EndStep);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ult = put(&mut g, &set, "Ultimecia, Time Sorceress", PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        for _ in 0..5 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        for _ in 0..8 {
+            g.create_object(
+                set.db.find_by_name("Forest").unwrap(),
+                PlayerId::P0,
+                ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+                false,
+            );
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        mtg_core::rules::queue_trigger(&mut g, ult, TriggerKind::EndStep, None);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the ritual is on offer")
+            .clone();
+        apply_action(&mut g, &pay);
+        // Eight cards out of the graveyard, one pick at a time.
+        for _ in 0..8 {
+            let pick = legal_actions(&g, &c)
+                .iter()
+                .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+                .expect("an exile pick")
+                .clone();
+            apply_action(&mut g, &pick);
+        }
+        resolve_stack(&mut g);
+        assert_eq!(g.card(ult).name, "Ultimecia, Omnipotent");
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 0, "eight exiled");
+        assert_eq!(g.extra_turns, 1, "Time Compression");
         g.assert_hash_consistent();
     }
 

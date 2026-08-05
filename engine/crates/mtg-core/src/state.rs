@@ -187,6 +187,7 @@ pub enum GlobalField {
     EndStepsThisTurn,
     ExtraCombats,
     ExtraEndSteps,
+    ExtraTurns,
 }
 
 /// A reversible mutation. Kept small; a typical action produces on the order of
@@ -526,6 +527,8 @@ pub struct Game {
     pub end_steps_this_turn: u8,
     pub extra_combats: u8,
     pub extra_end_steps: u8,
+    /// Extra turns queued (Ultimecia's Time Compression).
+    pub extra_turns: u8,
 
     /// Incrementally maintained state hash. Equal to `recompute_hash()` at all
     /// times; the test suite asserts this after every single mutation.
@@ -556,6 +559,7 @@ impl Game {
             end_steps_this_turn: 0,
             extra_combats: 0,
             extra_end_steps: 0,
+            extra_turns: 0,
             hash: 0,
             trail: Trail::default(),
         };
@@ -673,6 +677,7 @@ impl Game {
                 GlobalField::EndStepsThisTurn => self.end_steps_this_turn = old as u8,
                 GlobalField::ExtraCombats => self.extra_combats = old as u8,
                 GlobalField::ExtraEndSteps => self.extra_end_steps = old as u8,
+                GlobalField::ExtraTurns => self.extra_turns = old as u8,
             },
             TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
             TrailOp::ZonePush { slot } => {
@@ -1027,6 +1032,7 @@ impl Game {
             GlobalField::EndStepsThisTurn => self.end_steps_this_turn as u32,
             GlobalField::ExtraCombats => self.extra_combats as u32,
             GlobalField::ExtraEndSteps => self.extra_end_steps as u32,
+            GlobalField::ExtraTurns => self.extra_turns as u32,
         };
         if old == new {
             return;
@@ -1049,6 +1055,7 @@ impl Game {
             GlobalField::EndStepsThisTurn => self.end_steps_this_turn = new as u8,
             GlobalField::ExtraCombats => self.extra_combats = new as u8,
             GlobalField::ExtraEndSteps => self.extra_end_steps = new as u8,
+            GlobalField::ExtraTurns => self.extra_turns = new as u8,
         }
         self.hash = self.hash.wrapping_add(global_hash(field, new));
     }
@@ -1092,6 +1099,10 @@ impl Game {
     #[inline]
     pub fn set_extra_combats(&mut self, n: u8) {
         self.set_global(GlobalField::ExtraCombats, n as u32);
+    }
+    #[inline]
+    pub fn set_extra_turns(&mut self, n: u8) {
+        self.set_global(GlobalField::ExtraTurns, n as u32);
     }
     #[inline]
     pub fn set_extra_end_steps(&mut self, n: u8) {
@@ -1649,6 +1660,7 @@ impl Game {
             self.end_steps_this_turn as u32,
         ));
         h = h.wrapping_add(global_hash(GlobalField::ExtraCombats, self.extra_combats as u32));
+        h = h.wrapping_add(global_hash(GlobalField::ExtraTurns, self.extra_turns as u32));
         h = h.wrapping_add(global_hash(
             GlobalField::ExtraEndSteps,
             self.extra_end_steps as u32,

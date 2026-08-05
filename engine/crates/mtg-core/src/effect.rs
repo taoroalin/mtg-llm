@@ -111,10 +111,14 @@ pub enum TriggerKind {
     /// is the amount; fired via `rules::lose_life` (Kefka, Ruler of Ruin's
     /// "whenever an opponent loses life during your turn").
     OpponentLostLife = 27,
+    /// The watcher's controller cast a legendary spell, any type.
+    /// `ResolveCtx::x` carries the spell object's id (Venat's once-a-turn
+    /// draw).
+    YouCastLegendary = 28,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 27] = [
+    pub const ALL: [TriggerKind; 28] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -142,6 +146,7 @@ impl TriggerKind {
         TriggerKind::EndCombat,
         TriggerKind::FirstMain,
         TriggerKind::OpponentLostLife,
+        TriggerKind::YouCastLegendary,
     ];
 
     #[inline(always)]
@@ -174,6 +179,7 @@ impl TriggerKind {
             25 => Some(TriggerKind::EndCombat),
             26 => Some(TriggerKind::FirstMain),
             27 => Some(TriggerKind::OpponentLostLife),
+            28 => Some(TriggerKind::YouCastLegendary),
             _ => None,
         }
     }
@@ -207,6 +213,7 @@ impl TriggerKind {
             TriggerKind::EndCombat => "at end of combat",
             TriggerKind::FirstMain => "at the first main phase",
             TriggerKind::OpponentLostLife => "an opponent lost life",
+            TriggerKind::YouCastLegendary => "cast a legendary spell",
         }
     }
 }
