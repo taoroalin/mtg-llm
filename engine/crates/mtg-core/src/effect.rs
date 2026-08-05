@@ -913,6 +913,15 @@ pub trait CardBehavior: Send + Sync {
     ) {
     }
 
+    /// A behavior-side state check run in the state-based-action loop
+    /// ("when the chosen creature leaves the battlefield, transform Zenos"
+    /// — a leave-watch the trigger system cannot express). Return true if
+    /// anything changed; the loop reruns to a fixed point as usual. Must be
+    /// idempotent once its condition has been consumed.
+    fn battlefield_state_check(&self, _g: &mut Game, _self_obj: ObjId) -> bool {
+        false
+    }
+
     /// Called right after an activation's costs are paid, before
     /// state-based actions run — the one moment a behavior can snapshot
     /// state its costs just changed (Zack Fair records which Equipment was

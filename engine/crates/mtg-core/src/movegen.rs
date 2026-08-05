@@ -2207,6 +2207,13 @@ pub fn perform_cast(
     if !g.card(card).types.has(TypeSet::CREATURE) {
         rules::on_cast_noncreature(g, p, card);
     } else if g.profile.has_custom_behavior {
+        // "The first legendary creature spell you cast each turn costs
+        // {2} less" (Serah) reads this count at enumeration; incremented
+        // after effective_cast_cost has already been applied to this cast.
+        if g.card(card).supertypes.has(crate::card::SuperTypes::LEGENDARY) {
+            let n = g.players[p.idx()].legendary_casts_this_turn.saturating_add(1);
+            g.set_legendary_casts_this_turn(p, n);
+        }
         // "Whenever you cast a (your first) creature spell" watchers
         // (Torgal). The payload names the spell.
         let watchers: Vec<ObjId> = g.permanents_of(p).collect();

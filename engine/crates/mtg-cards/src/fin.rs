@@ -2310,6 +2310,63 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Yiazmat, Ultimate Mark",
         make: || Box::new(YiazmatUltimateMark),
     },
+    // "Whenever a creature an opponent controls dies, put a number of +1/+1
+    // counters on Vincent Valentine equal to that creature's power. /
+    // Whenever Vincent Valentine attacks, you may transform it."
+    NamedBehavior {
+        name: "Vincent Valentine",
+        make: || Box::new(VincentValentine),
+    },
+    // "Trample, lifelink / When Galian Beast dies, return it to the
+    // battlefield tapped (front face up)." One struct serves both faces:
+    // the corpse reverts to Vincent, and the died-as stamp tells the story.
+    NamedBehavior {
+        name: "Galian Beast",
+        make: || Box::new(VincentValentine),
+    },
+    // "My First Friend — When Zenos enters, choose a creature an opponent
+    // controls. Until end of turn, creatures other than Zenos and the
+    // chosen creature get -2/-2. / When the chosen creature leaves the
+    // battlefield, transform Zenos yae Galvus."
+    NamedBehavior {
+        name: "Zenos yae Galvus",
+        make: || Box::new(ZenosYaeGalvus),
+    },
+    // "Flying / As this creature transforms into Shinryu, choose an
+    // opponent. / Burning Chains — When the chosen player loses the game,
+    // you win the game." Both lines are no-ops with exactly two players:
+    // the only opponent losing already ends the game in your favor.
+    NamedBehavior {
+        name: "Shinryu, Transcendent Rival",
+        make: || Box::new(ShinryuTranscendentRival),
+    },
+    // "The first legendary creature spell you cast each turn costs {2} less
+    // to cast. / At the beginning of combat on your turn, if you control
+    // two or more other legendary creatures, you may transform Serah."
+    NamedBehavior {
+        name: "Serah Farron",
+        make: || Box::new(SerahFarron),
+    },
+    // "The first legendary creature spell you cast each turn costs {2} less
+    // to cast. / Legendary creatures you control get +2/+2."
+    NamedBehavior {
+        name: "Crystallized Serah",
+        make: || Box::new(CrystallizedSerah),
+    },
+    // "Menace / Whenever Jecht deals combat damage to a player, you may
+    // exile it, then return it to the battlefield transformed under its
+    // owner's control."
+    NamedBehavior {
+        name: "Jecht, Reluctant Guardian",
+        make: || Box::new(JechtReluctantGuardian),
+    },
+    // "I, II — Jecht Beam — Each opponent discards a card and you draw a
+    // card. / III — Ultimate Jecht Shot — Each opponent sacrifices two
+    // creatures of their choice."
+    NamedBehavior {
+        name: "Braska's Final Aeon",
+        make: || Box::new(BraskasFinalAeon),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -13605,6 +13662,401 @@ impl CardBehavior for YiazmatUltimateMark {
     }
 }
 
+// ------------------------------------------------------ legend DFC pairs
+
+/// Vincent Valentine // Galian Beast: one struct for both faces. Vincent
+/// grows on enemy deaths and may unleash the beast when he attacks; the
+/// beast's death puts the man back on his feet, tapped.
+struct VincentValentine;
+
+impl CardBehavior for VincentValentine {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::SomethingDied | TriggerKind::Attacks | TriggerKind::Dies
+        )
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        match kind {
+            // "A creature an opponent controls dies."
+            TriggerKind::SomethingDied => x.is_some_and(|id| {
+                let dead = ObjId(id);
+                dead != source
+                    && g.card(dead).types.has(TypeSet::CREATURE)
+                    && g.objects.controller[dead.idx()] != g.controller(source)
+            }),
+            _ => true,
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::SomethingDied => {
+                if g.on_battlefield(source) {
+                    // Last-known power rides the trigger's combat_order stamp.
+                    let power = g.objects.combat_order[ctx.source.idx()] as i16;
+                    if power > 0 {
+                        mtg_core::rules::put_plus_counters(g, source, power);
+                    }
+                }
+                Resolution::Done
+            }
+            TriggerKind::Attacks => {
+                if !g.on_battlefield(source) || g.card(source).transforms_into.is_none() {
+                    return Resolution::Done; // already the beast
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::Dies => {
+                // "When GALIAN BEAST dies" — the corpse has reverted to the
+                // front face; the face it died as rides the trigger's
+                // eot_toughness stamp.
+                let died_as = g.objects.eot_toughness[ctx.source.idx()] as u16;
+                let galian = g.db.find_by_name("Galian Beast");
+                if Some(died_as) != galian || g.zone_of(source) != ZoneKind::Graveyard {
+                    return Resolution::Done;
+                }
+                let owner = g.objects.owner[source.idx()];
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    source,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+                );
+                g.set_controller(source, owner);
+                g.add_flag(source, mtg_core::state::ObjFlags::TAPPED);
+                g.add_flag(source, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(source, ts);
+                mtg_core::rules::on_permanent_entered(g, source);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may transform it"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick == Pick::Index(1) {
+            let source = g.objects.ability_source[ctx.source.idx()];
+            if g.on_battlefield(source) {
+                mtg_core::rules::transform(g, source);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Zenos yae Galvus: marks My First Friend on entry (a -2/-2 pall over
+/// everyone else), and the friend's departure completes him.
+struct ZenosYaeGalvus;
+
+impl CardBehavior for ZenosYaeGalvus {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let any = g
+            .creatures_of(ctx.controller.opponent())
+            .next()
+            .is_some();
+        if !any || !g.on_battlefield(source) {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        g.creatures_of(g.controller(source).opponent()).map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let zenos = g.objects.ability_source[ctx.source.idx()];
+        let Pick::Object(friend) = pick else { return Resolution::Done };
+        if g.on_battlefield(zenos) {
+            // The friendship, watched by the state-based check below.
+            g.set_x_value(zenos, friend.0 + 1);
+        }
+        // "Until end of turn, creatures other than Zenos and the chosen
+        // creature get -2/-2."
+        let others: Vec<ObjId> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&o| g.is_creature(o) && o != zenos && o != friend)
+            .collect();
+        for o in others {
+            g.pump_until_eot(o, -2, -2);
+        }
+        mtg_core::rules::state_based_actions(g);
+        Resolution::Done
+    }
+    fn battlefield_state_check(&self, g: &mut Game, self_obj: ObjId) -> bool {
+        // "When the chosen creature leaves the battlefield, transform."
+        let v = g.objects.x_value[self_obj.idx()];
+        if v == 0 || g.on_battlefield(ObjId(v - 1)) {
+            return false;
+        }
+        g.set_x_value(self_obj, 0);
+        mtg_core::rules::transform(g, self_obj);
+        true
+    }
+}
+
+/// Shinryu, Transcendent Rival: an 8/8 flier. Its transform-time opponent
+/// choice and Burning Chains ("when the chosen player loses, you win")
+/// are both no-ops with exactly two players — the only opponent losing
+/// already ends the game in your favor.
+struct ShinryuTranscendentRival;
+
+impl CardBehavior for ShinryuTranscendentRival {}
+
+/// Serah Farron // Crystallized Serah: both faces discount your first
+/// legendary creature spell each turn; the crystal also rallies the
+/// legends, and Serah steps into it at combat with two peers on the field.
+struct SerahFarron;
+
+impl SerahFarron {
+    fn discount(g: &Game, self_obj: ObjId, spell: ObjId) -> u8 {
+        let card = g.card(spell);
+        if card.types.has(TypeSet::CREATURE)
+            && card.supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+            && g.players[g.controller(self_obj).idx()].legendary_casts_this_turn == 0
+        {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+impl CardBehavior for SerahFarron {
+    fn spell_cost_reduction(&self, g: &Game, self_obj: ObjId, spell: ObjId) -> u8 {
+        Self::discount(g, self_obj, spell)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::BeginCombat
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::BeginCombat
+            || g
+                .creatures_of(g.controller(source))
+                .filter(|&o| {
+                    o != source
+                        && g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+                })
+                .count()
+                >= 2
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::BeginCombat
+            || !g.on_battlefield(source)
+            || g.card(source).transforms_into.is_none()
+        {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may transform"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick == Pick::Index(1) {
+            let source = g.objects.ability_source[ctx.source.idx()];
+            if g.on_battlefield(source) {
+                mtg_core::rules::transform(g, source);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Crystallized Serah: the discount, plus +2/+2 for your legends.
+struct CrystallizedSerah;
+
+impl CardBehavior for CrystallizedSerah {
+    fn spell_cost_reduction(&self, g: &Game, self_obj: ObjId, spell: ObjId) -> u8 {
+        SerahFarron::discount(g, self_obj, spell)
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if g.controller(other) == g.controller(self_obj)
+            && g.is_creature(other)
+            && g.card(other).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+        {
+            (2, 2)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Jecht, Reluctant Guardian // Braska's Final Aeon: a connect may send
+/// Jecht through exile and back as the Final Aeon — a menacing Saga that
+/// bleeds the opponent and finally demands two bodies.
+struct JechtReluctantGuardian;
+
+impl CardBehavior for JechtReluctantGuardian {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::CombatDamageToPlayer || x == Some(source.0)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if !g.on_battlefield(source) {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may exile it"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick != Pick::Index(1) {
+            return Resolution::Done;
+        }
+        let jecht = g.objects.ability_source[ctx.source.idx()];
+        if !g.on_battlefield(jecht) {
+            return Resolution::Done;
+        }
+        // Exile and return transformed: a fresh object — counters, damage
+        // and attachments gone (the exile strip), then the back face enters.
+        let owner = g.objects.owner[jecht.idx()];
+        g.move_to_zone(jecht, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        g.move_to_zone(jecht, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        g.set_controller(jecht, owner);
+        mtg_core::rules::transform(g, jecht);
+        g.add_flag(jecht, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(jecht, ts);
+        mtg_core::rules::on_permanent_entered(g, jecht);
+        Resolution::Done
+    }
+}
+
+/// Braska's Final Aeon: the Saga side. I/II bleed a card out of the
+/// opponent and refill your hand; III takes two of their creatures.
+struct BraskasFinalAeon;
+
+impl BraskasFinalAeon {
+    /// Chapter III's second body waits at stage 11; the first at 12.
+    const SAC_BASE: u16 = 10;
+}
+
+impl CardBehavior for BraskasFinalAeon {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Chapter {
+            return Resolution::Done;
+        }
+        let opp = ctx.controller.opponent();
+        match ctx.x {
+            1 | 2 => {
+                // "Jecht Beam — each opponent discards a card and you draw."
+                if g.hand(opp).is_empty() {
+                    mtg_core::rules::draw_card(g, ctx.controller);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: opp, stage: 1 }
+            }
+            3 => {
+                // "Ultimate Jecht Shot — each opponent sacrifices two
+                // creatures of their choice."
+                let n = g.creatures_of(opp).count().min(2) as u16;
+                if n == 0 {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: opp, stage: Self::SAC_BASE + n }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let opp = g.controller(source).opponent();
+        if stage == 1 {
+            g.hand(opp).iter().copied().map(Pick::Object).collect()
+        } else {
+            g.creatures_of(opp).map(Pick::Object).collect()
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let opp = ctx.controller.opponent();
+        if stage == 1 {
+            if let Pick::Object(o) = pick {
+                if g.zone_of(o) == ZoneKind::Hand {
+                    let owner = g.objects.owner[o.idx()];
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                }
+            }
+            mtg_core::rules::draw_card(g, ctx.controller);
+            return Resolution::Done;
+        }
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                mtg_core::rules::sacrifice_permanent(g, o);
+            }
+        }
+        let left = stage - Self::SAC_BASE - 1;
+        if left > 0 && g.creatures_of(opp).next().is_some() {
+            return Resolution::NeedsChoice { player: opp, stage: Self::SAC_BASE + left };
+        }
+        Resolution::Done
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -21527,6 +21979,209 @@ mod tests {
             "shrugged"
         );
         assert!(g.has_flag(sq, mtg_core::state::ObjFlags::TAPPED), "at the price of a rest");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn vincent_grows_transforms_and_comes_back() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let vincent = put(&mut g, &set, "Vincent Valentine", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // An enemy 4/4 dies: four counters.
+        mtg_core::rules::destroy_permanent(&mut g, toad);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[vincent.idx()], 4);
+
+        // He attacks and unleashes the beast.
+        mtg_core::rules::queue_trigger(&mut g, vincent, TriggerKind::Attacks, None);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let unleash = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the beast within")
+            .clone();
+        apply_action(&mut g, &unleash);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(vincent).name, "Galian Beast");
+
+        // The beast dies: the man returns, tapped, front face up, fresh.
+        mtg_core::rules::destroy_permanent(&mut g, vincent);
+        assert_eq!(g.card(vincent).name, "Vincent Valentine", "reverted on exit");
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(vincent), "back on his feet");
+        assert!(g.has_flag(vincent, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.plus_counters[vincent.idx()], 0, "a fresh object");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn zenos_completes_when_his_friend_departs() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let bystander = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let friend = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let zenos = enter(&mut g, &set, "Zenos yae Galvus", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, friend);
+        resolve_stack(&mut g);
+        assert_eq!(
+            mtg_core::rules::derived_pt(&g, bystander),
+            (1, 1),
+            "everyone else feels the pall"
+        );
+        assert_eq!(mtg_core::rules::derived_pt(&g, friend), (4, 4), "the friend is spared");
+
+        // The friend departs: Zenos transcends.
+        mtg_core::rules::destroy_permanent(&mut g, friend);
+        mtg_core::rules::state_based_actions(&mut g);
+        assert_eq!(g.card(zenos).name, "Shinryu, Transcendent Rival");
+        assert_eq!(mtg_core::rules::derived_pt(&g, zenos), (8, 8));
+        resolve_stack(&mut g);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn serah_discounts_legends_and_crystallizes() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let serah = put(&mut g, &set, "Serah Farron", PlayerId::P0);
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        // {2}{B} Fang for a single Swamp: the first-legend discount.
+        let fang = g.create_object(
+            set.db.find_by_name("Fang, Fearless l'Cie").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == fang))
+            .expect("{2} off the first legend of the turn")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(fang));
+
+        // Two other legends on the field: she may crystallize at combat.
+        let tidus = put(&mut g, &set, "Tidus, Blitzball Star", PlayerId::P0);
+        mtg_core::rules::queue_trigger(&mut g, serah, TriggerKind::BeginCombat, None);
+        resolve_stack_until_choice(&mut g);
+        let seal = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the crystal calls")
+            .clone();
+        apply_action(&mut g, &seal);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(serah).name, "Crystallized Serah");
+        assert!(!g.is_creature(serah), "an artifact now");
+        let (p0, _) = mtg_core::rules::derived_pt(&g, tidus);
+        let printed = set.db.get(set.db.find_by_name("Tidus, Blitzball Star").unwrap()).power;
+        assert_eq!(p0, printed + 2, "the crystal rallies the legends");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn jecht_becomes_the_final_aeon() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let jecht = put(&mut g, &set, "Jecht, Reluctant Guardian", PlayerId::P0);
+        put(&mut g, &set, "Cactuar", PlayerId::P1);
+        put(&mut g, &set, "Cactuar", PlayerId::P1);
+        put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P1,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P1),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            jecht,
+            TriggerKind::CombatDamageToPlayer,
+            Some(jecht.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let embrace = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the Final Summoning")
+            .clone();
+        apply_action(&mut g, &embrace);
+        resolve_stack_until_choice(&mut g);
+        assert_eq!(g.card(jecht).name, "Braska's Final Aeon");
+        assert_eq!(g.objects.x_value[jecht.idx()], 1, "Saga: first lore counter");
+        // Chapter I suspended on the opponent's discard pick.
+        let discard = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("Jecht Beam: their discard, their choice")
+            .clone();
+        apply_action(&mut g, &discard);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P1).len(), 0, "discarded");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "and you draw");
+
+        // Chapter III: two bodies of their choice.
+        mtg_core::rules::queue_trigger(&mut g, jecht, TriggerKind::Chapter, Some(3));
+        resolve_stack_until_choice(&mut g);
+        let first = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("Ultimate Jecht Shot, first body")
+            .clone();
+        apply_action(&mut g, &first);
+        let second = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("and the second")
+            .clone();
+        apply_action(&mut g, &second);
+        resolve_stack(&mut g);
+        assert_eq!(g.creatures_of(PlayerId::P1).count(), 1, "two of three, gone");
         g.assert_hash_consistent();
     }
 

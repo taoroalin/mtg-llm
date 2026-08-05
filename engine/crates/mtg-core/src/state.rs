@@ -158,6 +158,7 @@ pub enum PlayerField {
     CardsDrawnThisTurn,
     CombatDamageTakenThisTurn,
     CreaturesLostThisTurn,
+    LegendaryCastsThisTurn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -286,6 +287,9 @@ pub struct PlayerState {
     /// Creatures that died under this player's control this turn
     /// ("if a creature died under an opponent's control" — Hunt the Mark).
     pub creatures_lost_this_turn: u8,
+    /// Legendary creature spells cast this turn ("the first legendary
+    /// creature spell you cast each turn costs {2} less" — Serah Farron).
+    pub legendary_casts_this_turn: u8,
 }
 
 impl Default for PlayerState {
@@ -305,6 +309,7 @@ impl Default for PlayerState {
             cards_drawn_this_turn: 0,
             combat_damage_taken_this_turn: 0,
             creatures_lost_this_turn: 0,
+            legendary_casts_this_turn: 0,
         }
     }
 }
@@ -647,6 +652,9 @@ impl Game {
                         p.combat_damage_taken_this_turn = old as u8
                     }
                     PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn = old as u8,
+                    PlayerField::LegendaryCastsThisTurn => {
+                        p.legendary_casts_this_turn = old as u8
+                    }
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -871,6 +879,7 @@ impl Game {
             PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn as i32,
             PlayerField::CombatDamageTakenThisTurn => p.combat_damage_taken_this_turn as i32,
             PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn as i32,
+            PlayerField::LegendaryCastsThisTurn => p.legendary_casts_this_turn as i32,
         };
         if old == new {
             return;
@@ -893,6 +902,7 @@ impl Game {
                 p.combat_damage_taken_this_turn = new as u8
             }
             PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn = new as u8,
+            PlayerField::LegendaryCastsThisTurn => p.legendary_casts_this_turn = new as u8,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -950,6 +960,10 @@ impl Game {
     #[inline]
     pub fn set_creatures_lost_this_turn(&mut self, p: PlayerId, v: u8) {
         self.set_player(p, PlayerField::CreaturesLostThisTurn, v as i32);
+    }
+    #[inline]
+    pub fn set_legendary_casts_this_turn(&mut self, p: PlayerId, v: u8) {
+        self.set_player(p, PlayerField::LegendaryCastsThisTurn, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1248,6 +1262,12 @@ impl Game {
         self.set_obj(obj, ObjField::CombatOrder, 0);
         self.set_obj(obj, ObjField::AttachedTo, ObjId::NONE.0 as u32);
         self.set_obj(obj, ObjField::SubtypeOverride, 0);
+        // A transforming DFC's back face exists only on the battlefield
+        // (CR 712.4a): leaving reverts the object to its front face, before
+        // the printed-base reset below reads the card.
+        if let Some(front) = self.db.get(self.objects.card[obj.idx()]).transforms_from {
+            self.set_card(obj, front);
+        }
         // Copy exceptions and layer-7b base-setting end with the object's
         // battlefield existence: back to the printed card.
         let printed = self.db.get(self.objects.card[obj.idx()]);
@@ -1589,6 +1609,11 @@ impl Game {
                 PlayerField::CreaturesLostThisTurn,
                 ps.creatures_lost_this_turn as i32,
             ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::LegendaryCastsThisTurn,
+                ps.legendary_casts_this_turn as i32,
+            ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }
         h = h.wrapping_add(global_hash(GlobalField::Turn, self.turn as u32));
@@ -1724,6 +1749,7 @@ mod tests {
             behavior: crate::card::BehaviorId::NONE,
             cant_be_countered: false,
             transforms_into: None,
+            transforms_from: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: true,

@@ -221,6 +221,10 @@ pub struct CardData {
     pub cant_be_countered: bool,
     /// The back face this card transforms into, if it is a transforming DFC.
     pub transforms_into: Option<CardId>,
+    /// The front face this card transformed from, if it is a back face. A
+    /// back face exists only on the battlefield (CR 712.4a): leaving it
+    /// reverts the object to this card.
+    pub transforms_from: Option<CardId>,
     /// Sacrificed as part of tapping for mana — Treasure and its relatives.
     /// Folding the sacrifice into the tap keeps these on the mana-solver fast
     /// path instead of forcing a stack round-trip for every cost payment.
@@ -486,6 +490,7 @@ impl CardData {
             behavior: BehaviorId::NONE,
             cant_be_countered: false,
             transforms_into: None,
+            transforms_from: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: false,

@@ -546,10 +546,13 @@ fn dead_tokens_do_not_split_the_hash() {
         with_token.hash, baseline_extra,
         "within the turn, the death itself is visible state"
     );
-    with_token.set_creatures_died_this_turn(0); // what the turn boundary does
+    // What the turn boundary does: both the global and the per-player
+    // death counters reset.
+    with_token.set_creatures_died_this_turn(0);
+    with_token.set_creatures_lost_this_turn(PlayerId::P0, 0);
     assert_eq!(
         with_token.hash, baseline_extra,
-        "once the turn's death count resets, the dead token leaves no trace"
+        "once the turn's death counts reset, the dead token leaves no trace"
     );
     with_token.assert_hash_consistent();
 }

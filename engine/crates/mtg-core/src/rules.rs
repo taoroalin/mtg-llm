@@ -144,6 +144,9 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     let last_counters = g.objects.plus_counters[o.idx()].max(0) as u16;
     let last_power = derived_pt(g, o).0.clamp(0, 255) as u8;
     let last_subtype_override = g.objects.subtype_override[o.idx()];
+    // The face it died as: leaving the battlefield reverts a transformed
+    // DFC to its front face, but "When Galian Beast dies" needs to know.
+    let died_as = g.objects.card[o.idx()];
 
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
@@ -152,7 +155,11 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     }
 
     let _ = behavior;
-    queue_trigger(g, o, TriggerKind::Dies, Some(last_counters));
+    for t in queue_trigger(g, o, TriggerKind::Dies, Some(last_counters)) {
+        // eot_toughness doubles as scratch on trigger objects: the card id
+        // of the face this object died as.
+        g.set_eot_toughness(t, died_as as i16);
+    }
 
     // Death watchers, everywhere. The dead object itself is offered the
     // trigger too ("when this or another creature you control dies").
@@ -1791,6 +1798,21 @@ pub fn state_based_actions(g: &mut Game) -> bool {
                 on_permanent_entered(g, o);
                 changed = true;
             }
+
+            // Behavior-side state checks (Zenos's leave-watch on his
+            // chosen friend), part of the same fixed point.
+            let checked: Vec<ObjId> = g.battlefield().to_vec();
+            let registry = g.behaviors.clone();
+            for o in checked {
+                if !g.on_battlefield(o) {
+                    continue;
+                }
+                if let Some(b) = registry.get(g.card(o).behavior) {
+                    if b.battlefield_state_check(g, o) {
+                        changed = true;
+                    }
+                }
+            }
         }
 
         any |= changed;
@@ -2297,6 +2319,7 @@ fn begin_step(g: &mut Game) {
                 g.set_cards_drawn_this_turn(p, 0);
                 g.set_combat_damage_taken_this_turn(p, 0);
                 g.set_creatures_lost_this_turn(p, 0);
+                g.set_legendary_casts_this_turn(p, 0);
             }
             g.set_creatures_died_this_turn(0);
             g.set_combats_this_turn(0);

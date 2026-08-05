@@ -85,7 +85,10 @@ pub fn import(text: &str, db: &mut CardDb) -> ImportReport {
     // error, not a silently un-transformable card.
     for (front, back_name) in links {
         match db.find_by_name(&back_name) {
-            Some(back) => db.get_mut(front).transforms_into = Some(back),
+            Some(back) => {
+                db.get_mut(front).transforms_into = Some(back);
+                db.get_mut(back).transforms_from = Some(front);
+            }
             None => report
                 .errors
                 .push(format!("transform back face not found: {back_name}")),
