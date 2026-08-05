@@ -92,6 +92,8 @@ pub struct ClassKey {
     eot_power: i16,
     eot_toughness: i16,
     attached: bool,
+    stun: u8,
+    kw_counters: u32,
 }
 
 pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
@@ -106,6 +108,8 @@ pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
         eot_power: g.objects.eot_power[i],
         eot_toughness: g.objects.eot_toughness[i],
         attached: g.objects.attached_to[i].is_some(),
+        stun: g.objects.stun_counters[i],
+        kw_counters: g.objects.counter_keywords[i],
     }
 }
 
@@ -202,6 +206,12 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
             push_permanent_targets(g, &mut out, want_controller, |g, o| {
                 let t = g.card(o).types;
                 t.has(TypeSet::ARTIFACT) || t.has(TypeSet::ENCHANTMENT)
+            })
+        }
+        TargetKind::ArtifactOrCreature => {
+            push_permanent_targets(g, &mut out, want_controller, |g, o| {
+                let t = g.card(o).types;
+                t.has(TypeSet::ARTIFACT) || t.has(TypeSet::CREATURE)
             })
         }
         TargetKind::Land => push_permanent_targets(g, &mut out, want_controller, |g, o| {
@@ -1110,6 +1120,13 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 .and_then(|specs| specs.get(*index as usize).cloned())
                 .expect("activated an ability the card does not have");
 
+            // Last-known information (CR 608.2h): an ability that reads its
+            // source's characteristics after the source is sacrificed sees
+            // them as they last existed on the battlefield. Snapshot power
+            // before any cost is paid; the ability object carries it in
+            // x_value.
+            let (last_power, _) = rules::derived_pt(g, *source);
+
             // Costs are paid on activation (CR 602.2b), before resolution.
             let mut pool = g.players[p.idx()].pool;
             pay_taps(g, payment, &mut pool);
@@ -1142,6 +1159,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_ability_kind(ability, rules::ACTIVATED_BASE + *index);
             g.set_ability_source(ability, *source);
             g.set_stack_targets(ability, targets);
+            g.set_x_value(ability, last_power.max(0) as u16);
             g.set_passes(0);
             g.set_priority(p);
         }

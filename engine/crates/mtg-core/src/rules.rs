@@ -46,6 +46,21 @@ pub fn draw_card(g: &mut Game, p: PlayerId) {
     g.move_to_zone(top, ZoneKey::new(ZoneKind::Hand, p));
 }
 
+/// Untap a permanent, honoring stun counters: a permanent with one that would
+/// become untapped removes a counter instead (CR 122.1c, 703.4m). Every untap
+/// in the engine — turn-based or effect-driven — goes through here.
+pub fn untap(g: &mut Game, o: ObjId) {
+    if !g.has_flag(o, ObjFlags::TAPPED) {
+        return; // Not "becoming untapped": stun counters stay.
+    }
+    let stun = g.objects.stun_counters[o.idx()];
+    if stun > 0 {
+        g.set_stun_counters(o, stun - 1);
+    } else {
+        g.clear_flag(o, ObjFlags::TAPPED);
+    }
+}
+
 pub fn mill_card(g: &mut Game, p: PlayerId) {
     let Some(&top) = g.library(p).last() else {
         return;
@@ -142,6 +157,11 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<O
 /// a token being created, an effect reanimating — so watchers cannot miss an
 /// entry through one door.
 pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
+    // As-enters adjustments ("enters tapped with a stun counter") happen
+    // before any trigger sees the permanent.
+    if let Some(b) = g.behaviors.clone().get(g.card(o).behavior) {
+        b.enters_adjust(g, o);
+    }
     queue_trigger(g, o, TriggerKind::EntersBattlefield);
     // A saga enters with its first lore counter (CR 714.3). Lore lives in the
     // x_value column, which permanents otherwise never use — the +1/+1 counter
@@ -1018,12 +1038,22 @@ fn begin_step(g: &mut Game) {
         Step::BeginCombat => {
             g.set_attackers_declared(false);
             g.set_blockers_declared(false);
+            // "At the beginning of combat on your turn" (CR 507.1) — offered
+            // to the active player's permanents, mirroring upkeep.
+            if g.profile.has_custom_behavior {
+                let objs: Vec<ObjId> = g.permanents_of(g.active).collect();
+                for o in objs {
+                    queue_trigger(g, o, TriggerKind::BeginCombat);
+                }
+            }
         }
         Step::Untap => {
             let ap = g.active;
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
             for o in objs {
-                g.clear_flag(o, ObjFlags::TAPPED);
+                // Through the stun-aware path: a stunned permanent spends a
+                // counter instead of untapping (CR 703.4m).
+                untap(g, o);
                 g.clear_flag(o, ObjFlags::SUMMONING_SICK);
                 g.clear_flag(o, ObjFlags::ATTACKED_THIS_TURN);
             }

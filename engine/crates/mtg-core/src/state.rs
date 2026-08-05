@@ -89,6 +89,8 @@ pub enum ObjField {
     XValue,
     CombatOrder,
     Choice,
+    StunCounters,
+    CounterKeywords,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -267,6 +269,12 @@ pub struct Objects {
     pub choice: Vec<u16>,
     /// Damage assignment order among the blockers of one attacker (CR 509.2).
     pub combat_order: Vec<u8>,
+    /// Stun counters (CR 122.1c): a permanent with one that would untap
+    /// removes one instead (CR 703.4m via 614).
+    pub stun_counters: Vec<u8>,
+    /// Keyword counters (CR 122.1f), stored as `Keywords` bits. Unlike
+    /// `eot_keywords` these persist until removed.
+    pub counter_keywords: Vec<u32>,
 }
 
 /// Packed `Target` encoding for the arena columns.
@@ -352,6 +360,11 @@ impl Objects {
         }
         if e != (ObjId::NONE.0 as u64) << 8 {
             h ^= mix64(e ^ 0x1D8E_4E27_C47D_124F);
+        }
+        let f = (self.stun_counters[i] as u64) | ((self.counter_keywords[i] as u64) << 8);
+        if f != 0 {
+            // Counters are rare; most objects pay nothing for this word.
+            h ^= mix64(f ^ 0x7C3A_9D42_E1B5_66F7);
         }
         h
     }
@@ -481,6 +494,8 @@ impl Game {
                     ObjField::XValue => self.objects.x_value[i] = old as u16,
                     ObjField::Choice => self.objects.choice[i] = old as u16,
                     ObjField::CombatOrder => self.objects.combat_order[i] = old as u8,
+                    ObjField::StunCounters => self.objects.stun_counters[i] = old as u8,
+                    ObjField::CounterKeywords => self.objects.counter_keywords[i] = old,
                 }
             }
             TrailOp::Player { field, player, old } => {
@@ -551,6 +566,8 @@ impl Game {
                 self.objects.x_value.truncate(n);
                 self.objects.choice.truncate(n);
                 self.objects.combat_order.truncate(n);
+                self.objects.stun_counters.truncate(n);
+                self.objects.counter_keywords.truncate(n);
             }
         }
     }
@@ -585,6 +602,8 @@ impl Game {
             ObjField::XValue => self.objects.x_value[i] as u32,
             ObjField::Choice => self.objects.choice[i] as u32,
             ObjField::CombatOrder => self.objects.combat_order[i] as u32,
+            ObjField::StunCounters => self.objects.stun_counters[i] as u32,
+            ObjField::CounterKeywords => self.objects.counter_keywords[i],
         };
         if old == new {
             return; // No-op writes must not grow the trail or perturb the hash.
@@ -617,6 +636,8 @@ impl Game {
             ObjField::XValue => o.x_value[i] = new as u16,
             ObjField::Choice => o.choice[i] = new as u16,
             ObjField::CombatOrder => o.combat_order[i] = new as u8,
+            ObjField::StunCounters => o.stun_counters[i] = new as u8,
+            ObjField::CounterKeywords => o.counter_keywords[i] = new,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
     }
@@ -834,6 +855,22 @@ impl Game {
         self.set_obj(obj, ObjField::XValue, x as u32);
     }
     #[inline]
+    pub fn set_stun_counters(&mut self, obj: ObjId, n: u8) {
+        self.set_obj(obj, ObjField::StunCounters, n as u32);
+    }
+    #[inline]
+    pub fn add_stun_counters(&mut self, obj: ObjId, n: u8) {
+        let cur = self.objects.stun_counters[obj.idx()];
+        self.set_stun_counters(obj, cur.saturating_add(n));
+    }
+    /// Put a keyword counter on a permanent (CR 122.1f). Persists until the
+    /// object changes zones, unlike an until-end-of-turn grant.
+    #[inline]
+    pub fn add_counter_keywords(&mut self, obj: ObjId, k: Keywords) {
+        let cur = self.objects.counter_keywords[obj.idx()];
+        self.set_obj(obj, ObjField::CounterKeywords, cur | k.0);
+    }
+    #[inline]
     pub fn set_passes(&mut self, n: u8) {
         self.set_global(GlobalField::ConsecutivePasses, n as u32);
     }
@@ -893,6 +930,8 @@ impl Game {
         o.ability_source.push(ObjId::NONE);
         o.x_value.push(0);
         o.combat_order.push(0);
+        o.stun_counters.push(0);
+        o.counter_keywords.push(0);
         self.trail.ops.push(TrailOp::ObjCreate);
 
         self.zones[slot].push(id);
@@ -910,6 +949,8 @@ impl Game {
     /// positions of every object after the hole must be re-signed since position
     /// is part of their hash contribution.
     pub fn move_to_zone(&mut self, obj: ObjId, dest: ZoneKey) {
+        let leaving_battlefield = self.objects.zone[obj.idx()] == ZoneKind::Battlefield as u8
+            && dest.kind != ZoneKind::Battlefield;
         self.remove_from_zone(obj);
         self.set_obj(obj, ObjField::Zone, dest.kind as u32);
         self.set_obj(obj, ObjField::ZonePlayer, dest.player.0 as u32);
@@ -921,6 +962,28 @@ impl Game {
         // Journaled, unlike in `create_object`: this object already exists, so
         // undo has to restore its previous index explicitly.
         self.set_obj(obj, ObjField::Pos, idx);
+
+        // Battlefield state does not follow a card out (CR 121.2 for counters;
+        // a zone change makes a new object, CR 400.7): damage, counters of
+        // every kind, temporary effects, combat state, and tapped-ness all end
+        // here. Identity flags (token, ability, chosen-targets) persist.
+        // Without this, a creature bounced while tapped re-entered tapped, and
+        // a reanimated creature kept its old +1/+1 counters.
+        if leaving_battlefield {
+            self.set_obj(obj, ObjField::Damage, 0);
+            self.set_obj(obj, ObjField::PlusCounters, 0);
+            self.set_obj(obj, ObjField::StunCounters, 0);
+            self.set_obj(obj, ObjField::CounterKeywords, 0);
+            self.set_obj(obj, ObjField::EotPower, 0);
+            self.set_obj(obj, ObjField::EotToughness, 0);
+            self.set_obj(obj, ObjField::EotKeywords, 0);
+            self.set_obj(obj, ObjField::XValue, 0);
+            self.set_obj(obj, ObjField::CombatOrder, 0);
+            self.set_obj(obj, ObjField::AttachedTo, ObjId::NONE.0 as u32);
+            let keep = ObjFlags::TOKEN.0 | ObjFlags::IS_ABILITY.0 | ObjFlags::TARGETS_CHOSEN.0;
+            let cur = self.objects.flags[obj.idx()].0;
+            self.set_flags(obj, ObjFlags(cur & keep));
+        }
     }
 
     fn remove_from_zone(&mut self, obj: ObjId) {
@@ -1050,7 +1113,11 @@ impl Game {
     /// Printed keywords plus any granted until end of turn.
     #[inline]
     pub fn keywords(&self, obj: ObjId) -> Keywords {
-        Keywords(self.card(obj).keywords.0 | self.objects.eot_keywords[obj.idx()])
+        Keywords(
+            self.card(obj).keywords.0
+                | self.objects.eot_keywords[obj.idx()]
+                | self.objects.counter_keywords[obj.idx()],
+        )
     }
 
     /// Apply a temporary P/T modification lasting until the cleanup step.
@@ -1219,7 +1286,8 @@ impl Game {
              &self.objects.eot_toughness, &self.objects.eot_keywords,
              &self.objects.target0, &self.objects.target1,
              &self.objects.ability_kind, &self.objects.ability_source,
-             &self.objects.x_value, &self.objects.combat_order),
+             &self.objects.x_value, &self.objects.combat_order,
+             &self.objects.stun_counters, &self.objects.counter_keywords),
             self.zones,
             self.players.iter().map(|p| (p.life, p.pool, p.lands_played, p.lost)).collect::<Vec<_>>(),
             self.turn,

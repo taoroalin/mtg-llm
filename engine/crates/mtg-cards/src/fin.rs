@@ -987,6 +987,46 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Malboro",
         make: || WithCycling::land("{2}", "Swamp", Some(Box::new(Malboro))),
     },
+    // "When this creature enters, tap target artifact or creature an opponent
+    // controls. Put a stun counter on it. / Islandcycling {2}"
+    NamedBehavior {
+        name: "Ice Flan",
+        make: || WithCycling::land("{2}", "Island", Some(Box::new(IceFlan))),
+    },
+    // "This creature enters tapped with a stun counter on it. / Chef's Knife —
+    // During your turn, this creature has first strike and deathtouch."
+    NamedBehavior {
+        name: "Tonberry",
+        make: || Box::new(Tonberry),
+    },
+    // "Wave Cannon — When Omega enters, ... tap up to one target nonland
+    // permanent that opponent controls. Put X stun counters on each of those
+    // permanents and you gain X life, where X is the number of nonbasic lands
+    // you control."
+    NamedBehavior {
+        name: "Omega, Heartless Evolution",
+        make: || Box::new(Omega),
+    },
+    // "Reach / At the beginning of combat on your turn, put a +1/+1 counter
+    // on target creature you control. It gains lifelink until end of turn."
+    NamedBehavior {
+        name: "Rosa, Resolute White Mage",
+        make: || Box::new(Rosa),
+    },
+    // "I, II — Heavenly Strike — Tap target creature an opponent controls.
+    // Put a stun counter on it. / III — Diamond Dust — Draw a card for each
+    // tapped creature your opponents control."
+    NamedBehavior {
+        name: "Summon: Shiva",
+        make: || Box::new(SummonShiva),
+    },
+    // "I-IV — Create three 2/2 white Knight creature tokens. / V — Ultimate
+    // End — Other creatures you control get +2/+2 until end of turn. Put an
+    // indestructible counter on each of them. / Indestructible"
+    NamedBehavior {
+        name: "Summon: Knights of Round",
+        make: || Box::new(SummonKnightsOfRound),
+    },
     // "Destroy target artifact, enchantment, or creature with flying. /
     // Cycling {2}"
     NamedBehavior {
@@ -1645,18 +1685,14 @@ impl CardBehavior for BlazingBomb {
             .sorcery()
             .target(TargetRequirement::new(TargetKind::Creature))]
     }
-    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
         if index != 0 {
             return;
         }
-        // Its power as it last existed (it is in the graveyard by now; the
-        // arena keeps the object, so derived P/T still answers).
-        let (power, _) = mtg_core::rules::derived_pt(g, source);
-        apply_effect(
-            g,
-            ctx,
-            &Effect::DealDamage { amount: power.max(0) as i32, to: Scope::Target(0) },
-        );
+        // Last-known information (CR 608.2h): the activation snapshotted the
+        // bomb's power (base + counters) into the ability's x before the
+        // sacrifice stripped its battlefield state.
+        apply_effect(g, ctx, &Effect::DealDamage { amount: ctx.x as i32, to: Scope::Target(0) });
     }
 }
 
@@ -2086,6 +2122,136 @@ impl CardBehavior for Malboro {
         }
         Self::aftermath(g, ctx.controller.opponent());
         Resolution::Done
+    }
+}
+
+// -------------------------------------------------- stun & keyword counters
+
+/// Ice Flan's ETB: tap target artifact or creature an opponent controls and
+/// stun it. (The islandcycling half is the `WithCycling` wrapper.)
+struct IceFlan;
+
+impl CardBehavior for IceFlan {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::ArtifactOrCreature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                g.add_stun_counters(o, 1);
+            }
+        }
+    }
+}
+
+/// Tonberry: enters tapped and stunned; has first strike and deathtouch only
+/// on its controller's turn.
+struct Tonberry;
+
+impl CardBehavior for Tonberry {
+    fn enters_adjust(&self, g: &mut Game, obj: ObjId) {
+        g.add_flag(obj, mtg_core::state::ObjFlags::TAPPED);
+        g.add_stun_counters(obj, 1);
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if other == self_obj && g.active == g.controller(self_obj) {
+            Keywords::FIRST_STRIKE.union(Keywords::DEATHTOUCH)
+        } else {
+            Keywords::EMPTY
+        }
+    }
+}
+
+/// Omega, Heartless Evolution: Wave Cannon — tap up to one target nonland
+/// permanent the opponent controls, put X stun counters on it, gain X life,
+/// X = your nonbasic lands.
+struct Omega;
+
+impl CardBehavior for Omega {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::NonlandPermanent).opponent().optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        let x = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| {
+                g.card(o).types.has(TypeSet::LAND)
+                    && !g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC)
+            })
+            .count() as u16;
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) && x > 0 {
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                g.add_stun_counters(o, x.min(u8::MAX as u16) as u8);
+            } else if g.on_battlefield(o) {
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            }
+        }
+        mtg_core::rules::gain_life(g, ctx.controller, x as i32);
+    }
+}
+
+/// Rosa, Resolute White Mage: at the beginning of combat on your turn, a
+/// +1/+1 counter and lifelink until end of turn for a creature you control.
+struct Rosa;
+
+impl CardBehavior for Rosa {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::BeginCombat
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::BeginCombat {
+            return;
+        }
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                g.add_plus_counters(o, 1);
+                g.grant_keywords_until_eot(o, Keywords::LIFELINK);
+            }
+        }
     }
 }
 
@@ -3413,6 +3579,76 @@ impl SummonBahamut {
         }
     }
 }
+
+saga!(SummonShiva, 3, |g, source, ctx, ch| {
+    match ch {
+        // Heavenly Strike: tap and stun the targeted opposing creature.
+        1 | 2 => {
+            if let Some(o) = ctx.target(0).object() {
+                if g.on_battlefield(o) {
+                    g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                    g.add_stun_counters(o, 1);
+                }
+            }
+            let _ = source;
+        }
+        // Diamond Dust: draw for each tapped creature your opponents control.
+        3 => {
+            let n = g
+                .creatures_of(ctx.controller.opponent())
+                .filter(|&o| g.has_flag(o, mtg_core::state::ObjFlags::TAPPED))
+                .count();
+            for _ in 0..n {
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+        }
+        _ => {}
+    }
+});
+
+impl SummonShiva {
+    fn chapter_targets(_g: &Game, _source: ObjId, lore: u16) -> Vec<TargetRequirement> {
+        if lore <= 2 {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+saga!(SummonKnightsOfRound, 5, |g, source, ctx, ch| {
+    match ch {
+        1..=4 => {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Knight", count: 3, who: Scope::You },
+            );
+            let _ = source;
+        }
+        // Ultimate End: the buff is until end of turn, the indestructible
+        // counters are permanent (CR 122.1f). "Other": the saga itself — a
+        // creature too — is excluded.
+        5 => {
+            let others: Vec<ObjId> = g
+                .creatures_of(ctx.controller)
+                .filter(|&o| o != source)
+                .collect();
+            for o in others {
+                g.pump_until_eot(o, 2, 2);
+                g.add_counter_keywords(o, Keywords::INDESTRUCTIBLE);
+            }
+        }
+        _ => {}
+    }
+});
+
+impl SummonKnightsOfRound {
+    fn chapter_targets(_g: &Game, _source: ObjId, _lore: u16) -> Vec<TargetRequirement> {
+        Vec::new()
+    }
+}
+
 
 /// Lion Heart: ETB Shock plus a plain +2/+1 stick.
 struct LionHeart;
@@ -5631,6 +5867,190 @@ mod tests {
             .filter(|&&o| !g.has_flag(o, mtg_core::state::ObjFlags::IS_ABILITY))
             .count();
         assert_eq!(exiled_cards, 3);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn stun_counters_absorb_untaps_one_at_a_time() {
+        let set = fin();
+        let mut g = game(&set);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.add_flag(toad, mtg_core::state::ObjFlags::TAPPED);
+        g.set_stun_counters(toad, 2);
+
+        mtg_core::rules::untap(&mut g, toad);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "first untap absorbed");
+        assert_eq!(g.objects.stun_counters[toad.idx()], 1);
+        mtg_core::rules::untap(&mut g, toad);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "second untap absorbed");
+        mtg_core::rules::untap(&mut g, toad);
+        assert!(!g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "finally untaps");
+        // An untap aimed at an already-untapped permanent leaves counters be.
+        g.set_stun_counters(toad, 1);
+        mtg_core::rules::untap(&mut g, toad);
+        assert_eq!(g.objects.stun_counters[toad.idx()], 1, "no untap event, no removal");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ice_flan_taps_and_stuns_through_the_full_pipeline() {
+        let set = fin();
+        let mut g = game(&set);
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let flan = put(&mut g, &set, "Ice Flan", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, flan);
+        resolve_stack(&mut g);
+        assert!(g.has_flag(giant, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.stun_counters[giant.idx()], 1);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn tonberry_enters_stunned_and_knifes_only_on_your_turn() {
+        let set = fin();
+        let mut g = game(&set);
+        let tonberry = put(&mut g, &set, "Tonberry", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, tonberry);
+        assert!(g.has_flag(tonberry, mtg_core::state::ObjFlags::TAPPED), "enters tapped");
+        assert_eq!(g.objects.stun_counters[tonberry.idx()], 1, "with a stun counter");
+
+        assert_eq!(g.active, PlayerId::P0);
+        let k = mtg_core::rules::derived_keywords(&g, tonberry);
+        assert!(k.has(Keywords::FIRST_STRIKE) && k.has(Keywords::DEATHTOUCH), "your turn: armed");
+        g.set_active(PlayerId::P1);
+        let k = mtg_core::rules::derived_keywords(&g, tonberry);
+        assert!(
+            !k.has(Keywords::FIRST_STRIKE) && !k.has(Keywords::DEATHTOUCH),
+            "opponent's turn: disarmed"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn knights_of_round_ultimate_end_grants_lasting_indestructible() {
+        let set = fin();
+        let mut g = game(&set);
+        let saga = put(&mut g, &set, "Summon: Knights of Round", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let id = set.db.find_by_name("Summon: Knights of Round").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: saga, controller: PlayerId::P0, targets: vec![], x: 5 };
+        b.resolve_trigger(&mut g, TriggerKind::Chapter, saga, &ctx);
+
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (6, 6), "+2/+2 until end of turn");
+        // The buff wears off at cleanup; the keyword counter does not.
+        g.clear_eot_effects();
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (4, 4));
+        assert!(g.keywords(toad).has(Keywords::INDESTRUCTIBLE), "the counter persists");
+        mtg_core::rules::destroy_permanent(&mut g, toad);
+        assert!(g.on_battlefield(toad), "indestructible via counter");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn shiva_stuns_then_diamond_dust_counts_tapped() {
+        let set = fin();
+        let mut g = game(&set);
+        let shiva = put(&mut g, &set, "Summon: Shiva", PlayerId::P0);
+        let a = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let b_creature = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let swamp_id = set.db.find_by_name("Swamp").unwrap();
+        for _ in 0..3 {
+            g.create_object(swamp_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let id = set.db.find_by_name("Summon: Shiva").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+
+        let ctx = ResolveCtx {
+            source: shiva,
+            controller: PlayerId::P0,
+            targets: vec![Target::Object(a)],
+            x: 1,
+        };
+        b.resolve_trigger(&mut g, TriggerKind::Chapter, shiva, &ctx);
+        assert!(g.has_flag(a, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.stun_counters[a.idx()], 1);
+
+        g.add_flag(b_creature, mtg_core::state::ObjFlags::TAPPED);
+        let ctx = ResolveCtx { source: shiva, controller: PlayerId::P0, targets: vec![], x: 3 };
+        b.resolve_trigger(&mut g, TriggerKind::Chapter, shiva, &ctx);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "two tapped opposing creatures, two draws");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn rosa_triggers_at_the_beginning_of_your_combat() {
+        let set = fin();
+        let mut g = game(&set);
+        let rosa = put(&mut g, &set, "Rosa, Resolute White Mage", PlayerId::P0);
+        // A library card so turn machinery never draws from empty.
+        let swamp_id = set.db.find_by_name("Swamp").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..3 {
+                g.create_object(swamp_id, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        settle(&mut g);
+        // The next decision after an empty main is declaring attackers, by
+        // which point the begin-of-combat trigger has resolved on Rosa
+        // herself (the only legal target, auto-chosen).
+        assert_eq!(g.step, mtg_core::ids::Step::DeclareAttackers);
+        assert_eq!(g.objects.plus_counters[rosa.idx()], 1, "counter from the trigger");
+        assert!(
+            mtg_core::rules::derived_keywords(&g, rosa).has(Keywords::LIFELINK),
+            "lifelink until end of turn"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn omega_wave_cannon_scales_with_nonbasic_lands() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Treno, Dark City", PlayerId::P0); // nonbasic (Town)
+        put(&mut g, &set, "Swamp", PlayerId::P0); // basic: does not count
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let omega = put(&mut g, &set, "Omega, Heartless Evolution", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, omega);
+        settle(&mut g);
+
+        let c = ConstraintSet::new();
+        let life = g.players[PlayerId::P0.idx()].life;
+        let choose = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(giant)]))
+            .expect("the up-to-one target is a real choice")
+            .clone();
+        apply_action(&mut g, &choose);
+        resolve_stack(&mut g);
+        assert!(g.has_flag(giant, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.stun_counters[giant.idx()], 1, "one nonbasic land");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, life + 1, "gain X");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn leaving_the_battlefield_strips_battlefield_state() {
+        let set = fin();
+        let mut g = game(&set);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.add_flag(toad, mtg_core::state::ObjFlags::TAPPED);
+        g.add_plus_counters(toad, 2);
+        g.add_damage(toad, 1);
+        g.set_stun_counters(toad, 1);
+        g.add_counter_keywords(toad, Keywords::INDESTRUCTIBLE);
+        g.pump_until_eot(toad, 3, 3);
+
+        g.move_to_zone(toad, ZoneKey::new(ZoneKind::Hand, PlayerId::P0));
+        assert!(!g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "bounced untapped");
+        assert_eq!(g.objects.plus_counters[toad.idx()], 0, "counters do not follow");
+        assert_eq!(g.objects.damage[toad.idx()], 0);
+        assert_eq!(g.objects.stun_counters[toad.idx()], 0);
+        assert_eq!(g.objects.counter_keywords[toad.idx()], 0);
+        assert_eq!(g.objects.eot_power[toad.idx()], 0);
         g.assert_hash_consistent();
     }
 }

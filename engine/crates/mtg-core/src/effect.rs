@@ -54,10 +54,12 @@ pub enum TriggerKind {
     CombatDamageToPlayer = 11,
     /// A saga chapter (CR 714). `ResolveCtx::x` is the chapter number.
     Chapter = 12,
+    /// Beginning of combat on the watcher's controller's turn (CR 507.1).
+    BeginCombat = 13,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 12] = [
+    pub const ALL: [TriggerKind; 13] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -70,6 +72,7 @@ impl TriggerKind {
         TriggerKind::SomethingDied,
         TriggerKind::CombatDamageToPlayer,
         TriggerKind::Chapter,
+        TriggerKind::BeginCombat,
     ];
 
     #[inline(always)]
@@ -87,6 +90,7 @@ impl TriggerKind {
             10 => Some(TriggerKind::SomethingDied),
             11 => Some(TriggerKind::CombatDamageToPlayer),
             12 => Some(TriggerKind::Chapter),
+            13 => Some(TriggerKind::BeginCombat),
             _ => None,
         }
     }
@@ -105,6 +109,7 @@ impl TriggerKind {
             TriggerKind::SomethingDied => "a permanent died",
             TriggerKind::CombatDamageToPlayer => "dealt combat damage to a player",
             TriggerKind::Chapter => "chapter",
+            TriggerKind::BeginCombat => "at the beginning of combat",
         }
     }
 }
@@ -121,6 +126,7 @@ pub enum TargetKind {
     Artifact,
     Enchantment,
     ArtifactOrEnchantment,
+    ArtifactOrCreature,
     Land,
     SpellOnStack,
     CardInGraveyard,
@@ -383,7 +389,8 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
         Effect::Untap { what } => {
             for o in resolve_scope(g, ctx, *what) {
                 if g.on_battlefield(o) {
-                    g.clear_flag(o, ObjFlags::TAPPED);
+                    // Through the stun-aware path (CR 703.4m).
+                    crate::rules::untap(g, o);
                 }
             }
         }
@@ -679,6 +686,12 @@ pub trait CardBehavior: Send + Sync {
     fn script(&self) -> Option<&SpellScript> {
         None
     }
+
+    /// Adjustments applied as this permanent enters the battlefield —
+    /// "enters tapped with a stun counter on it" and similar as-enters state
+    /// (CR 614.12 territory, without general replacement machinery). Runs
+    /// before any enters-the-battlefield triggers are queued.
+    fn enters_adjust(&self, _g: &mut Game, _obj: ObjId) {}
 
     /// Whether this card has a triggered ability for `kind`.
     ///
