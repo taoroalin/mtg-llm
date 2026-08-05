@@ -2367,6 +2367,64 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Braska's Final Aeon",
         make: || Box::new(BraskasFinalAeon),
     },
+    // "Dragonfire Dive — During your turn, Dion and other Knights you
+    // control have flying. / When Dion enters, create a 2/2 white Knight
+    // creature token. / {4}{W}{W}, {T}: Exile Dion, then return it
+    // transformed. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Dion, Bahamut's Dominant",
+        make: || Box::new(DionBahamutsDominant),
+    },
+    // "I, II — Wings of Light — +1/+1 counter on each other creature you
+    // control; they gain flying. / III — Gigaflare — Destroy target
+    // permanent. Exile Bahamut, then return it front face up."
+    NamedBehavior {
+        name: "Bahamut, Warden of Light",
+        make: || Box::new(BahamutWardenOfLight),
+    },
+    // "When Jill enters, return up to one other target nonland permanent
+    // to its owner's hand. / {3}{U}{U}, {T}: Exile Jill, then return it
+    // transformed. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Jill, Shiva's Dominant",
+        make: || Box::new(JillShivasDominant),
+    },
+    // "I, II — Mesmerize — Target creature can't be blocked this turn. /
+    // III — Cold Snap — Tap all lands your opponents control. Exile Shiva,
+    // then return it front face up."
+    NamedBehavior {
+        name: "Shiva, Warden of Ice",
+        make: || Box::new(ShivaWardenOfIce),
+    },
+    // "When Clive enters, you may discard your hand, then draw cards equal
+    // to your devotion to red. / {4}{R}{R}, {T}: Exile Clive, then return
+    // it transformed. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Clive, Ifrit's Dominant",
+        make: || Box::new(CliveIfritsDominant),
+    },
+    // "I — Lunge — Ifrit fights up to one other target creature. / II, III
+    // — Brimstone — Add {R}{R}{R}{R}. If Ifrit has three or more lore
+    // counters on it, exile it, then return it front face up."
+    NamedBehavior {
+        name: "Ifrit, Warden of Inferno",
+        make: || Box::new(IfritWardenOfInferno),
+    },
+    // "When Joshua enters, discard up to two cards, then draw that many. /
+    // {3}{R}{W}, {T}: Exile Joshua, then return it transformed. Activate
+    // only as a sorcery."
+    NamedBehavior {
+        name: "Joshua, Phoenix's Dominant",
+        make: || Box::new(JoshuaPhoenixsDominant),
+    },
+    // "I, II — Rising Flames — Phoenix deals 2 damage to each opponent. /
+    // III — Flames of Rebirth — Return any number of target creature cards
+    // with total mana value 6 or less from your graveyard to the
+    // battlefield. Exile Phoenix, then return it front face up."
+    NamedBehavior {
+        name: "Phoenix, Warden of Fire",
+        make: || Box::new(PhoenixWardenOfFire),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -14057,6 +14115,513 @@ impl CardBehavior for BraskasFinalAeon {
     }
 }
 
+// ------------------------------------------------------ Eikon dominants
+
+/// A fight (CR 701.12): each creature deals damage equal to its power to
+/// the other, through the replacement funnel, then state-based actions.
+fn fight(g: &mut Game, a: ObjId, b: ObjId) {
+    if !g.on_battlefield(a) || !g.on_battlefield(b) {
+        return;
+    }
+    let pa = mtg_core::rules::derived_pt(g, a).0.max(0) as i32;
+    let pb = mtg_core::rules::derived_pt(g, b).0.max(0) as i32;
+    for (src, victim, amt) in [(a, b, pa), (b, a, pb)] {
+        let (vo, _, amt) = mtg_core::rules::replace_damage(g, src, Some(victim), None, amt);
+        if let Some(v) = vo {
+            if g.on_battlefield(v) && amt > 0 {
+                g.add_damage(v, amt as u16);
+                mtg_core::rules::on_damage_dealt(g, v);
+            }
+        }
+    }
+    mtg_core::rules::state_based_actions(g);
+}
+
+/// The dominant's flip: exile, then return transformed (a fresh object —
+/// the Saga back enters with its first lore counter).
+fn dominant_flip(g: &mut Game, o: ObjId) {
+    if !g.on_battlefield(o) {
+        return;
+    }
+    let owner = g.objects.owner[o.idx()];
+    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+    g.set_controller(o, owner);
+    mtg_core::rules::transform(g, o);
+    g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+    let ts = g.next_timestamp();
+    g.set_obj_timestamp(o, ts);
+    mtg_core::rules::on_permanent_entered(g, o);
+}
+
+/// The warden's return: exile, then back front face up (the exile strip
+/// reverts the face per CR 712.4a).
+fn warden_return(g: &mut Game, o: ObjId) {
+    if !g.on_battlefield(o) {
+        return;
+    }
+    let owner = g.objects.owner[o.idx()];
+    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+    g.set_controller(o, owner);
+    g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+    let ts = g.next_timestamp();
+    g.set_obj_timestamp(o, ts);
+    mtg_core::rules::on_permanent_entered(g, o);
+}
+
+/// Dion, Bahamut's Dominant: a Knight on entry, flying for the cavalry on
+/// your turn, and a {4}{W}{W} priming ritual.
+struct DionBahamutsDominant;
+
+impl CardBehavior for DionBahamutsDominant {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        // Dragonfire Dive — during your turn, Dion and other Knights you
+        // control have flying.
+        if g.active == g.controller(self_obj)
+            && g.controller(other) == g.controller(self_obj)
+            && (other == self_obj || has_subtype(g, other, "Knight"))
+        {
+            Keywords::FLYING
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::EntersBattlefield {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Knight", count: 1, who: Scope::You },
+            );
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{W}{W}").tap().sorcery()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 {
+            dominant_flip(g, source);
+        }
+    }
+}
+
+/// Bahamut, Warden of Light: two chapters of Wings, then Gigaflare and
+/// back to the man.
+struct BahamutWardenOfLight;
+
+impl CardBehavior for BahamutWardenOfLight {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Chapter && g.objects.x_value[source.idx()] == 3 {
+            vec![TargetRequirement::new(TargetKind::Permanent)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        match ctx.x {
+            1 | 2 => {
+                let others: Vec<ObjId> = g
+                    .creatures_of(ctx.controller)
+                    .filter(|&o| o != source)
+                    .collect();
+                for o in others {
+                    mtg_core::rules::put_plus_counters(g, o, 1);
+                    g.grant_keywords_until_eot(o, Keywords::FLYING);
+                }
+            }
+            3 => {
+                if let Some(t) = ctx.target(0).object() {
+                    if g.on_battlefield(t) {
+                        mtg_core::rules::destroy_permanent(g, t);
+                        mtg_core::rules::state_based_actions(g);
+                    }
+                }
+                warden_return(g, source);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Jill, Shiva's Dominant: a bounce on arrival and a {3}{U}{U} ritual.
+struct JillShivasDominant;
+
+impl CardBehavior for JillShivasDominant {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::NonlandPermanent).optional()] // "up to one"
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::EntersBattlefield || t.object() != Some(source) // "other"
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                let owner = g.objects.owner[t.idx()];
+                g.move_to_zone(t, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            }
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{3}{U}{U}").tap().sorcery()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 {
+            dominant_flip(g, source);
+        }
+    }
+}
+
+/// Shiva, Warden of Ice: two chapters of Mesmerize, then Cold Snap and
+/// back to Jill.
+struct ShivaWardenOfIce;
+
+impl CardBehavior for ShivaWardenOfIce {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Chapter && g.objects.x_value[source.idx()] <= 2 {
+            vec![TargetRequirement::new(TargetKind::Creature)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        match ctx.x {
+            1 | 2 => {
+                if let Some(t) = ctx.target(0).object() {
+                    if g.on_battlefield(t) {
+                        g.grant_keywords_until_eot(t, Keywords::UNBLOCKABLE);
+                    }
+                }
+            }
+            3 => {
+                let lands: Vec<ObjId> = g
+                    .permanents_of(ctx.controller.opponent())
+                    .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+                    .collect();
+                for l in lands {
+                    g.add_flag(l, mtg_core::state::ObjFlags::TAPPED);
+                }
+                warden_return(g, source);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Clive, Ifrit's Dominant: a hand refill scaled to red devotion, and the
+/// {4}{R}{R} ritual that wakes the Eikon.
+struct CliveIfritsDominant;
+
+impl CliveIfritsDominant {
+    fn devotion_to_red(g: &Game, p: PlayerId) -> u32 {
+        g.permanents_of(p)
+            .map(|o| g.card(o).mana_cost.colored[mtg_core::mana::Color::Red as usize] as u32)
+            .sum()
+    }
+}
+
+impl CardBehavior for CliveIfritsDominant {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let _ = g;
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may discard your hand"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick != Pick::Index(1) {
+            return Resolution::Done;
+        }
+        let p = ctx.controller;
+        let hand: Vec<ObjId> = g.hand(p).to_vec();
+        for o in hand {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+        }
+        let n = Self::devotion_to_red(g, p);
+        for _ in 0..n {
+            mtg_core::rules::draw_card(g, p);
+        }
+        Resolution::Done
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{R}{R}").tap().sorcery()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 {
+            dominant_flip(g, source);
+        }
+    }
+}
+
+/// Ifrit, Warden of Inferno: a lunge, then Brimstone rituals until the
+/// third lore sends it home.
+struct IfritWardenOfInferno;
+
+impl CardBehavior for IfritWardenOfInferno {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Chapter && g.objects.x_value[source.idx()] == 1 {
+            vec![TargetRequirement::new(TargetKind::Creature).optional()] // "up to one"
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::Chapter || t.object() != Some(source) // "other"
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        match ctx.x {
+            1 => {
+                if let Some(t) = ctx.target(0).object() {
+                    fight(g, source, t);
+                }
+            }
+            2 | 3 => {
+                // Brimstone — {R}{R}{R}{R} into the pool as the chapter
+                // resolves.
+                let p = ctx.controller;
+                let mut pool = g.players[p.idx()].pool;
+                pool.add(Color::Red, 4);
+                g.set_pool(p, pool);
+                if g.objects.x_value[source.idx()] >= 3 {
+                    warden_return(g, source);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Joshua, Phoenix's Dominant: loot up to two on entry, and a {3}{R}{W}
+/// ritual.
+struct JoshuaPhoenixsDominant;
+
+impl CardBehavior for JoshuaPhoenixsDominant {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 1 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g.hand(p).iter().copied().map(Pick::Object).collect();
+        picks.push(Pick::Decline); // "up to two"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        // Stage = picks made so far + 1; a decline stops and draws that many.
+        let p = ctx.controller;
+        match pick {
+            Pick::Object(o) if g.zone_of(o) == ZoneKind::Hand => {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                if stage == 1 && !g.hand(p).is_empty() {
+                    return Resolution::NeedsChoice { player: p, stage: 2 };
+                }
+                for _ in 0..stage {
+                    mtg_core::rules::draw_card(g, p);
+                }
+                Resolution::Done
+            }
+            _ => {
+                for _ in 0..(stage - 1) {
+                    mtg_core::rules::draw_card(g, p);
+                }
+                Resolution::Done
+            }
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{3}{R}{W}").tap().sorcery()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 {
+            dominant_flip(g, source);
+        }
+    }
+}
+
+/// Phoenix, Warden of Fire: two chapters of flames, then a mass rebirth
+/// and back to Joshua.
+struct PhoenixWardenOfFire;
+
+impl PhoenixWardenOfFire {
+    /// Chapter III's rebirth: resolution picks with a shrinking mana-value
+    /// budget (stage = remaining + 1; "any number of targets with total
+    /// mana value 6 or less" collapsed to sequential picks).
+    const BUDGET: u16 = 6;
+}
+
+impl CardBehavior for PhoenixWardenOfFire {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Chapter {
+            return Resolution::Done;
+        }
+        match ctx.x {
+            1 | 2 => {
+                apply_effect(g, ctx, &Effect::DealDamage { amount: 2, to: Scope::Opponent });
+                Resolution::Done
+            }
+            3 => {
+                let any = g
+                    .zone(ZoneKind::Graveyard, ctx.controller)
+                    .iter()
+                    .any(|&o| {
+                        g.card(o).types.has(TypeSet::CREATURE)
+                            && g.card(o).mana_cost.mana_value() <= Self::BUDGET as u8
+                    });
+                if !any {
+                    warden_return(g, source);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: Self::BUDGET + 1 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let budget = (stage - 1) as u8;
+        let mut picks: Vec<Pick> = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .copied()
+            .filter(|&o| {
+                g.card(o).types.has(TypeSet::CREATURE)
+                    && g.card(o).mana_cost.mana_value() <= budget
+            })
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "any number" includes stopping
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let source = g.objects.ability_source[ctx.source.idx()];
+        let budget = (stage - 1) as u8;
+        match pick {
+            Pick::Object(o)
+                if g.zone_of(o) == ZoneKind::Graveyard
+                    && g.card(o).mana_cost.mana_value() <= budget =>
+            {
+                let mv = g.card(o).mana_cost.mana_value();
+                let owner = g.objects.owner[o.idx()];
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    o,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+                );
+                g.set_controller(o, ctx.controller);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+                let left = budget - mv;
+                let more = g.zone(ZoneKind::Graveyard, ctx.controller).iter().any(|&c| {
+                    g.card(c).types.has(TypeSet::CREATURE)
+                        && g.card(c).mana_cost.mana_value() <= left
+                });
+                if more {
+                    return Resolution::NeedsChoice {
+                        player: ctx.controller,
+                        stage: left as u16 + 1,
+                    };
+                }
+                warden_return(g, source);
+                Resolution::Done
+            }
+            _ => {
+                warden_return(g, source);
+                Resolution::Done
+            }
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -22182,6 +22747,208 @@ mod tests {
         apply_action(&mut g, &second);
         resolve_stack(&mut g);
         assert_eq!(g.creatures_of(PlayerId::P1).count(), 1, "two of three, gone");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn dion_primes_and_bahamut_spreads_wings() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let dion = enter(&mut g, &set, "Dion, Bahamut's Dominant", PlayerId::P0);
+        resolve_stack(&mut g); // the Knight token
+        let knight = g
+            .creatures_of(PlayerId::P0)
+            .find(|&o| g.card(o).name == "Knight")
+            .expect("a Knight token");
+        assert!(
+            mtg_core::rules::derived_keywords(&g, knight).has(Keywords::FLYING),
+            "Dragonfire Dive lifts the cavalry on your turn"
+        );
+
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        g.clear_flag(dion, mtg_core::state::ObjFlags::SUMMONING_SICK); // a later turn
+        let c = ConstraintSet::new();
+        let ritual = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == dion))
+            .expect("the priming ritual")
+            .clone();
+        apply_action(&mut g, &ritual);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(dion).name, "Bahamut, Warden of Light");
+        assert_eq!(g.objects.x_value[dion.idx()], 1, "first lore");
+        // Chapter I resolved: Wings of Light on the others.
+        assert!(g.objects.plus_counters[cactuar.idx()] >= 1, "wings for the Cactuar");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn jill_bounces_and_shiva_mesmerizes() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        for _ in 0..5 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let jill = enter(&mut g, &set, "Jill, Shiva's Dominant", PlayerId::P0);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the entry bounce")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Hand, "sent home");
+
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        g.clear_flag(jill, mtg_core::state::ObjFlags::SUMMONING_SICK); // a later turn
+        let ritual = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == jill))
+            .expect("the ritual")
+            .clone();
+        apply_action(&mut g, &ritual);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(jill).name, "Shiva, Warden of Ice");
+        // Chapter I auto-targeted the only creature (Shiva herself is
+        // legal for Mesmerize): she can't be blocked this turn.
+        assert!(
+            mtg_core::rules::derived_keywords(&g, jill).has(Keywords::UNBLOCKABLE),
+            "Mesmerize"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn clive_wakes_ifrit_and_it_lunges() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        for _ in 0..6 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let clive = put(&mut g, &set, "Clive, Ifrit's Dominant", PlayerId::P0);
+        let c = ConstraintSet::new();
+        let ritual = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == clive))
+            .expect("the ritual")
+            .clone();
+        apply_action(&mut g, &ritual);
+        settle(&mut g);
+        assert_eq!(g.card(clive).name, "Ifrit, Warden of Inferno");
+        // Chapter I: Lunge at the toad ("up to one" — targeted explicitly).
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("Lunge")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Graveyard, "lunged flat by a 9/9");
+        assert_eq!(g.objects.damage[clive.idx()], 4, "took the toad's 4 back");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn joshua_loots_and_phoenix_rebirths() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let joshua = put(&mut g, &set, "Joshua, Phoenix's Dominant", PlayerId::P0);
+        let dead = g.create_object(
+            set.db.find_by_name("Cactuar").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let ritual = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == joshua))
+            .expect("the ritual")
+            .clone();
+        apply_action(&mut g, &ritual);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(joshua).name, "Phoenix, Warden of Fire");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 18, "Rising Flames, chapter I");
+
+        // Chapter III: rebirth the Cactuar, then home to Joshua.
+        mtg_core::rules::queue_trigger(&mut g, joshua, TriggerKind::Chapter, Some(3));
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, dead);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(dead), "reborn");
+        assert_eq!(g.card(joshua).name, "Joshua, Phoenix's Dominant", "home again");
         g.assert_hash_consistent();
     }
 
