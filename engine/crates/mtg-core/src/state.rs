@@ -156,6 +156,10 @@ pub enum TrailOp {
     },
     /// Undo = pop from the zone's tail.
     ZonePush { slot: u8 },
+    /// Undo = remove the zone's head. Only used for bottom-of-library
+    /// placement; the shifted elements' `pos` fields are journaled
+    /// separately.
+    ZoneInsertFront { slot: u8 },
     /// Undo = re-insert `obj` at `idx`.
     ZoneRemove { slot: u8, idx: u32, obj: ObjId },
     /// Undo = put the swapped-in tail element back at the tail and `obj` back
@@ -540,6 +544,9 @@ impl Game {
             TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
             TrailOp::ZonePush { slot } => {
                 self.zones[slot as usize].pop();
+            }
+            TrailOp::ZoneInsertFront { slot } => {
+                self.zones[slot as usize].remove(0);
             }
             TrailOp::ZoneRemove { slot, idx, obj } => {
                 self.zones[slot as usize].insert(idx as usize, obj);
@@ -991,19 +998,48 @@ impl Game {
         // Without this, a creature bounced while tapped re-entered tapped, and
         // a reanimated creature kept its old +1/+1 counters.
         if leaving_battlefield {
-            self.set_obj(obj, ObjField::Damage, 0);
-            self.set_obj(obj, ObjField::PlusCounters, 0);
-            self.set_obj(obj, ObjField::StunCounters, 0);
-            self.set_obj(obj, ObjField::CounterKeywords, 0);
-            self.set_obj(obj, ObjField::EotPower, 0);
-            self.set_obj(obj, ObjField::EotToughness, 0);
-            self.set_obj(obj, ObjField::EotKeywords, 0);
-            self.set_obj(obj, ObjField::XValue, 0);
-            self.set_obj(obj, ObjField::CombatOrder, 0);
-            self.set_obj(obj, ObjField::AttachedTo, ObjId::NONE.0 as u32);
-            let keep = ObjFlags::TOKEN.0 | ObjFlags::IS_ABILITY.0 | ObjFlags::TARGETS_CHOSEN.0;
-            let cur = self.objects.flags[obj.idx()].0;
-            self.set_flags(obj, ObjFlags(cur & keep));
+            self.strip_battlefield_state(obj);
+        }
+    }
+
+    fn strip_battlefield_state(&mut self, obj: ObjId) {
+        self.set_obj(obj, ObjField::Damage, 0);
+        self.set_obj(obj, ObjField::PlusCounters, 0);
+        self.set_obj(obj, ObjField::StunCounters, 0);
+        self.set_obj(obj, ObjField::CounterKeywords, 0);
+        self.set_obj(obj, ObjField::EotPower, 0);
+        self.set_obj(obj, ObjField::EotToughness, 0);
+        self.set_obj(obj, ObjField::EotKeywords, 0);
+        self.set_obj(obj, ObjField::XValue, 0);
+        self.set_obj(obj, ObjField::CombatOrder, 0);
+        self.set_obj(obj, ObjField::AttachedTo, ObjId::NONE.0 as u32);
+        let keep = ObjFlags::TOKEN.0 | ObjFlags::IS_ABILITY.0 | ObjFlags::TARGETS_CHOSEN.0;
+        let cur = self.objects.flags[obj.idx()].0;
+        self.set_flags(obj, ObjFlags(cur & keep));
+    }
+
+    /// Move an object to the *bottom* of an ordered zone ("put it on the
+    /// bottom of their library"). Costs a `pos` re-sign of every card in the
+    /// zone, which is fine for something this rare.
+    pub fn move_to_zone_bottom(&mut self, obj: ObjId, dest: ZoneKey) {
+        let leaving_battlefield = self.objects.zone[obj.idx()] == ZoneKind::Battlefield as u8
+            && dest.kind != ZoneKind::Battlefield;
+        self.remove_from_zone(obj);
+        self.set_obj(obj, ObjField::Zone, dest.kind as u32);
+        self.set_obj(obj, ObjField::ZonePlayer, dest.player.0 as u32);
+
+        let slot = dest.slot();
+        self.zones[slot].insert(0, obj);
+        self.trail.ops.push(TrailOp::ZoneInsertFront { slot: slot as u8 });
+        // Every element shifted; re-sign all positions (position is hashed in
+        // ordered zones).
+        for i in 0..self.zones[slot].len() {
+            let o = self.zones[slot][i];
+            self.set_obj(o, ObjField::Pos, i as u32);
+        }
+
+        if leaving_battlefield {
+            self.strip_battlefield_state(obj);
         }
     }
 

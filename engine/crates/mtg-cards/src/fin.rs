@@ -1071,6 +1071,44 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Aerith Rescue Mission",
         make: || Box::new(AerithRescueMission),
     },
+    // "Tiered ... • Fire — {0} — 1 damage to each creature. • Fira — {2} —
+    // 2. • Firaga — {5} — 3."
+    NamedBehavior {
+        name: "Fire Magic",
+        make: || Box::new(FireMagic),
+    },
+    // "Tiered ... • Somersault — +2/+2. • Meteor Strikes — double P/T. •
+    // Final Heaven — triple P/T, all until end of turn."
+    NamedBehavior {
+        name: "Tifa's Limit Break",
+        make: || Box::new(TifasLimitBreak),
+    },
+    // "Tiered ... • Cure — target permanent gains hexproof and
+    // indestructible until end of turn. • Cura — that plus 3 life. •
+    // Curaga — your whole board plus 6 life."
+    NamedBehavior {
+        name: "Restoration Magic",
+        make: || Box::new(RestorationMagic),
+    },
+    // "Choose one — • Attack — a 2/2 Knight. • Ability — +0/+4. • Magic —
+    // destroy target creature with power 4 or greater. • Item — gain 4."
+    NamedBehavior {
+        name: "Battle Menu",
+        make: || Box::new(BattleMenu),
+    },
+    // "Tiered ... • Blizzard — bounce. • Blizzara — owner's choice of top or
+    // bottom of their library. • Blizzaga — shuffled in."
+    NamedBehavior {
+        name: "Ice Magic",
+        make: || Box::new(IceMagic),
+    },
+    // "Choose one — • All creatures get -1/-1 until end of turn. • Target
+    // player reveals their hand. You choose an artifact or creature card
+    // from it. That player discards that card."
+    NamedBehavior {
+        name: "Poison the Waters",
+        make: || Box::new(PoisonTheWaters),
+    },
     // "Choose one — • Creatures you control get +3/+3 until end of turn. •
     // Return up to two target permanent cards from your graveyard to your
     // hand."
@@ -3333,6 +3371,287 @@ impl CardBehavior for ThunderMagic {
         };
         apply_effect(g, ctx, &Effect::DealDamage { amount, to: Scope::Target(0) });
     }
+}
+
+/// Fire Magic: Tiered sweeper — 1, 2, or 3 damage to each creature.
+struct FireMagic;
+
+impl CardBehavior for FireMagic {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse(match mode {
+            0 => "{R}",
+            1 => "{2}{R}",
+            _ => "{5}{R}",
+        })
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Fire", "Fira", "Firaga"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let amount = 1 + g.spell_mode(ctx.source) as i32;
+        apply_effect(g, ctx, &Effect::DealDamage { amount, to: Scope::AllCreatures });
+    }
+}
+
+/// Tifa's Limit Break: pump, double, or triple — the multiplier reads the
+/// creature's stats as they are on resolution.
+struct TifasLimitBreak;
+
+impl CardBehavior for TifasLimitBreak {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse(match mode {
+            0 => "{G}",
+            1 => "{2}{G}",
+            _ => "{6}{G}{G}",
+        })
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Somersault", "Meteor Strikes", "Final Heaven"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(o) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(o) {
+            return;
+        }
+        match g.spell_mode(ctx.source) {
+            0 => g.pump_until_eot(o, 2, 2),
+            m => {
+                // Doubling adds the current values once; tripling twice.
+                let (p, t) = mtg_core::rules::derived_pt(g, o);
+                let times = m as i16;
+                g.pump_until_eot(o, p * times, t * times);
+            }
+        }
+    }
+}
+
+/// Restoration Magic: hexproof + indestructible, scaling from one permanent
+/// to your whole board.
+struct RestorationMagic;
+
+impl CardBehavior for RestorationMagic {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode <= 1 {
+            vec![TargetRequirement::new(TargetKind::Permanent)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse(match mode {
+            0 => "{W}",
+            1 => "{1}{W}",
+            _ => "{3}{W}{W}",
+        })
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Cure", "Cura", "Curaga"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let ward = Keywords::HEXPROOF.union(Keywords::INDESTRUCTIBLE);
+        match g.spell_mode(ctx.source) {
+            2 => {
+                let mine: Vec<ObjId> = g.permanents_of(ctx.controller).collect();
+                for o in mine {
+                    g.grant_keywords_until_eot(o, ward);
+                }
+                mtg_core::rules::gain_life(g, ctx.controller, 6);
+            }
+            m => {
+                if let Some(o) = ctx.target(0).object() {
+                    if g.on_battlefield(o) {
+                        g.grant_keywords_until_eot(o, ward);
+                    } else if m == 0 {
+                        return; // sole target gone: whole spell fizzles
+                    }
+                }
+                if m == 1 {
+                    mtg_core::rules::gain_life(g, ctx.controller, 3);
+                }
+            }
+        }
+    }
+}
+
+/// Battle Menu: the classic four-command window.
+struct BattleMenu;
+
+impl CardBehavior for BattleMenu {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        4
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 1 || mode == 2 {
+            vec![TargetRequirement::new(TargetKind::Creature)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Attack", "Ability", "Magic", "Item"]
+    }
+    fn mode_target_legal(&self, g: &Game, _source: ObjId, mode: u8, _idx: usize, t: Target) -> bool {
+        match (mode, t.object()) {
+            // "Destroy target creature with power 4 or greater."
+            (2, Some(o)) => mtg_core::rules::derived_pt(g, o).0 >= 4,
+            _ => true,
+        }
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        match g.spell_mode(ctx.source) {
+            0 => apply_effect(g, ctx, &Effect::CreateToken { card_name: "Knight", count: 1, who: Scope::You }),
+            1 => apply_effect(g, ctx, &Effect::PumpUntilEndOfTurn { power: 0, toughness: 4, what: Scope::Target(0) }),
+            2 => apply_effect(g, ctx, &Effect::Destroy { what: Scope::Target(0) }),
+            _ => mtg_core::rules::gain_life(g, ctx.controller, 4),
+        }
+    }
+}
+
+/// Ice Magic: bounce, or the owner banishes it to top-or-bottom (their
+/// pick), or shuffle it away entirely.
+struct IceMagic;
+
+impl CardBehavior for IceMagic {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse(match mode {
+            0 => "{1}{U}",
+            1 => "{3}{U}",
+            _ => "{6}{U}{U}",
+        })
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["Blizzard", "Blizzara", "Blizzaga"]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(o) = ctx.target(0).object() else { return Resolution::Done };
+        if !g.on_battlefield(o) {
+            return Resolution::Done;
+        }
+        let owner = g.objects.owner[o.idx()];
+        match g.spell_mode(ctx.source) {
+            0 => {
+                apply_effect(g, ctx, &Effect::ReturnToHand { what: Scope::Target(0) });
+                Resolution::Done
+            }
+            1 => {
+                if g.has_flag(o, mtg_core::state::ObjFlags::TOKEN) {
+                    // A token in a library is nothing; it just ceases.
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner));
+                    return Resolution::Done;
+                }
+                // Top or bottom is the owner's pick.
+                Resolution::NeedsChoice { player: owner, stage: 0 }
+            }
+            _ => {
+                if g.has_flag(o, mtg_core::state::ObjFlags::TOKEN) {
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner));
+                } else {
+                    g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, owner));
+                    mtg_core::rules::shuffle_library(g, owner);
+                }
+                Resolution::Done
+            }
+        }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Index(0), Pick::Index(1)] // top, bottom
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                let owner = g.objects.owner[o.idx()];
+                let lib = mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, owner);
+                if pick == Pick::Index(1) {
+                    g.move_to_zone_bottom(o, lib);
+                } else {
+                    g.move_to_zone(o, lib);
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Poison the Waters: a small sweep, or a targeted rip from the hand — the
+/// caster picks the card (hands are open information to this engine).
+struct PoisonTheWaters;
+
+impl CardBehavior for PoisonTheWaters {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 1 {
+            vec![TargetRequirement::new(TargetKind::Player)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["-1/-1 sweep", "rip a card"]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if g.spell_mode(ctx.source) == 0 {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::PumpUntilEndOfTurn { power: -1, toughness: -1, what: Scope::AllCreatures },
+            );
+            return Resolution::Done;
+        }
+        let Some(victim) = ctx.target(0).player() else { return Resolution::Done };
+        let has_pick = g
+            .hand(victim)
+            .iter()
+            .any(|&o| is_creature_or_artifact_card(g, o));
+        if !has_pick {
+            return Resolution::Done; // revealed an empty menu
+        }
+        // "You choose": the caster picks.
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let victim = g
+            .stack_targets(source)
+            .first()
+            .and_then(|t| t.player())
+            .unwrap_or_else(|| g.controller(source).opponent());
+        g.hand(victim)
+            .iter()
+            .copied()
+            .filter(|&o| is_creature_or_artifact_card(g, o))
+            .map(Pick::Object)
+            .collect()
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+fn is_creature_or_artifact_card(g: &Game, o: ObjId) -> bool {
+    let ty = g.card(o).types;
+    ty.has(TypeSet::CREATURE) || ty.has(TypeSet::ARTIFACT)
 }
 
 /// Phoenix Down: a modal *activated* ability. "Choose one" at activation is
@@ -7751,6 +8070,157 @@ mod tests {
         let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
         let eff = mtg_core::rules::effective_cast_cost(&g, PlayerId::P0, spell, set.db.get(id).mana_cost);
         assert_eq!(eff.generic, 3, "{{5}} minus two artifacts");
+    }
+
+    #[test]
+    fn ffi_spell_school_modal_batch() {
+        let set = fin();
+
+        // Fire Magic: Fira sweeps for 2.
+        let mut g = game(&set);
+        for _ in 0..3 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let small = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1); // 3/2
+        let big = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let id = set.db.find_by_name("Fire Magic").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, .. } if *card == spell))
+            .expect("Fira affordable on three mountains")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.zone_of(small), ZoneKind::Graveyard, "the 3/2 burns");
+        assert_eq!(g.objects.damage[big.idx()], 2, "the 6/6 is singed");
+
+        // Tifa's Limit Break: Meteor Strikes doubles a counter-grown creature.
+        let mut g = game(&set);
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0); // 4/4
+        g.add_plus_counters(toad, 1); // 5/5
+        let id = set.db.find_by_name("Tifa's Limit Break").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(toad)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (10, 10), "5/5 doubled");
+
+        // Battle Menu: Magic mode only offers power-4+ targets.
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let weenie = put(&mut g, &set, "Qutrub Forayer", PlayerId::P1); // 3/2
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let id = set.db.find_by_name("Battle Menu").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let actions = legal_actions(&g, &c);
+        assert!(actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode: 2, targets, .. }
+            if *card == spell && targets.as_slice() == [Target::Object(giant)])));
+        assert!(!actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode: 2, targets, .. }
+            if *card == spell && targets.as_slice() == [Target::Object(weenie)])));
+        // Ability mode may still buff the weenie.
+        assert!(actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+            if *card == spell && targets.as_slice() == [Target::Object(weenie)])));
+    }
+
+    #[test]
+    fn ice_magic_blizzara_owner_picks_top_or_bottom() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..4 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        // P1's library has two known cards; the toad will go under both.
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..2 {
+            g.create_object(m, PlayerId::P1, ZoneKey::new(ZoneKind::Library, PlayerId::P1), false);
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let id = set.db.find_by_name("Ice Magic").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(toad)]))
+            .expect("Blizzara affordable")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        // The pick belongs to the creature's owner, P1.
+        let pending = mtg_core::rules::pending_choice(&g).unwrap();
+        assert_eq!(pending.1, PlayerId::P1);
+        let bottom = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &bottom);
+        assert_eq!(g.zone_of(toad), ZoneKind::Library);
+        assert_eq!(g.library(PlayerId::P1)[0], toad, "bottom of the library");
+        assert_eq!(g.library(PlayerId::P1).len(), 3);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn poison_the_waters_rips_the_casters_pick() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let held = g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        let swamp_id = set.db.find_by_name("Swamp").unwrap();
+        let land_in_hand =
+            g.create_object(swamp_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        let id = set.db.find_by_name("Poison the Waters").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Player(PlayerId::P1)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        // The caster picks; only the creature card is pickable.
+        let pending = mtg_core::rules::pending_choice(&g).unwrap();
+        assert_eq!(pending.1, PlayerId::P0, "'you choose' means the caster");
+        let actions = legal_actions(&g, &c);
+        assert!(!actions.iter().any(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == land_in_hand)));
+        let pick = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == held))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &pick);
+        assert_eq!(g.zone_of(held), ZoneKind::Graveyard, "ripped");
+        g.assert_hash_consistent();
     }
 
     #[test]
