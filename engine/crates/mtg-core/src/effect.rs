@@ -184,6 +184,15 @@ impl TargetRequirement {
     }
 }
 
+/// A battlefield grant to cast a specific card out of the graveyard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GraveCastGrant {
+    /// Life paid in addition to the spell's other costs.
+    pub extra_life: i32,
+    /// "That artifact enters with a finality counter on it."
+    pub finality: bool,
+}
+
 /// What a ward asks of the spell's controller (CR 702.21).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WardCost {
@@ -804,6 +813,31 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// Permission to cast `card` from its owner's graveyard, granted by this
+    /// battlefield permanent to `caster` (Noctis-style). The grant can tax
+    /// life and mark the arrival with a finality counter.
+    fn grave_cast_grant(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _caster: PlayerId,
+        _card: ObjId,
+    ) -> Option<GraveCastGrant> {
+        None
+    }
+
+    /// Permission for `caster` to play `card` off the top of their library,
+    /// granted by this battlefield permanent (Lunar Whale, Traveling
+    /// Chocobo).
+    fn grants_play_from_top(&self, _g: &Game, _self_obj: ObjId, _caster: PlayerId, _card: ObjId) -> bool {
+        false
+    }
+
+    /// Extra land drops this permanent grants its controller.
+    fn extra_land_drops(&self, _g: &Game, _self_obj: ObjId) -> u8 {
+        0
+    }
+
     /// This permanent's own ward (CR 702.21), if any.
     fn ward_cost(&self, _g: &Game, _self_obj: ObjId) -> Option<WardCost> {
         None
@@ -907,6 +941,7 @@ pub trait CardBehavior: Send + Sync {
         _self_obj: ObjId,
         _source: ObjId,
         _kind: TriggerKind,
+        _x: Option<u16>,
     ) -> u8 {
         0
     }

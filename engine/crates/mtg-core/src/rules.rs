@@ -163,7 +163,7 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
     if g.profile.has_custom_behavior {
         for w in g.battlefield() {
             if let Some(wb) = registry.get(g.card(*w).behavior) {
-                extra = extra.saturating_add(wb.extra_trigger_copies(g, *w, source, kind));
+                extra = extra.saturating_add(wb.extra_trigger_copies(g, *w, source, kind, x));
             }
         }
     }
@@ -550,6 +550,21 @@ pub const DELAYED_RETURN_KIND: u8 = 97;
 /// targeting spell; x_value carries the cost (values below 1000 are generic
 /// mana, 1000+n is "pay n life").
 pub const WARD_KIND: u8 = 96;
+
+/// Bit 1 of `turn_marks`: this exiled card may be played by its controller
+/// ("exile the top card; you may play it until your next end step"). The
+/// mark expires at the beginning of that player's end step.
+pub const MARK_PLAYABLE_EXILE: u8 = 1 << 1;
+/// Bit 2 of `turn_marks` on a stack object: the permanent enters with a
+/// finality counter (a Noctis-taxed graveyard cast).
+pub const MARK_FINALITY_ON_ENTER: u8 = 1 << 2;
+
+/// Grant `p` permission to play `card` from exile until their next end step.
+pub fn mark_playable_from_exile(g: &mut Game, card: ObjId, p: PlayerId) {
+    g.set_controller(card, p);
+    let m = g.objects.turn_marks[card.idx()];
+    g.set_turn_marks(card, m | MARK_PLAYABLE_EXILE);
+}
 
 /// The ward protecting a permanent, if any: its own behavior's, or one
 /// granted from the battlefield.
@@ -1371,7 +1386,15 @@ pub fn resolve_top(g: &mut Game) {
         // saga bookkeeping (which reuses x_value for lore) starts clean.
         g.set_ability_kind(top, 0);
         g.set_x_value(top, 0);
+        let finality = g.objects.turn_marks[top.idx()] & MARK_FINALITY_ON_ENTER != 0;
+        if finality {
+            let m = g.objects.turn_marks[top.idx()];
+            g.set_turn_marks(top, m & !MARK_FINALITY_ON_ENTER);
+        }
         g.move_to_zone(top, ZoneKey::new(ZoneKind::Battlefield, owner));
+        if finality {
+            g.add_counter_keywords(top, Keywords::EXILES_WHEN_DYING);
+        }
         g.set_controller(top, controller);
         // Every permanent gets the marker: a Vehicle that entered this turn
         // and is crewed later today is a creature that has not been under its
@@ -1427,9 +1450,13 @@ fn begin_step(g: &mut Game) {
         }
         Step::Untap => {
             // Turn boundary: per-turn marks and life-gained counters reset
-            // for everyone, not just the active player.
+            // for everyone, not just the active player. The playable-from-
+            // exile bit survives — "until your next end step" can cross the
+            // boundary — and expires at its owner's end step below.
             for i in 0..g.objects.len() {
-                g.set_turn_marks(ObjId(i as u16), 0);
+                let o = ObjId(i as u16);
+                let m = g.objects.turn_marks[i];
+                g.set_turn_marks(o, m & MARK_PLAYABLE_EXILE);
             }
             for p in [PlayerId::P0, PlayerId::P1] {
                 g.set_life_gained_this_turn(p, 0);
@@ -1500,6 +1527,15 @@ fn begin_step(g: &mut Game) {
         }
         Step::EndCombat => end_combat(g),
         Step::EndStep => {
+            // "Until your next end step" grants expire as the granting
+            // player's end step begins.
+            for i in 0..g.objects.len() {
+                let o = ObjId(i as u16);
+                let m = g.objects.turn_marks[i];
+                if m & MARK_PLAYABLE_EXILE != 0 && g.objects.controller[i] == g.active {
+                    g.set_turn_marks(o, m & !MARK_PLAYABLE_EXILE);
+                }
+            }
             let objs: Vec<ObjId> = g.battlefield().to_vec();
             for o in objs {
                 queue_trigger(g, o, TriggerKind::EndStep, None);

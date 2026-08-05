@@ -501,14 +501,39 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
 
     let sorcery_speed = g.stack().is_empty() && p == g.active && g.step.is_main();
 
-    // Lands.
-    if sorcery_speed && g.players[p.idx()].lands_played < g.players[p.idx()].lands_per_turn {
-        let lands: Vec<ObjId> = g
+    // Lands. Battlefield statics can add drops ("you may play an additional
+    // land on each of your turns").
+    let mut lands_per_turn = g.players[p.idx()].lands_per_turn;
+    if g.profile.has_custom_behavior {
+        for o in g.permanents_of(p) {
+            if let Some(b) = g.behaviors.get(g.card(o).behavior) {
+                lands_per_turn = lands_per_turn.saturating_add(b.extra_land_drops(g, o));
+            }
+        }
+    }
+    if sorcery_speed && g.players[p.idx()].lands_played < lands_per_turn {
+        let mut lands: Vec<ObjId> = g
             .hand(p)
             .iter()
             .copied()
             .filter(|&o| g.card(o).types.has(TypeSet::LAND))
             .collect();
+        if g.profile.has_custom_behavior {
+            // Lands playable from exile grants or off the library's top.
+            for &o in g.zone(ZoneKind::Exile, PlayerId::P0) {
+                if g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+                    && g.objects.controller[o.idx()] == p
+                    && g.card(o).types.has(TypeSet::LAND)
+                {
+                    lands.push(o);
+                }
+            }
+            if let Some(&top) = g.library(p).last() {
+                if g.card(top).types.has(TypeSet::LAND) && play_from_top_granted(g, p, top) {
+                    lands.push(top);
+                }
+            }
+        }
         // One action per distinct land card: two Plains in hand are one choice.
         for (_, group) in group_by_class(g, &lands) {
             if c.allows_play_land(g, group[0]) {
@@ -732,6 +757,82 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         }
     }
 
+    // Casts granted from elsewhere: marked exile cards, the library's top,
+    // and battlefield graveyard-cast grants. All pay printed costs (plus any
+    // grant tax), through the same reduction funnel as everything else.
+    if g.profile.has_custom_behavior {
+        let mut elsewhere: Vec<ObjId> = Vec::new();
+        for &o in g.zone(ZoneKind::Exile, PlayerId::P0) {
+            if g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+                && g.objects.controller[o.idx()] == p
+                && !g.card(o).types.has(TypeSet::LAND)
+            {
+                elsewhere.push(o);
+            }
+        }
+        if let Some(&top) = g.library(p).last() {
+            if !g.card(top).types.has(TypeSet::LAND) && play_from_top_granted(g, p, top) {
+                elsewhere.push(top);
+            }
+        }
+        let yard: Vec<ObjId> = g.zone(ZoneKind::Graveyard, p).to_vec();
+        for (_, group) in group_by_class(g, &yard) {
+            let o = group[0];
+            if grave_cast_grant_for(g, p, o).is_some()
+                && g.behaviors.get(g.card(o).behavior).and_then(|b| b.flashback_cost(g, o)).is_none()
+            {
+                elsewhere.push(o);
+            }
+        }
+        for o in elsewhere {
+            let card = g.card(o);
+            let instant_speed =
+                card.types.has(TypeSet::INSTANT) || card.keywords.has(crate::card::Keywords::FLASH);
+            if !instant_speed && !sorcery_speed {
+                continue;
+            }
+            let behavior = g.behaviors.get(card.behavior);
+            if let Some(b) = behavior {
+                if !b.castable(g, o) {
+                    continue;
+                }
+            }
+            if !c.allows_cast(g, o) {
+                c.note_pruned(1);
+                continue;
+            }
+            if let Some(grant) = grave_cast_grant_for(g, p, o) {
+                if g.zone_of(o) == ZoneKind::Graveyard
+                    && g.players[p.idx()].life <= grant.extra_life
+                {
+                    continue;
+                }
+            }
+            let cost = rules::effective_cast_cost(g, p, o, card.mana_cost);
+            if !ManaSolver::can_pay(&options, &cost, &pool) {
+                continue;
+            }
+            let reqs = behavior.map(|b| b.targets(g, o)).unwrap_or_default();
+            let combos =
+                target_combinations(g, &reqs, p, c.max_target_combos, behavior.map(|b| (b, o)));
+            if combos.is_empty() {
+                continue;
+            }
+            for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
+                for targets in &combos {
+                    out.push(Action::CastSpell {
+                        card: o,
+                        payment: payment.clone(),
+                        targets: targets.clone(),
+                        mode: 0,
+                        x: 0,
+                        cost_object: None,
+                    });
+                }
+            }
+        }
+    }
+
     gen_hand_activated(g, c, p, &options, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
@@ -797,6 +898,31 @@ fn gen_crew(g: &Game, c: &ConstraintSet, p: PlayerId, out: &mut Vec<Action>) {
             }
         }
     }
+}
+
+/// Whether any battlefield permanent lets `p` play `card` off the top of
+/// their library.
+fn play_from_top_granted(g: &Game, p: PlayerId, card: ObjId) -> bool {
+    g.battlefield().iter().any(|&o| {
+        g.behaviors
+            .get(g.card(o).behavior)
+            .map_or(false, |b| b.grants_play_from_top(g, o, p, card))
+    })
+}
+
+/// The first graveyard-cast grant applying to `card` for caster `p`.
+fn grave_cast_grant_for(g: &Game, p: PlayerId, card: ObjId) -> Option<crate::effect::GraveCastGrant> {
+    if g.zone_of(card) != ZoneKind::Graveyard || g.objects.owner[card.idx()] != p {
+        return None;
+    }
+    for o in g.battlefield() {
+        if let Some(b) = g.behaviors.get(g.card(*o).behavior) {
+            if let Some(gr) = b.grave_cast_grant(g, *o, p, card) {
+                return Some(gr);
+            }
+        }
+    }
+    None
 }
 
 /// Ceiling on enumerated X values. High enough that any reachable board can
@@ -1221,6 +1347,10 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_priority(p.opponent());
         }
         Action::PlayLand(o) => {
+            let m = g.objects.turn_marks[o.idx()];
+            if m & rules::MARK_PLAYABLE_EXILE != 0 {
+                g.set_turn_marks(*o, m & !rules::MARK_PLAYABLE_EXILE);
+            }
             let owner = g.objects.owner[o.idx()];
             g.move_to_zone(*o, ZoneKey::new(ZoneKind::Battlefield, owner));
             if g.card(*o).enters_tapped {
@@ -1261,11 +1391,24 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // flashback cost instead of any of that.
             let registry = g.behaviors.clone();
             let from_graveyard = g.zone_of(*card) == ZoneKind::Graveyard;
-            let mut cost = if from_graveyard {
-                registry
-                    .get(g.card(*card).behavior)
-                    .and_then(|b| b.flashback_cost(g, *card))
-                    .expect("a graveyard cast without a flashback cost")
+            let fb = registry
+                .get(g.card(*card).behavior)
+                .and_then(|b| b.flashback_cost(g, *card));
+            // A graveyard cast without flashback rides a battlefield grant:
+            // pay its tax and remember any enters-with-finality rider.
+            if from_graveyard && fb.is_none() {
+                let grant = grave_cast_grant_for(g, p, *card)
+                    .expect("a graveyard cast with neither flashback nor a grant");
+                if grant.extra_life > 0 {
+                    g.lose_life(p, grant.extra_life);
+                }
+                if grant.finality {
+                    let m = g.objects.turn_marks[card.idx()];
+                    g.set_turn_marks(*card, m | rules::MARK_FINALITY_ON_ENTER);
+                }
+            }
+            let mut cost = if from_graveyard && fb.is_some() {
+                fb.expect("checked")
             } else {
                 registry
                     .get(g.card(*card).behavior)
@@ -1286,6 +1429,12 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 }
             }
 
+            {
+                let m = g.objects.turn_marks[card.idx()];
+                if m & rules::MARK_PLAYABLE_EXILE != 0 {
+                    g.set_turn_marks(*card, m & !rules::MARK_PLAYABLE_EXILE);
+                }
+            }
             g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);

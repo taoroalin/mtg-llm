@@ -1122,6 +1122,48 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ambrosia Whiteheart",
         make: || Box::new(Ambrosia),
     },
+    // "Flying / You may look at the top card of your library any time. / As
+    // long as The Lunar Whale attacked this turn, you may play the top card
+    // of your library. / Crew 1"
+    NamedBehavior {
+        name: "The Lunar Whale",
+        make: || Box::new(LunarWhale),
+    },
+    // "You may play lands and cast Bird spells from the top of your library.
+    // / If a land or Bird you control entering the battlefield causes a
+    // triggered ability of a permanent you control to trigger, that ability
+    // triggers an additional time."
+    NamedBehavior {
+        name: "Traveling Chocobo",
+        make: || Box::new(TravelingChocobo),
+    },
+    // "Choose one — • Exile the top two cards of your library. You may play
+    // those cards until your next end step. • One or two target creatures
+    // each get +2/+0 until end of turn."
+    NamedBehavior {
+        name: "Opera Love Song",
+        make: || Box::new(OperaLoveSong),
+    },
+    // "Target creature gets +3/+1 and gains haste until end of turn. Exile
+    // the top card of your library. You may play it until your next end
+    // step."
+    NamedBehavior {
+        name: "Haste Magic",
+        make: || Box::new(HasteMagic),
+    },
+    // "Lifelink / You may cast artifact spells from your graveyard by paying
+    // 3 life in addition ... that artifact enters with a finality counter."
+    NamedBehavior {
+        name: "Noctis, Prince of Lucis",
+        make: || Box::new(Noctis),
+    },
+    // "You may play an additional land ... / +1/+0 for each land you
+    // control. / At the beginning of your end step, return a land you
+    // control to its owner's hand."
+    NamedBehavior {
+        name: "Zell Dincht",
+        make: || Box::new(ZellDincht),
+    },
     // "Destroy target creature an opponent controls. Then draw a card for
     // each creature that died this turn."
     NamedBehavior {
@@ -3920,6 +3962,7 @@ impl CardBehavior for CloudMidgar {
         self_obj: ObjId,
         source: ObjId,
         _kind: TriggerKind,
+        _x: Option<u16>,
     ) -> u8 {
         // "If a triggered ability of Cloud or an Equipment attached to it
         // triggers, that ability triggers an additional time" — only while
@@ -4150,6 +4193,203 @@ impl CardBehavior for Beatrix {
             }
             _ => Resolution::Done,
         }
+    }
+}
+
+// ----------------------------------------------------- play from elsewhere
+
+/// The Lunar Whale: while it attacked this turn, the top of your library is
+/// an open hand. (Looking at the top is free information in this engine.)
+struct LunarWhale;
+
+impl CardBehavior for LunarWhale {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+    fn grants_play_from_top(&self, g: &Game, self_obj: ObjId, caster: PlayerId, _card: ObjId) -> bool {
+        g.controller(self_obj) == caster
+            && g.has_flag(self_obj, mtg_core::state::ObjFlags::ATTACKED_THIS_TURN)
+    }
+}
+
+/// Traveling Chocobo: lands and Bird spells off the top, and land/Bird
+/// arrivals echo their triggers.
+struct TravelingChocobo;
+
+impl CardBehavior for TravelingChocobo {
+    fn grants_play_from_top(&self, g: &Game, self_obj: ObjId, caster: PlayerId, card: ObjId) -> bool {
+        g.controller(self_obj) == caster
+            && (g.card(card).types.has(TypeSet::LAND) || has_subtype(g, card, "Bird"))
+    }
+    fn extra_trigger_copies(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        source: ObjId,
+        kind: TriggerKind,
+        x: Option<u16>,
+    ) -> u8 {
+        if !g.on_battlefield(self_obj) {
+            return 0;
+        }
+        let me = g.controller(self_obj);
+        // The entering permanent that caused the trigger: the source itself
+        // for its own ETB, the payload for watcher triggers.
+        let cause = match kind {
+            TriggerKind::EntersBattlefield => Some(source),
+            TriggerKind::YourLandEnters
+            | TriggerKind::OtherCreatureEnters
+            | TriggerKind::YourArtifactEnters => x.map(|v| ObjId(v)),
+            _ => None,
+        };
+        let Some(cause) = cause else { return 0 };
+        // "A land or Bird you control entering ... a triggered ability of a
+        // permanent you control."
+        let qualifying = g.objects.controller[cause.idx()] == me
+            && (g.card(cause).types.has(TypeSet::LAND) || has_subtype(g, cause, "Bird"));
+        let watcher_mine = g.objects.controller[source.idx()] == me;
+        (qualifying && watcher_mine) as u8
+    }
+}
+
+/// Opera Love Song: applause, or two exiled encores playable until your
+/// next end step.
+struct OperaLoveSong;
+
+impl CardBehavior for OperaLoveSong {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        if mode == 1 {
+            vec![
+                TargetRequirement::new(TargetKind::Creature),
+                TargetRequirement::new(TargetKind::Creature).optional(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["exile two, play later", "+2/+0 duet"]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if g.spell_mode(ctx.source) == 1 {
+            for t in &ctx.targets {
+                if let Some(o) = t.object() {
+                    if g.on_battlefield(o) {
+                        g.pump_until_eot(o, 2, 0);
+                    }
+                }
+            }
+            return;
+        }
+        let p = ctx.controller;
+        for _ in 0..2 {
+            let Some(&top) = g.library(p).last() else { break };
+            g.move_to_zone(top, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, p));
+            mtg_core::rules::mark_playable_from_exile(g, top, p);
+        }
+    }
+}
+
+/// Haste Magic: a pump with a bonus impulse draw.
+struct HasteMagic;
+
+impl CardBehavior for HasteMagic {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                g.pump_until_eot(o, 3, 1);
+                g.grant_keywords_until_eot(o, Keywords::HASTE);
+            }
+        }
+        let p = ctx.controller;
+        if let Some(&top) = g.library(p).last() {
+            g.move_to_zone(top, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, p));
+            mtg_core::rules::mark_playable_from_exile(g, top, p);
+        }
+    }
+}
+
+/// Noctis, Prince of Lucis: artifacts climb out of your graveyard for three
+/// life apiece, marked to leave for good next time.
+struct Noctis;
+
+impl CardBehavior for Noctis {
+    fn grave_cast_grant(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        caster: PlayerId,
+        card: ObjId,
+    ) -> Option<mtg_core::effect::GraveCastGrant> {
+        if g.controller(self_obj) == caster && g.card(card).types.has(TypeSet::ARTIFACT) {
+            Some(mtg_core::effect::GraveCastGrant { extra_life: 3, finality: true })
+        } else {
+            None
+        }
+    }
+}
+
+/// Zell Dincht: an extra land each turn, power with the land count, and the
+/// nightly refund.
+struct ZellDincht;
+
+impl CardBehavior for ZellDincht {
+    fn extra_land_drops(&self, _g: &Game, _self_obj: ObjId) -> u8 {
+        1
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if self_obj != other || !g.on_battlefield(self_obj) {
+            return (0, 0);
+        }
+        let lands = g
+            .permanents_of(g.controller(self_obj))
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .count() as i16;
+        (lands, 0)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EndStep || g.active != ctx.controller {
+            return Resolution::Done;
+        }
+        let any = g
+            .permanents_of(ctx.controller)
+            .any(|o| g.card(o).types.has(TypeSet::LAND));
+        if !any {
+            return Resolution::Done;
+        }
+        // "Return a land you control": mandatory, the controller picks which.
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        g.permanents_of(p)
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect()
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+            }
+        }
+        Resolution::Done
     }
 }
 
@@ -11182,6 +11422,121 @@ mod tests {
             .clone();
         apply_action(&mut g, &pick);
         assert_eq!(g.zone_of(in_grave), ZoneKind::Hand);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn play_from_elsewhere_batch() {
+        let set = fin();
+        let c = ConstraintSet::new();
+
+        // Haste Magic exiles the top card and leaves it playable.
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let toad_in_lib = {
+            let id = set.db.find_by_name("Gigantoad").unwrap();
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false)
+        };
+        let mine = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        let id = set.db.find_by_name("Haste Magic").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(mine)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.zone_of(toad_in_lib), ZoneKind::Exile);
+
+        // The exiled Gigantoad is castable — given mana.
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let cast_exiled = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == toad_in_lib))
+            .expect("playable from exile")
+            .clone();
+        apply_action(&mut g, &cast_exiled);
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.on_battlefield(toad_in_lib), "impulse-cast onto the battlefield");
+
+        // Lunar Whale: the top card opens up only after it attacked.
+        let mut g = game(&set);
+        let whale = put(&mut g, &set, "The Lunar Whale", PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let top = {
+            let id = set.db.find_by_name("Gigantoad").unwrap();
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false)
+        };
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_priority(PlayerId::P0);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == top)),
+            "no attack, no library casts"
+        );
+        g.add_flag(whale, mtg_core::state::ObjFlags::ATTACKED_THIS_TURN);
+        assert!(
+            legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == top)),
+            "after attacking, the top is castable"
+        );
+
+        // Noctis: an artifact climbs out of the graveyard for 3 life, and
+        // dies for good next time.
+        let mut g = game(&set);
+        put(&mut g, &set, "Noctis, Prince of Lucis", PlayerId::P0);
+        for _ in 0..7 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let giant_id = set.db.find_by_name("Iron Giant").unwrap();
+        let dead_giant =
+            g.create_object(giant_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let life = g.players[PlayerId::P0.idx()].life;
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == dead_giant))
+            .expect("Noctis grants the graveyard cast")
+            .clone();
+        apply_action(&mut g, &cast);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, life - 3, "the tax");
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.on_battlefield(dead_giant));
+        assert!(
+            g.keywords(dead_giant).has(Keywords::EXILES_WHEN_DYING),
+            "finality counter on arrival"
+        );
+        mtg_core::rules::destroy_permanent(&mut g, dead_giant);
+        assert_eq!(g.zone_of(dead_giant), ZoneKind::Exile, "gone for good");
+
+        // Zell: extra land drop, land-count power.
+        let mut g = game(&set);
+        let zell = put(&mut g, &set, "Zell Dincht", PlayerId::P0);
+        let m = set.db.find_by_name("Mountain").unwrap();
+        let l1 = g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let l2 = g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::PlayLand(l1));
+        assert!(
+            legal_actions(&g, &c).iter().any(|a| matches!(a, Action::PlayLand(o) if *o == l2)),
+            "a second land drop"
+        );
+        apply_action(&mut g, &Action::PlayLand(l2));
+        assert_eq!(mtg_core::rules::derived_pt(&g, zell), (2, 3), "0/3 plus two lands");
         g.assert_hash_consistent();
     }
 

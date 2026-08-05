@@ -88,7 +88,7 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 336 faces imported, 204 verified (58.6%).**
+**Final Fantasy (FIN) status: all 336 faces imported, 210 verified (60.3%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
 included. Data-only cards verify at import; 90+ cards carry hand-confirmed
@@ -140,9 +140,12 @@ same pipeline as hand casts, marked so they exile on the way out and so
 genuinely needs machinery that does not exist yet — and ward is no longer
 among it: targeting a warded opposing permanent queues a real trigger
 whose resolution makes the caster pay, in mana or life, or watch the
-spell die (CR 702.21). Still missing: characteristic-modified copies,
-play-from-library/exile, extra combat phases, granted triggered
-abilities, damage redirection, adventures, and meld. Coverage grows card by card, and only
+spell die (CR 702.21). Cards now play from
+elsewhere: continuous top-of-library and graveyard grants (with life
+taxes and finality riders), and impulse exiles playable until your next
+end step. Still missing: characteristic-modified copies,
+cast-during-resolution, extra combat phases, granted triggered abilities,
+damage redirection, coin flips, adventures, and meld. Coverage grows card by card, and only
 through the verified gate.
 
 ## Measured results
