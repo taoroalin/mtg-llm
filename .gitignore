@@ -19,3 +19,4 @@ engine/data/fin_scryfall.json
 # Rust build artifacts
 target/
 **/target/
+/mtg-llm-session.bundle

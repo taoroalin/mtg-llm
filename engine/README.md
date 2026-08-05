@@ -88,7 +88,7 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 334 faces imported, 118 verified (34.1%).**
+**Final Fantasy (FIN) status: all 334 faces imported, 127 verified (36.7%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
 included. Data-only cards verify at import; 90+ cards carry hand-confirmed
@@ -108,13 +108,15 @@ triggers carrying mana spent (with prowess implemented generically at the
 same hook), observed-event triggers (landfall, creature/artifact watch, life
 gain, deaths, combat damage to players), and Treasure on the mana-solver
 fast path. On top of those: mid-resolution player choices as first-class
-decision nodes (discard, scry/surveil, library search), and modal spells
-with the mode chosen at cast (CR 601.2b) including Tiered per-mode costs.
-The remaining 228 cards import unverified and `build_deck` refuses them —
-what is left genuinely needs machinery that does not exist yet: alternative
-and variable costs (X, kicker, cycling, affinity), copy effects,
-counters-as-keywords, vehicles, adventures, and meld. Coverage grows card by
-card, and only through the verified gate.
+decision nodes (discard, scry/surveil, library search), modal spells with
+the mode chosen at cast (CR 601.2b) including Tiered per-mode costs, X costs
+enumerated per affordable value (CR 107.3), kicker as modes with non-mana
+additional costs paid at cast, and cycling/landcycling as hand-activated
+abilities (CR 702.29). The remaining 219 cards import unverified and
+`build_deck` refuses them — what is left genuinely needs machinery that does
+not exist yet: copy effects, counters-as-keywords and stun counters,
+vehicles, adventures, and meld. Coverage grows card by card, and only
+through the verified gate.
 
 ## Measured results
 

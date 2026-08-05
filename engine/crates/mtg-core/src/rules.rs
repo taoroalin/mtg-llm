@@ -365,6 +365,10 @@ pub fn put_triggers_on_stack(g: &mut Game) -> bool {
 /// `kind - ACTIVATED_BASE`" rather than a [`TriggerKind`].
 pub const ACTIVATED_BASE: u8 = 100;
 
+/// `ability_kind` values at or above this encode "hand ability number
+/// `kind - HAND_ACTIVATED_BASE`" — cycling and friends (CR 702.29).
+pub const HAND_ACTIVATED_BASE: u8 = 200;
+
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
 fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
     ResolveCtx {
@@ -382,9 +386,11 @@ fn finish_resolution(g: &mut Game, obj: ObjId) {
     let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
         ZoneKind::Exile
     } else {
-        // A modal spell's mode stamp is stack-lifetime state; a card in the
-        // graveyard must not remember it or identical graveyards hash apart.
+        // A modal spell's mode stamp and an X spell's chosen X are
+        // stack-lifetime state; a card in the graveyard must not remember
+        // them or identical graveyards hash apart.
         g.set_ability_kind(obj, 0);
+        g.set_x_value(obj, 0);
         ZoneKind::Graveyard
     };
     g.move_to_zone(obj, ZoneKey::new(zone, owner));
@@ -442,7 +448,13 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, ability);
 
-    let r = if raw_kind >= ACTIVATED_BASE {
+    let r = if raw_kind >= HAND_ACTIVATED_BASE {
+        let index = (raw_kind - HAND_ACTIVATED_BASE) as usize;
+        match g.behaviors.clone().get(behavior) {
+            Some(b) => b.resolve_hand_activated_staged(g, index, source, &ctx),
+            None => crate::effect::Resolution::Done,
+        }
+    } else if raw_kind >= ACTIVATED_BASE {
         let index = (raw_kind - ACTIVATED_BASE) as usize;
         match g.behaviors.clone().get(behavior) {
             Some(b) => b.resolve_activated_staged(g, index, source, &ctx),
@@ -953,13 +965,16 @@ pub fn resolve_top(g: &mut Game) {
         source: top,
         controller,
         targets,
-        x: 0,
+        x: g.objects.x_value[top.idx()] as u32,
     };
 
     let registry = g.behaviors.clone();
     if is_permanent {
         let owner = g.objects.owner[top.idx()];
-        g.set_ability_kind(top, 0); // Mode stamps do not survive the stack.
+        // Mode and X stamps do not survive the stack. Cleared before entry so
+        // saga bookkeeping (which reuses x_value for lore) starts clean.
+        g.set_ability_kind(top, 0);
+        g.set_x_value(top, 0);
         g.move_to_zone(top, ZoneKey::new(ZoneKind::Battlefield, owner));
         g.set_controller(top, controller);
         if g.card(top).types.has(TypeSet::CREATURE) {

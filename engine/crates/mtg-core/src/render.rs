@@ -104,8 +104,17 @@ pub fn render_action(g: &Game, a: &Action) -> String {
     match a {
         Action::PassPriority => "pass".to_string(),
         Action::PlayLand(o) => format!("play {}", g.card(*o).name),
-        Action::CastSpell { card, targets, mode, .. } => {
+        Action::ActivateFromHand { card, .. } => {
+            format!("cycle {}", g.card(*card).name)
+        }
+        Action::CastSpell { card, targets, mode, x, cost_object, .. } => {
             let mut s = format!("cast {}", g.card(*card).name);
+            if g.behaviors.get(g.card(*card).behavior).map_or(false, |b| b.has_x_cost()) {
+                s.push_str(&format!(" with X={x}"));
+            }
+            if let Some(co) = cost_object {
+                s.push_str(&format!(", paying {}", g.card(*co).name));
+            }
             // Only modal cards render their mode; for everything else the
             // zero is meaningless and would just be noise.
             let is_modal = g

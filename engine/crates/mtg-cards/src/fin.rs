@@ -68,11 +68,20 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
 
         // The main set has no basic lands (FIN prints them in adjacent
         // products), but every deck needs them.
-        db.add(mtg_core::card::CardData::basic_land("Plains", Color::White));
-        db.add(mtg_core::card::CardData::basic_land("Island", Color::Blue));
-        db.add(mtg_core::card::CardData::basic_land("Swamp", Color::Black));
-        db.add(mtg_core::card::CardData::basic_land("Mountain", Color::Red));
-        db.add(mtg_core::card::CardData::basic_land("Forest", Color::Green));
+        // Each basic carries its land subtype: landcycling ("search for a
+        // Mountain card") searches by subtype, not by name (CR 205.3i).
+        for (name, color) in [
+            ("Plains", Color::White),
+            ("Island", Color::Blue),
+            ("Swamp", Color::Black),
+            ("Mountain", Color::Red),
+            ("Forest", Color::Green),
+        ] {
+            let subtype = db.intern_subtype(name);
+            let mut land = mtg_core::card::CardData::basic_land(name, color);
+            land.subtypes = vec![subtype];
+            db.add(land);
+        }
 
         // Token cards referenced by behaviors. Tokens live in the same card
         // table as everything else; `Effect::CreateToken` finds them by name.
@@ -910,7 +919,101 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Coliseum Behemoth",
         make: || Box::new(ColiseumBehemoth),
     },
+    // "Choco-Comet deals X damage to any target. / Create a 2/2 green Bird
+    // creature token with [the landfall pump]."
+    NamedBehavior {
+        name: "Choco-Comet",
+        make: || Box::new(ChocoComet),
+    },
+    // "Counter target spell unless its controller pays {X}. If that spell is
+    // countered this way, exile it instead."
+    NamedBehavior {
+        name: "Syncopate",
+        make: || Box::new(Syncopate),
+    },
+    // "Kicker—Sacrifice an artifact or creature. / Target creature gets -2/-2
+    // until end of turn. If this spell was kicked, -6/-6 instead."
+    NamedBehavior {
+        name: "Vayne's Treachery",
+        make: || Box::new(VaynesTreachery),
+    },
+    // "Kicker—Return a land you control to its owner's hand. / Target creature
+    // you control deals damage equal to its power to target creature an
+    // opponent controls; twice that much if kicked."
+    NamedBehavior {
+        name: "Chocobo Kick",
+        make: || Box::new(ChocoboKick),
+    },
+    // "Trample, haste / Mountaincycling {2}" (keywords are data).
+    NamedBehavior {
+        name: "Hill Gigas",
+        make: || WithCycling::land("{2}", "Mountain", None),
+    },
+    // "Trample / When this creature enters, you gain 3 life. /
+    // Forestcycling {2}"
+    NamedBehavior {
+        name: "Balamb T-Rexaur",
+        make: || {
+            WithCycling::land(
+                "{2}",
+                "Forest",
+                Some(Triggered::on(
+                    TriggerKind::EntersBattlefield,
+                    vec![Effect::GainLife { amount: 3, to: Scope::You }],
+                )),
+            )
+        },
+    },
+    // "Flying / When this creature enters, put a +1/+1 counter on target
+    // creature. / Plainscycling {2}"
+    NamedBehavior {
+        name: "Cloudbound Moogle",
+        make: || {
+            WithCycling::land(
+                "{2}",
+                "Plains",
+                Some(Box::new(Triggered {
+                    kind: TriggerKind::EntersBattlefield,
+                    effects: vec![Effect::PutPlusCounters { count: 1, what: Scope::Target(0) }],
+                    targets: vec![TargetRequirement::new(TargetKind::Creature)],
+                })),
+            )
+        },
+    },
+    // "Bad Breath — When this creature enters, each opponent discards a card,
+    // loses 2 life, and exiles the top three cards of their library. /
+    // Swampcycling {2}"
+    NamedBehavior {
+        name: "Malboro",
+        make: || WithCycling::land("{2}", "Swamp", Some(Box::new(Malboro))),
+    },
+    // "Destroy target artifact, enchantment, or creature with flying. /
+    // Cycling {2}"
+    NamedBehavior {
+        name: "Airship Crash",
+        make: || {
+            WithCycling::plain(
+                "{2}",
+                Some(Box::new(FilteredScript {
+                    script: SpellScript {
+                        targets: vec![TargetRequirement::new(TargetKind::Permanent)],
+                        effects: vec![Effect::Destroy { what: Scope::Target(0) }],
+                    },
+                    filters: vec![Some(airship_crash_target)],
+                })),
+            )
+        },
+    },
 ];
+
+/// "artifact, enchantment, or creature with flying" — Airship Crash.
+fn airship_crash_target(g: &Game, o: ObjId) -> bool {
+    let ty = g.card(o).types;
+    ty.has(TypeSet::ARTIFACT)
+        || ty.has(TypeSet::ENCHANTMENT)
+        || (ty.has(TypeSet::CREATURE)
+            && mtg_core::rules::derived_keywords(g, o).has(Keywords::FLYING))
+}
 
 /// Attach behaviors to their cards and mark them verified.
 ///
@@ -1584,6 +1687,406 @@ impl CardBehavior for RingOfTheLucii {
 
 fn has_subtype(g: &Game, o: ObjId, name: &str) -> bool {
     mtg_core::rules::has_subtype_derived(g, o, name)
+}
+
+// ------------------------------------------------- cycling and cost machinery
+
+/// Stage number for the landcycling library pick. Offset far above anything an
+/// inner behavior uses so wrapped behaviors' own stages never collide with it.
+const CYCLE_STAGE: u16 = 100;
+
+/// Wrap any behavior with cycling (CR 702.29): a hand ability that pays mana,
+/// discards the card, and either draws (`search: None`) or tutors a land of
+/// the given subtype to hand (landcycling). Everything else delegates to the
+/// wrapped behavior, so an ETB creature keeps its trigger.
+struct WithCycling {
+    inner: Option<Box<dyn CardBehavior>>,
+    cost: &'static str,
+    /// Land subtype to search for; `None` is plain cycling's draw.
+    search: Option<&'static str>,
+}
+
+impl WithCycling {
+    fn plain(cost: &'static str, inner: Option<Box<dyn CardBehavior>>) -> Box<Self> {
+        Box::new(WithCycling { inner, cost, search: None })
+    }
+    fn land(
+        cost: &'static str,
+        subtype: &'static str,
+        inner: Option<Box<dyn CardBehavior>>,
+    ) -> Box<Self> {
+        Box::new(WithCycling { inner, cost, search: Some(subtype) })
+    }
+    fn library_picks(&self, g: &Game, p: PlayerId) -> Vec<Pick> {
+        let Some(ty) = self.search else { return Vec::new() };
+        let mut picks: Vec<Pick> = g
+            .zone(mtg_core::ids::ZoneKind::Library, p)
+            .iter()
+            .copied()
+            .filter(|&o| has_subtype(g, o, ty))
+            .map(Pick::Object)
+            .collect();
+        // A search for a revealed card may fail to find (CR 701.23c).
+        picks.push(Pick::Decline);
+        picks
+    }
+}
+
+impl CardBehavior for WithCycling {
+    fn hand_abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new(self.cost)]
+    }
+    fn resolve_hand_activated_staged(
+        &self,
+        g: &mut Game,
+        _index: usize,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match self.search {
+            None => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+                Resolution::Done
+            }
+            Some(_) => {
+                if self.library_picks(g, ctx.controller).len() > 1 {
+                    Resolution::NeedsChoice { player: ctx.controller, stage: CYCLE_STAGE }
+                } else {
+                    // Nothing to find; the library is still shuffled.
+                    mtg_core::rules::shuffle_library(g, ctx.controller);
+                    Resolution::Done
+                }
+            }
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        if stage == CYCLE_STAGE {
+            self.library_picks(g, g.controller(source))
+        } else {
+            self.inner.as_ref().map_or(Vec::new(), |b| b.choice_options(g, source, stage))
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        if stage == CYCLE_STAGE {
+            if let Pick::Object(o) = pick {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+            }
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            Resolution::Done
+        } else {
+            self.inner
+                .as_ref()
+                .map_or(Resolution::Done, |b| b.resume(g, ctx, stage, pick))
+        }
+    }
+
+    // ---- pure delegation below: the card is otherwise its inner behavior.
+    fn targets(&self, g: &Game, source: ObjId) -> Vec<TargetRequirement> {
+        self.inner.as_ref().map_or(Vec::new(), |b| b.targets(g, source))
+    }
+    fn target_legal(&self, g: &Game, source: ObjId, idx: usize, t: Target) -> bool {
+        self.inner.as_ref().map_or(true, |b| b.target_legal(g, source, idx, t))
+    }
+    fn castable(&self, g: &Game, source: ObjId) -> bool {
+        self.inner.as_ref().map_or(true, |b| b.castable(g, source))
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        if let Some(b) = &self.inner {
+            b.resolve(g, ctx);
+        }
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        self.inner.as_ref().map_or(Resolution::Done, |b| b.resolve_staged(g, ctx))
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        self.inner.as_ref().map_or(false, |b| b.triggers_on(kind))
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        self.inner.as_ref().map_or(Vec::new(), |b| b.trigger_targets(g, kind, source))
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        self.inner
+            .as_ref()
+            .map_or(Resolution::Done, |b| b.resolve_trigger_staged(g, kind, source, ctx))
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.inner.as_ref().map_or((0, 0), |b| b.static_pt_bonus(g, self_obj, other))
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        self.inner
+            .as_ref()
+            .map_or(Keywords::EMPTY, |b| b.static_keyword_grant(g, self_obj, other))
+    }
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.as_ref().map_or(Vec::new(), |b| b.abilities(g, source))
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        self.inner
+            .as_ref()
+            .map_or(Resolution::Done, |b| b.resolve_activated_staged(g, index, source, ctx))
+    }
+}
+
+/// Choco-Comet: X damage to any target, plus the landfall Bird either way —
+/// unless the one target is gone, in which case the whole spell fizzles
+/// (CR 608.2b: all targets illegal, nothing resolves, no Bird).
+struct ChocoComet;
+
+impl CardBehavior for ChocoComet {
+    fn has_x_cost(&self) -> bool {
+        true
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::AnyTarget)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        match ctx.target(0) {
+            Target::Object(o) if !g.on_battlefield(o) => return,
+            Target::None => return,
+            _ => {}
+        }
+        apply_effect(g, ctx, &Effect::DealDamage { amount: ctx.x as i32, to: Scope::Target(0) });
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You });
+    }
+}
+
+/// Syncopate: counter unless its controller pays {X}; exile on counter.
+///
+/// The pay-or-decline is the target's controller's decision at resolution,
+/// surfaced through the choice machinery: Decline concedes the counter, and
+/// each distinct way of paying {X} (tapping which sources) is its own pick.
+struct Syncopate;
+
+impl Syncopate {
+    /// Deterministic payment enumeration for the payer, recomputed identically
+    /// in `choice_options` and `resume`.
+    fn payments(g: &Game, payer: PlayerId, x: u32) -> Vec<mtg_core::mana::Payment> {
+        let options = mtg_core::movegen::mana_options(g, payer);
+        let mut cost = mtg_core::mana::ManaCost::FREE;
+        cost.generic = x.min(u8::MAX as u32) as u8;
+        mtg_core::mana::ManaSolver::payments(&options, &cost, 4)
+    }
+    fn counter_with_exile(g: &mut Game, target: ObjId) {
+        if g.card(target).cant_be_countered {
+            return;
+        }
+        if g.zone_of(target) == mtg_core::ids::ZoneKind::Stack {
+            let owner = g.objects.owner[target.idx()];
+            g.set_ability_kind(target, 0);
+            g.set_x_value(target, 0);
+            g.move_to_zone(target, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner));
+        }
+    }
+}
+
+impl CardBehavior for Syncopate {
+    fn has_x_cost(&self) -> bool {
+        true
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::SpellOnStack)]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(spell) = ctx.target(0).object() else { return Resolution::Done };
+        if g.zone_of(spell) != mtg_core::ids::ZoneKind::Stack {
+            return Resolution::Done; // fizzled
+        }
+        if g.card(spell).cant_be_countered {
+            return Resolution::Done;
+        }
+        let payer = g.controller(spell);
+        if Self::payments(g, payer, ctx.x).is_empty() && ctx.x > 0 {
+            // Cannot pay: countered outright, no decision to offer.
+            Self::counter_with_exile(g, spell);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: payer, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        // `source` here is the Syncopate object itself (not an ability).
+        let ctx_x = g.objects.x_value[source.idx()] as u32;
+        let Some(spell) = g.stack_targets(source).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        let payer = g.controller(spell);
+        let n = Self::payments(g, payer, ctx_x).len().min(u8::MAX as usize);
+        let mut picks: Vec<Pick> = (0..n as u8).map(Pick::Index).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let Some(spell) = ctx.target(0).object() else { return Resolution::Done };
+        match pick {
+            Pick::Decline => Self::counter_with_exile(g, spell),
+            Pick::Index(i) => {
+                let payer = g.controller(spell);
+                let payments = Self::payments(g, payer, ctx.x);
+                if let Some(payment) = payments.get(i as usize) {
+                    let mut pool = g.players[payer.idx()].pool;
+                    mtg_core::movegen::pay_taps(g, payment, &mut pool);
+                    let mut cost = mtg_core::mana::ManaCost::FREE;
+                    cost.generic = ctx.x.min(u8::MAX as u32) as u8;
+                    let paid = pool.try_spend(&cost);
+                    debug_assert!(paid, "offered an unpayable Syncopate ransom");
+                    g.set_pool(payer, pool);
+                }
+                // Paid: the spell stays.
+            }
+            Pick::Object(_) => {}
+        }
+        Resolution::Done
+    }
+}
+
+/// Vayne's Treachery: kicker as two modes — the kicked mode's extra cost
+/// sacrifices an artifact or creature, chosen at cast (CR 601.2h).
+struct VaynesTreachery;
+
+impl CardBehavior for VaynesTreachery {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["unkicked", "kicked"]
+    }
+    fn extra_cost_candidates(&self, g: &Game, source: ObjId, mode: u8) -> Option<Vec<ObjId>> {
+        if mode == 0 {
+            return None;
+        }
+        let caster = g.objects.controller[source.idx()];
+        Some(g.permanents_of(caster).filter(|&o| is_creature_or_artifact(g, o)).collect())
+    }
+    fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
+        mtg_core::rules::move_to_graveyard(g, obj); // a sacrifice: dies triggers fire
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let n: i16 = if g.spell_mode(ctx.source) == 1 { -6 } else { -2 };
+        apply_effect(
+            g,
+            ctx,
+            &Effect::PumpUntilEndOfTurn { power: n, toughness: n, what: Scope::Target(0) },
+        );
+    }
+}
+
+/// Chocobo Kick: one-sided fight, doubled when kicked (the kicker bounces one
+/// of your lands).
+struct ChocoboKick;
+
+impl CardBehavior for ChocoboKick {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![
+            TargetRequirement::new(TargetKind::Creature).yours(),
+            TargetRequirement::new(TargetKind::Creature).opponent(),
+        ]
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["unkicked", "kicked"]
+    }
+    fn extra_cost_candidates(&self, g: &Game, source: ObjId, mode: u8) -> Option<Vec<ObjId>> {
+        if mode == 0 {
+            return None;
+        }
+        let caster = g.objects.controller[source.idx()];
+        Some(
+            g.permanents_of(caster)
+                .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+                .collect(),
+        )
+    }
+    fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
+        let owner = g.objects.owner[obj.idx()];
+        g.move_to_zone(obj, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Hand, owner));
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let (Some(mine), Some(theirs)) = (ctx.target(0).object(), ctx.target(1).object()) else {
+            return;
+        };
+        if !g.on_battlefield(mine) || !g.on_battlefield(theirs) {
+            return; // the damage needs both the source creature and the victim
+        }
+        let (power, _) = mtg_core::rules::derived_pt(g, mine);
+        if power <= 0 {
+            return;
+        }
+        let amount = if g.spell_mode(ctx.source) == 1 { power * 2 } else { power };
+        // Damage dealt *by the creature*: its deathtouch and lifelink apply
+        // (CR 702.2, 702.15), not the spell's.
+        g.add_damage(theirs, amount as u16);
+        let k = mtg_core::rules::derived_keywords(g, mine);
+        if k.has(Keywords::DEATHTOUCH) {
+            g.add_flag(theirs, mtg_core::state::ObjFlags::DEALT_DEATHTOUCH);
+        }
+        if k.has(Keywords::LIFELINK) {
+            mtg_core::rules::gain_life(g, ctx.controller, amount as i32);
+        }
+    }
+}
+
+/// Malboro's Bad Breath: each opponent discards (their pick), loses 2 life,
+/// and exiles the top three cards of their library.
+struct Malboro;
+
+impl Malboro {
+    fn aftermath(g: &mut Game, victim: PlayerId) {
+        g.lose_life(victim, 2);
+        for _ in 0..3 {
+            let Some(&top) = g.library(victim).last() else { break };
+            g.move_to_zone(top, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, victim));
+        }
+    }
+}
+
+impl CardBehavior for Malboro {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield {
+            return Resolution::Done;
+        }
+        let opp = ctx.controller.opponent();
+        if g.hand(opp).is_empty() {
+            Self::aftermath(g, opp);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: opp, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source).opponent())
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Self::aftermath(g, ctx.controller.opponent());
+        Resolution::Done
+    }
 }
 
 // ------------------------------------------------------------- modal spells
@@ -4838,6 +5341,296 @@ mod tests {
         apply_action(&mut g, &decline);
         resolve_stack(&mut g);
         assert_eq!(g.hand(PlayerId::P0).len(), 1, "chose to draw instead");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn choco_comet_x_scales_with_available_mana() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..4 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1); // 4/4
+        let id = set.db.find_by_name("Choco-Comet").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        let with_x = |v: u8| {
+            actions.iter().any(|a| matches!(a, Action::CastSpell { card, x, .. }
+                if *card == spell && *x == v))
+        };
+        assert!(with_x(0) && with_x(1) && with_x(2), "X up to two is affordable on four mountains");
+        assert!(!with_x(3), "{{X}}{{R}}{{R}} with X=3 needs five mana");
+
+        let cast = actions
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, x: 2, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(toad)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.damage[toad.idx()], 2, "X=2 damage");
+        let birds = g
+            .permanents_of(PlayerId::P0)
+            .filter(|o| set.db.get(g.objects.card[o.idx()]).name == "Bird")
+            .count();
+        assert_eq!(birds, 1, "the Bird comes with the comet");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn syncopate_ransom_is_the_victims_choice() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        // The victim spell: P1's Gigantoad on the stack, with one untapped
+        // mountain to pay the ransom with.
+        let ransom_land = put(&mut g, &set, "Mountain", PlayerId::P1);
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let victim =
+            g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Stack, PlayerId::P1), false);
+        let id = set.db.find_by_name("Syncopate").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, x: 1, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .expect("Syncopate for X=1 at the stacked spell")
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        // Suspended: the ransom is P1's decision.
+        let pending = mtg_core::rules::pending_choice(&g).expect("pay-or-lose is a real choice");
+        assert_eq!(pending.1, PlayerId::P1);
+        let actions = legal_actions(&g, &c);
+        let pay = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("paying is offered while the mountain is untapped")
+            .clone();
+        let decline = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Decline, .. }))
+            .unwrap()
+            .clone();
+
+        // Branch one: pay. The spell survives and the mountain is tapped.
+        apply_action(&mut g, &pay);
+        assert_eq!(g.zone_of(victim), ZoneKind::Stack, "paid: not countered");
+        assert!(g.has_flag(ransom_land, mtg_core::state::ObjFlags::TAPPED));
+        mtg_core::movegen::undo_action(&mut g);
+
+        // Branch two: decline. Countered and exiled, not graveyarded.
+        apply_action(&mut g, &decline);
+        assert_eq!(g.zone_of(victim), ZoneKind::Exile, "exiled instead of graveyard");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cycling_draws_and_landcycling_tutors() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        // Library: a Mountain to find, plus noise.
+        let mountain_id = set.db.find_by_name("Mountain").unwrap();
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        let lib_mountain = g.create_object(
+            mountain_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Library, PlayerId::P0),
+            false,
+        );
+        g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let crash_id = set.db.find_by_name("Airship Crash").unwrap();
+        let crash =
+            g.create_object(crash_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let gigas_id = set.db.find_by_name("Hill Gigas").unwrap();
+        let gigas =
+            g.create_object(gigas_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cycle = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateFromHand { card, .. } if *card == crash))
+            .expect("cycling Airship Crash is offered")
+            .clone();
+        apply_action(&mut g, &cycle);
+        assert_eq!(g.zone_of(crash), ZoneKind::Graveyard, "discarded as a cost");
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "cycled into a draw (Gigas + drawn card)");
+
+        // Landcycling: costs are spent, so refill mana first.
+        let mut g2 = game(&set);
+        for _ in 0..2 {
+            put(&mut g2, &set, "Mountain", PlayerId::P0);
+        }
+        let lib_mountain2 = g2.create_object(
+            mountain_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Library, PlayerId::P0),
+            false,
+        );
+        g2.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let gigas2 =
+            g2.create_object(gigas_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g2.set_step(mtg_core::ids::Step::PreCombatMain);
+        g2.set_priority(PlayerId::P0);
+        let cycle = legal_actions(&g2, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateFromHand { card, .. } if *card == gigas2))
+            .expect("mountaincycling offered")
+            .clone();
+        apply_action(&mut g2, &cycle);
+        mtg_core::rules::resolve_top(&mut g2);
+        let pick = legal_actions(&g2, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == lib_mountain2))
+            .expect("the library Mountain is findable")
+            .clone();
+        apply_action(&mut g2, &pick);
+        assert_eq!(g2.zone_of(lib_mountain2), ZoneKind::Hand, "tutored to hand");
+        assert_eq!(g2.library(PlayerId::P0).len(), 1, "the Forest stays in the library");
+        g2.assert_hash_consistent();
+        let _ = (lib_mountain, gigas);
+    }
+
+    #[test]
+    fn vaynes_treachery_kick_sacrifices_and_deepens() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let fodder = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let id = set.db.find_by_name("Vayne's Treachery").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let kicked = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, cost_object: Some(co), targets, .. }
+                if *card == spell && *co == fodder && targets.as_slice() == [Target::Object(victim)]))
+            .expect("kicked cast names the sacrifice")
+            .clone();
+        apply_action(&mut g, &kicked);
+        assert_eq!(g.zone_of(fodder), ZoneKind::Graveyard, "kicker cost paid at cast");
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.zone_of(victim), ZoneKind::Graveyard, "-6/-6 kills the 6/6");
+
+        // Without fodder, the kicked mode simply does not exist.
+        let mut g = game(&set);
+        for _ in 0..2 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, mode: 1, .. } if *card == spell)),
+            "no artifact or creature to sacrifice: unkickable"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn chocobo_kick_doubles_when_kicked() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let mine = put(&mut g, &set, "Gigantoad", PlayerId::P1.opponent()); // P0's 4/4
+        let theirs = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let id = set.db.find_by_name("Chocobo Kick").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let kicked = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 1, cost_object: Some(_), targets, .. }
+                if *card == spell
+                    && targets.as_slice() == [Target::Object(mine), Target::Object(theirs)]))
+            .expect("kicked fight offered")
+            .clone();
+        let Action::CastSpell { cost_object: Some(bounced), .. } = kicked.clone() else {
+            unreachable!()
+        };
+        apply_action(&mut g, &kicked);
+        assert_eq!(g.zone_of(bounced), ZoneKind::Hand, "the kicked land is back in hand");
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(
+            g.zone_of(theirs),
+            ZoneKind::Graveyard,
+            "doubled power (8) kills the 6/6"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn malboro_bad_breath_discard_drain_and_exile() {
+        let set = fin();
+        let mut g = game(&set);
+        // P1: two cards in hand, four in library.
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let held =
+            g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        let swamp_id = set.db.find_by_name("Swamp").unwrap();
+        g.create_object(swamp_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+        for _ in 0..4 {
+            g.create_object(swamp_id, PlayerId::P1, ZoneKey::new(ZoneKind::Library, PlayerId::P1), false);
+        }
+        let malboro = put(&mut g, &set, "Malboro", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, malboro);
+        settle(&mut g);
+
+        // The discard is P1's pick.
+        let c = ConstraintSet::new();
+        let life = g.players[PlayerId::P1.idx()].life;
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == held))
+            .expect("the opponent chooses their discard")
+            .clone();
+        apply_action(&mut g, &pick);
+        assert_eq!(g.zone_of(held), ZoneKind::Graveyard, "discarded");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, life - 2, "lost 2");
+        assert_eq!(g.library(PlayerId::P1).len(), 1, "top three exiled");
+        // Exile is shared and also parks spent ability objects; count cards.
+        let exiled_cards = g
+            .zone(ZoneKind::Exile, PlayerId::P1)
+            .iter()
+            .filter(|&&o| !g.has_flag(o, mtg_core::state::ObjFlags::IS_ABILITY))
+            .count();
+        assert_eq!(exiled_cards, 3);
         g.assert_hash_consistent();
     }
 }

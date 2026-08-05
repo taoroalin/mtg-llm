@@ -457,6 +457,8 @@ fn leftover_mana_floats_in_the_pool() {
             },
             targets: vec![],
             mode: 0,
+            x: 0,
+            cost_object: None,
         },
     );
     g.commit_frame();

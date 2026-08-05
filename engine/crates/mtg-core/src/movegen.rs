@@ -34,6 +34,19 @@ pub enum Action {
         targets: Vec<Target>,
         /// Chosen mode for a modal spell (CR 601.2b); zero for non-modal cards.
         mode: u8,
+        /// Chosen value of X (CR 107.3); zero for spells without `{X}`.
+        x: u8,
+        /// Object consumed by a non-mana additional cost chosen at cast time
+        /// (kicker's sacrifice/bounce); the behavior's `pay_extra_cost` spends
+        /// it.
+        cost_object: Option<ObjId>,
+    },
+    /// Activate an ability of a card in hand — cycling (CR 702.29). The card
+    /// is discarded as part of the cost.
+    ActivateFromHand {
+        card: ObjId,
+        index: u8,
+        payment: Payment,
     },
     /// Tap a permanent for mana. Only generated when mana could not simply be
     /// folded into a cast (the search never taps lands "just because").
@@ -480,10 +493,61 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                 if !ManaSolver::can_pay(&options, &cost, &pool) {
                     continue;
                 }
+                // Kicker and friends: a non-mana additional cost consumes one
+                // of the candidate objects, one action per candidate class.
+                let cost_choices: Vec<Option<ObjId>> = match b.extra_cost_candidates(g, o, mode) {
+                    None => vec![None],
+                    Some(cands) => {
+                        if cands.is_empty() {
+                            continue; // cost cannot be paid: mode unavailable
+                        }
+                        group_by_class(g, &cands)
+                            .into_iter()
+                            .map(|(_, members)| Some(members[0]))
+                            .collect()
+                    }
+                };
                 let reqs = b.mode_targets(g, o, mode);
                 let combos = target_combinations(g, &reqs, p, c.max_target_combos, Some((b, o)));
                 if combos.is_empty() {
                     continue; // A mode without a legal required target cannot be chosen.
+                }
+                for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
+                    for cost_object in &cost_choices {
+                        for targets in &combos {
+                            out.push(Action::CastSpell {
+                                card: o,
+                                payment: payment.clone(),
+                                targets: targets.clone(),
+                                mode,
+                                x: 0,
+                                cost_object: *cost_object,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // X spells: one cast action per affordable X (CR 601.2b). The break is
+        // sound because cost is monotone in X.
+        if behavior.map_or(false, |b| b.has_x_cost()) {
+            let b = behavior.unwrap();
+            if !c.allows_cast(g, o) {
+                c.note_pruned(1);
+                continue;
+            }
+            let reqs = b.targets(g, o);
+            let combos = target_combinations(g, &reqs, p, c.max_target_combos, Some((b, o)));
+            if combos.is_empty() {
+                continue;
+            }
+            for x in 0..=MAX_X {
+                let mut cost = card.mana_cost;
+                cost.generic = cost.generic.saturating_add(x);
+                if !ManaSolver::can_pay(&options, &cost, &pool) {
+                    break;
                 }
                 for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
                     for targets in &combos {
@@ -491,7 +555,9 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                             card: o,
                             payment: payment.clone(),
                             targets: targets.clone(),
-                            mode,
+                            mode: 0,
+                            x,
+                            cost_object: None,
                         });
                     }
                 }
@@ -525,19 +591,30 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                     payment: payment.clone(),
                     targets: targets.clone(),
                     mode: 0,
+                    x: 0,
+                    cost_object: None,
                 });
             }
         }
     }
+
+    gen_hand_activated(g, c, p, &options, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
 
     out
 }
 
+/// Ceiling on enumerated X values. High enough that any reachable board can
+/// express its full mana into X; a bound at all so a degenerate state cannot
+/// make move generation itself unbounded.
+const MAX_X: u8 = 12;
+
 /// Tap payment sources, add their mana to the pool, and consume any
 /// sacrifice-on-tap sources (Treasure). Shared by casting and activation.
-fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPool) {
+/// Public because effects that let a player pay mana mid-resolution
+/// (Syncopate's "unless its controller pays {X}") execute the same payments.
+pub fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPool) {
     for (src, color) in &payment.taps {
         g.add_flag(*src, ObjFlags::TAPPED);
         let cd = g.card(*src);
@@ -548,6 +625,36 @@ fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPool) {
         }
         if cd.sacrifice_on_tap {
             rules::move_to_graveyard(g, *src);
+        }
+    }
+}
+
+/// Generate activations of hand abilities — cycling (CR 702.29). Instant
+/// speed: any time the player has priority.
+fn gen_hand_activated(
+    g: &Game,
+    c: &ConstraintSet,
+    p: PlayerId,
+    options: &[ManaOption],
+    pool: &crate::mana::ManaPool,
+    out: &mut Vec<Action>,
+) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let hand: Vec<ObjId> = g.hand(p).to_vec();
+    for (_, group) in group_by_class(g, &hand) {
+        let o = group[0];
+        let Some(b) = g.behaviors.get(g.card(o).behavior) else {
+            continue;
+        };
+        for (index, spec) in b.hand_abilities(g, o).into_iter().enumerate() {
+            if !ManaSolver::can_pay(options, &spec.mana, pool) {
+                continue;
+            }
+            for payment in ManaSolver::payments(options, &spec.mana, c.max_payments) {
+                out.push(Action::ActivateFromHand { card: o, index: index as u8, payment });
+            }
         }
     }
 }
@@ -937,6 +1044,8 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             payment,
             targets,
             mode,
+            x,
+            cost_object,
         } => {
             // Mana abilities resolve first, putting mana into the pool; the
             // cost is then paid from the pool (CR 601.2g-h). Routing through the
@@ -944,23 +1053,33 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // makes leftover mana float for the rest of the step.
             let mut pool = g.players[p.idx()].pool;
             pay_taps(g, payment, &mut pool);
-            // A modal spell pays its mode's total cost, not the printed one.
-            let cost = g
-                .behaviors
-                .clone()
+            // A modal spell pays its mode's total cost, not the printed one;
+            // an X spell adds the chosen X as generic mana (CR 107.3).
+            let registry = g.behaviors.clone();
+            let mut cost = registry
                 .get(g.card(*card).behavior)
                 .and_then(|b| b.mode_cost(g, *card, *mode))
                 .unwrap_or(g.card(*card).mana_cost);
+            cost.generic = cost.generic.saturating_add(*x);
             let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable payment");
             g.set_pool(p, pool);
 
+            // Non-mana additional cost (kicker's sacrifice/bounce): paid while
+            // casting (CR 601.2h), before anyone can respond.
+            if let Some(co) = cost_object {
+                if let Some(b) = registry.get(g.card(*card).behavior) {
+                    b.pay_extra_cost(g, *card, *mode, *co);
+                }
+            }
+
             g.move_to_zone(*card, ZoneKey::new(ZoneKind::Stack, p));
             g.set_controller(*card, p);
             g.set_stack_targets(*card, targets);
-            // The chosen mode lives on the stack object; resolution reads it
-            // back with `Game::spell_mode` and finishing clears it.
+            // The chosen mode and X live on the stack object; resolution reads
+            // them back and finishing clears them.
             g.set_ability_kind(*card, *mode);
+            g.set_x_value(*card, *x as u16);
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }
@@ -1023,6 +1142,34 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_ability_kind(ability, rules::ACTIVATED_BASE + *index);
             g.set_ability_source(ability, *source);
             g.set_stack_targets(ability, targets);
+            g.set_passes(0);
+            g.set_priority(p);
+        }
+        Action::ActivateFromHand { card, index, payment } => {
+            let spec = g
+                .behaviors
+                .clone()
+                .get(g.card(*card).behavior)
+                .map(|b| b.hand_abilities(g, *card))
+                .and_then(|specs| specs.get(*index as usize).cloned())
+                .expect("activated a hand ability the card does not have");
+
+            let mut pool = g.players[p.idx()].pool;
+            pay_taps(g, payment, &mut pool);
+            let paid = pool.try_spend(&spec.mana);
+            debug_assert!(paid, "move generator produced an unpayable cycling");
+            g.set_pool(p, pool);
+
+            // Discarding the card is part of the cost (CR 702.29b), so it is
+            // in the graveyard before the ability is even on the stack.
+            let owner = g.objects.owner[card.idx()];
+            g.move_to_zone(*card, ZoneKey::new(ZoneKind::Graveyard, owner));
+
+            let cid = g.objects.card[card.idx()];
+            let ability = g.create_object(cid, p, ZoneKey::new(ZoneKind::Stack, p), true);
+            g.add_flag(ability, ObjFlags::IS_ABILITY);
+            g.set_ability_kind(ability, rules::HAND_ACTIVATED_BASE + *index);
+            g.set_ability_source(ability, *card);
             g.set_passes(0);
             g.set_priority(p);
         }

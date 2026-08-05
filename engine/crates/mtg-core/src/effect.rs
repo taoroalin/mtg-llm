@@ -461,10 +461,11 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                 }
                 if g.zone_of(o) == ZoneKind::Stack {
                     let owner = g.objects.owner[o.idx()];
-                    // A countered modal spell's mode stamp must not follow it
+                    // A countered spell's mode and X stamps must not follow it
                     // to the graveyard, or two otherwise-identical states
                     // would hash apart on how a dead spell was once cast.
                     g.set_ability_kind(o, 0);
+                    g.set_x_value(o, 0);
                     g.move_to_zone(o, crate::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
                 }
             }
@@ -618,6 +619,51 @@ pub trait CardBehavior: Send + Sync {
     /// Empty means modes render by number.
     fn mode_labels(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Whether the printed cost contains `{X}` (CR 107.3). Move generation
+    /// enumerates each affordable value as its own cast action; the choice is
+    /// stamped in the `x_value` column and read back as `ResolveCtx::x`.
+    fn has_x_cost(&self) -> bool {
+        false
+    }
+
+    /// Non-mana additional cost for casting in `mode` — the kicker family.
+    /// `None`: no such cost. `Some(candidates)`: the cast must consume one of
+    /// them (empty = this mode cannot be cast at all). Kicker itself is two
+    /// modes: unkicked with `None`, kicked with the candidates.
+    fn extra_cost_candidates(&self, _g: &Game, _source: ObjId, _mode: u8) -> Option<Vec<ObjId>> {
+        None
+    }
+
+    /// Pay the chosen extra cost. Runs inside the cast action, before the
+    /// spell reaches the stack — costs are paid while casting (CR 601.2h),
+    /// so a countered kicked spell stays paid.
+    fn pay_extra_cost(&self, _g: &mut Game, _source: ObjId, _mode: u8, _obj: ObjId) {}
+
+    /// Activated abilities usable from the hand — cycling and its land
+    /// variants (CR 702.29). Discarding the card is an implicit part of every
+    /// such cost and is paid by the activation action itself.
+    fn hand_abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        Vec::new()
+    }
+
+    /// Resolve hand ability `index`; may suspend. The default replays the
+    /// spec's effect list, which covers plain cycling's "draw a card".
+    fn resolve_hand_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let specs = self.hand_abilities(g, source);
+        if let Some(spec) = specs.get(index) {
+            for e in &spec.effects {
+                apply_effect(g, ctx, e);
+            }
+        }
+        Resolution::Done
     }
 
     /// Resolve the spell or ability. The default runs `script()` if present.
