@@ -101,10 +101,16 @@ pub enum TriggerKind {
     /// One or more cards left the watcher's controller's graveyard —
     /// fired once per event via `rules::on_left_graveyard` (Fang).
     LeftGraveyard = 24,
+    /// End of combat on the watcher's controller's turn (CR 511) —
+    /// Sidequest: Play Blitzball's transform check.
+    EndCombat = 25,
+    /// Beginning of the watcher's controller's precombat main phase
+    /// ("your first main phase" — Sidequest: Raise a Chocobo).
+    FirstMain = 26,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 24] = [
+    pub const ALL: [TriggerKind; 26] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -129,6 +135,8 @@ impl TriggerKind {
         TriggerKind::YouCastCreature,
         TriggerKind::ThirdDraw,
         TriggerKind::LeftGraveyard,
+        TriggerKind::EndCombat,
+        TriggerKind::FirstMain,
     ];
 
     #[inline(always)]
@@ -158,6 +166,8 @@ impl TriggerKind {
             22 => Some(TriggerKind::YouCastCreature),
             23 => Some(TriggerKind::ThirdDraw),
             24 => Some(TriggerKind::LeftGraveyard),
+            25 => Some(TriggerKind::EndCombat),
+            26 => Some(TriggerKind::FirstMain),
             _ => None,
         }
     }
@@ -188,6 +198,8 @@ impl TriggerKind {
             TriggerKind::YouCastCreature => "cast a creature spell",
             TriggerKind::ThirdDraw => "drew a third card",
             TriggerKind::LeftGraveyard => "cards left the graveyard",
+            TriggerKind::EndCombat => "at end of combat",
+            TriggerKind::FirstMain => "at the first main phase",
         }
     }
 }

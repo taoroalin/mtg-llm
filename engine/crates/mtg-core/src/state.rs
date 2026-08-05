@@ -156,6 +156,8 @@ pub enum PlayerField {
     LegendaryDamagedThisTurn,
     DamageDoubled,
     CardsDrawnThisTurn,
+    CombatDamageTakenThisTurn,
+    CreaturesLostThisTurn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -278,6 +280,12 @@ pub struct PlayerState {
     /// Cards drawn this turn ("whenever you draw your third card each
     /// turn" watchers). Reset at each turn's start.
     pub cards_drawn_this_turn: u8,
+    /// Combat damage this player was dealt this turn ("if a player was
+    /// dealt 6 or more combat damage" — Sidequest: Play Blitzball).
+    pub combat_damage_taken_this_turn: u8,
+    /// Creatures that died under this player's control this turn
+    /// ("if a creature died under an opponent's control" — Hunt the Mark).
+    pub creatures_lost_this_turn: u8,
 }
 
 impl Default for PlayerState {
@@ -295,6 +303,8 @@ impl Default for PlayerState {
             legendary_damaged_this_turn: false,
             damage_doubled: false,
             cards_drawn_this_turn: 0,
+            combat_damage_taken_this_turn: 0,
+            creatures_lost_this_turn: 0,
         }
     }
 }
@@ -633,6 +643,10 @@ impl Game {
                     }
                     PlayerField::DamageDoubled => p.damage_doubled = old != 0,
                     PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn = old as u8,
+                    PlayerField::CombatDamageTakenThisTurn => {
+                        p.combat_damage_taken_this_turn = old as u8
+                    }
+                    PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn = old as u8,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -855,6 +869,8 @@ impl Game {
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn as i32,
             PlayerField::DamageDoubled => p.damage_doubled as i32,
             PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn as i32,
+            PlayerField::CombatDamageTakenThisTurn => p.combat_damage_taken_this_turn as i32,
+            PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn as i32,
         };
         if old == new {
             return;
@@ -873,6 +889,10 @@ impl Game {
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn = new != 0,
             PlayerField::DamageDoubled => p.damage_doubled = new != 0,
             PlayerField::CardsDrawnThisTurn => p.cards_drawn_this_turn = new as u8,
+            PlayerField::CombatDamageTakenThisTurn => {
+                p.combat_damage_taken_this_turn = new as u8
+            }
+            PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn = new as u8,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -922,6 +942,14 @@ impl Game {
     #[inline]
     pub fn set_cards_drawn_this_turn(&mut self, p: PlayerId, v: u8) {
         self.set_player(p, PlayerField::CardsDrawnThisTurn, v as i32);
+    }
+    #[inline]
+    pub fn set_combat_damage_taken_this_turn(&mut self, p: PlayerId, v: u8) {
+        self.set_player(p, PlayerField::CombatDamageTakenThisTurn, v as i32);
+    }
+    #[inline]
+    pub fn set_creatures_lost_this_turn(&mut self, p: PlayerId, v: u8) {
+        self.set_player(p, PlayerField::CreaturesLostThisTurn, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1550,6 +1578,16 @@ impl Game {
                 p,
                 PlayerField::CardsDrawnThisTurn,
                 ps.cards_drawn_this_turn as i32,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::CombatDamageTakenThisTurn,
+                ps.combat_damage_taken_this_turn as i32,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::CreaturesLostThisTurn,
+                ps.creatures_lost_this_turn as i32,
             ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }

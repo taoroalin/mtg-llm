@@ -2253,6 +2253,63 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Fang, Fearless l'Cie",
         make: || Box::new(FangFearlessLCie),
     },
+    // "At the beginning of combat on your turn, target creature you control
+    // gets +2/+0 until end of turn. / At the end of combat on your turn, if
+    // a player was dealt 6 or more combat damage this turn, transform this
+    // enchantment, then attach it to a creature you control."
+    NamedBehavior {
+        name: "Sidequest: Play Blitzball",
+        make: || Box::new(SidequestPlayBlitzball),
+    },
+    // "Double Overdrive — Equipped creature gets +2/+0 and has double
+    // strike. / Equip {3}"
+    NamedBehavior {
+        name: "World Champion, Celestial Weapon",
+        make: || Box::new(WorldChampionCelestialWeapon),
+    },
+    // "When this enchantment enters, create a 2/2 green Bird creature token
+    // ... / At the beginning of your first main phase, if you control four
+    // or more Birds, transform this enchantment."
+    NamedBehavior {
+        name: "Sidequest: Raise a Chocobo",
+        make: || Box::new(SidequestRaiseAChocobo),
+    },
+    // "When this permanent transforms into Black Chocobo, search your
+    // library for a land card, put it onto the battlefield tapped, then
+    // shuffle. / Landfall — Whenever a land you control enters, Birds you
+    // control get +1/+0 until end of turn."
+    NamedBehavior {
+        name: "Black Chocobo",
+        make: || Box::new(BlackChocobo),
+    },
+    // "At the beginning of your upkeep, look at the top card of your
+    // library. If it's an artifact or creature card, you may reveal it and
+    // put it into your hand. If you put a card into your hand this way,
+    // create a Food token and transform this enchantment."
+    NamedBehavior {
+        name: "Sidequest: Catch a Fish",
+        make: || Box::new(SidequestCatchAFish),
+    },
+    // "{T}: Add {W}. / {3}, {T}, Sacrifice an artifact: Put a +1/+1 counter
+    // on each creature you control. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Cooking Campsite",
+        make: || Box::new(CookingCampsite),
+    },
+    // "When this enchantment enters, destroy up to one target creature. /
+    // At the beginning of your end step, if a creature died under an
+    // opponent's control this turn, create a Treasure token. Then if you
+    // control three or more Treasures, transform this enchantment."
+    NamedBehavior {
+        name: "Sidequest: Hunt the Mark",
+        make: || Box::new(SidequestHuntTheMark),
+    },
+    // "{1}{B}, Sacrifice another creature or artifact: Yiazmat gains
+    // indestructible until end of turn. Tap it."
+    NamedBehavior {
+        name: "Yiazmat, Ultimate Mark",
+        make: || Box::new(YiazmatUltimateMark),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -13177,6 +13234,377 @@ impl CardBehavior for FangFearlessLCie {
     }
 }
 
+// ----------------------------------------------------- sidequest transforms
+
+/// Sidequest: Play Blitzball — combat pump every turn, and a championship
+/// (6+ combat damage to one player) turns it into the World Champion.
+struct SidequestPlayBlitzball;
+
+impl CardBehavior for SidequestPlayBlitzball {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::BeginCombat | TriggerKind::EndCombat)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // The EndCombat check has an intervening "if" (CR 603.4).
+        kind != TriggerKind::EndCombat
+            || {
+                let _ = g.controller(source);
+                [PlayerId::P0, PlayerId::P1]
+                    .iter()
+                    .any(|&p| g.players[p.idx()].combat_damage_taken_this_turn >= 6)
+            }
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::BeginCombat => {
+                if let Some(t) = ctx.target(0).object() {
+                    if g.on_battlefield(t) {
+                        g.pump_until_eot(t, 2, 0);
+                    }
+                }
+                Resolution::Done
+            }
+            TriggerKind::EndCombat => {
+                let champion = [PlayerId::P0, PlayerId::P1]
+                    .iter()
+                    .any(|&p| g.players[p.idx()].combat_damage_taken_this_turn >= 6);
+                if !champion || !g.on_battlefield(source) {
+                    return Resolution::Done;
+                }
+                if g.creatures_of(ctx.controller).next().is_none() {
+                    // Transform still happens; the attach finds nobody.
+                    mtg_core::rules::transform(g, source);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        g.creatures_of(g.controller(source)).map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let source = g.objects.ability_source[ctx.source.idx()];
+        if !g.on_battlefield(source) {
+            return Resolution::Done;
+        }
+        mtg_core::rules::transform(g, source);
+        if let Pick::Object(t) = pick {
+            if g.on_battlefield(t) && g.is_creature(t) {
+                g.set_attached_to(source, t);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// World Champion, Celestial Weapon: the transformed prize — +2/+0,
+/// double strike, Equip {3}.
+struct WorldChampionCelestialWeapon;
+
+impl WorldChampionCelestialWeapon {
+    fn inner() -> Equipment {
+        let mut e = Equipment::plain("{3}", (2, 0));
+        e.grants = Keywords::DOUBLE_STRIKE;
+        e
+    }
+}
+
+impl CardBehavior for WorldChampionCelestialWeapon {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        Self::inner().abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        Self::inner().resolve_activated(g, index, source, ctx);
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        Self::inner().static_pt_bonus(g, self_obj, other)
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        Self::inner().static_keyword_grant(g, self_obj, other)
+    }
+}
+
+/// Sidequest: Raise a Chocobo — hatch a Bird, gather a flock of four, and
+/// the enchantment becomes the Black Chocobo itself.
+struct SidequestRaiseAChocobo;
+
+impl CardBehavior for SidequestRaiseAChocobo {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::FirstMain)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::FirstMain
+            || g
+                .creatures_of(g.controller(source))
+                .filter(|&o| has_subtype(g, o, "Bird"))
+                .count()
+                >= 4
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You },
+                );
+            }
+            TriggerKind::FirstMain => {
+                let flock = g
+                    .creatures_of(ctx.controller)
+                    .filter(|&o| has_subtype(g, o, "Bird"))
+                    .count();
+                if flock >= 4 && g.on_battlefield(source) {
+                    mtg_core::rules::transform(g, source);
+                    // "When this permanent transforms into Black Chocobo"
+                    // — dispatched to the back face's behavior.
+                    mtg_core::rules::queue_trigger(g, source, TriggerKind::Reflexive, None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Black Chocobo: arrives (by transformation) hunting a land, then leads
+/// the flock on every landfall.
+struct BlackChocobo;
+
+impl CardBehavior for BlackChocobo {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::Reflexive | TriggerKind::YourLandEnters)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::Reflexive => {
+                if g.zone(ZoneKind::Library, ctx.controller)
+                    .iter()
+                    .any(|&o| g.card(o).types.has(TypeSet::LAND))
+                {
+                    Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+                } else {
+                    Resolution::Done
+                }
+            }
+            TriggerKind::YourLandEnters => {
+                let birds: Vec<ObjId> = g
+                    .creatures_of(ctx.controller)
+                    .filter(|&o| has_subtype(g, o, "Bird"))
+                    .collect();
+                for b in birds {
+                    g.pump_until_eot(b, 1, 0);
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .zone(ZoneKind::Library, p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // a search may fail to find
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if let Pick::Object(o) = pick {
+            if g.zone_of(o) == ZoneKind::Library {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+                g.set_controller(o, p);
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+            }
+        }
+        mtg_core::rules::shuffle_library(g, p);
+        Resolution::Done
+    }
+}
+
+/// Sidequest: Catch a Fish — an upkeep peek that can land dinner, a Food
+/// token, and a campsite.
+struct SidequestCatchAFish;
+
+impl CardBehavior for SidequestCatchAFish {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Upkeep
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Upkeep || g.active != ctx.controller || !g.on_battlefield(source)
+        {
+            return Resolution::Done;
+        }
+        let Some(&top) = g.library(ctx.controller).last() else {
+            return Resolution::Done;
+        };
+        let ty = g.card(top).types;
+        if !(ty.has(TypeSet::ARTIFACT) || ty.has(TypeSet::CREATURE)) {
+            return Resolution::Done; // looked, put it back — no fish today
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may reveal it"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick != Pick::Index(1) {
+            return Resolution::Done;
+        }
+        let p = ctx.controller;
+        let Some(&top) = g.library(p).last() else { return Resolution::Done };
+        g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+        apply_effect(g, ctx, &Effect::CreateToken { card_name: "Food", count: 1, who: Scope::You });
+        let source = g.objects.ability_source[ctx.source.idx()];
+        if g.on_battlefield(source) {
+            mtg_core::rules::transform(g, source);
+        }
+        Resolution::Done
+    }
+}
+
+/// Cooking Campsite: the transformed shore — white mana (data) and a
+/// sorcery-speed feast that fattens the whole board.
+struct CookingCampsite;
+
+impl CardBehavior for CookingCampsite {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{3}")
+            .tap()
+            .sorcery()
+            .sac_other(|g, o| g.card(o).types.has(TypeSet::ARTIFACT))]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        let mine: Vec<ObjId> = g.creatures_of(ctx.controller).collect();
+        for o in mine {
+            mtg_core::rules::put_plus_counters(g, o, 1);
+        }
+    }
+}
+
+/// Sidequest: Hunt the Mark — a bounty board: an entry kill, Treasure for
+/// every good hunting day, and at three Treasures the Mark itself appears.
+struct SidequestHuntTheMark;
+
+impl SidequestHuntTheMark {
+    fn treasures(g: &Game, p: PlayerId) -> usize {
+        g.permanents_of(p).filter(|&o| g.card(o).name == "Treasure").count()
+    }
+}
+
+impl CardBehavior for SidequestHuntTheMark {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::EndStep)
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).optional()] // "up to one"
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                if let Some(t) = ctx.target(0).object() {
+                    if g.on_battlefield(t) {
+                        mtg_core::rules::destroy_permanent(g, t);
+                        mtg_core::rules::state_based_actions(g);
+                    }
+                }
+            }
+            TriggerKind::EndStep => {
+                let me = ctx.controller;
+                if g.active != me || !g.on_battlefield(source) {
+                    return;
+                }
+                // "If a creature died under an opponent's control this turn."
+                if g.players[me.opponent().idx()].creatures_lost_this_turn == 0 {
+                    return;
+                }
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::CreateToken { card_name: "Treasure", count: 1, who: Scope::You },
+                );
+                if Self::treasures(g, me) >= 3 && g.on_battlefield(source) {
+                    mtg_core::rules::transform(g, source);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Yiazmat, Ultimate Mark: the hunt's prize — feeds on your board to shrug
+/// off anything, at the price of a rest.
+struct YiazmatUltimateMark;
+
+impl CardBehavior for YiazmatUltimateMark {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{1}{B}")
+            .sac_other(|g, o| o != ObjId::NONE && (g.is_creature(o) || g.card(o).types.has(TypeSet::ARTIFACT)))]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index != 0 || !g.on_battlefield(source) {
+            return;
+        }
+        g.grant_keywords_until_eot(source, Keywords::INDESTRUCTIBLE);
+        g.add_flag(source, mtg_core::state::ObjFlags::TAPPED);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -20901,6 +21329,204 @@ mod tests {
         resolve_stack(&mut g);
         assert_eq!(g.hand(PlayerId::P0).len(), 2, "the well is dry until next turn");
         assert_eq!(g.players[PlayerId::P0.idx()].life, 19);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn blitzball_crowns_a_world_champion() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let sq = put(&mut g, &set, "Sidequest: Play Blitzball", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // The pregame pump.
+        mtg_core::rules::queue_trigger(&mut g, sq, TriggerKind::BeginCombat, None);
+        resolve_stack(&mut g);
+        assert_eq!(mtg_core::rules::derived_pt(&g, cactuar).0, 5, "+2/+0 warmup");
+
+        // A championship game: someone took 6.
+        g.set_combat_damage_taken_this_turn(PlayerId::P1, 6);
+        mtg_core::rules::queue_trigger(&mut g, sq, TriggerKind::EndCombat, None);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, cactuar);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(sq).name, "World Champion, Celestial Weapon", "transformed");
+        assert_eq!(g.objects.attached_to[sq.idx()], cactuar, "and equipped");
+        assert!(
+            mtg_core::rules::derived_keywords(&g, cactuar).has(Keywords::DOUBLE_STRIKE),
+            "Double Overdrive"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn chocobo_sidequest_raises_a_flock() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..5 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let sq = enter(&mut g, &set, "Sidequest: Raise a Chocobo", PlayerId::P0);
+        resolve_stack(&mut g); // hatches the first Bird
+        let birds = |g: &Game| {
+            g.creatures_of(PlayerId::P0).filter(|&o| has_subtype(g, o, "Bird")).count()
+        };
+        assert_eq!(birds(&g), 1, "hatched");
+        for _ in 0..3 {
+            put(&mut g, &set, "Bird", PlayerId::P0);
+        }
+        // First main with a flock of four: the quest completes.
+        mtg_core::rules::queue_trigger(&mut g, sq, TriggerKind::FirstMain, None);
+        resolve_stack_until_choice(&mut g);
+        let fetch = legal_actions(&g, &ConstraintSet::new())
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("the transformed chocobo hunts a land")
+            .clone();
+        apply_action(&mut g, &fetch);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(sq).name, "Black Chocobo", "transformed");
+        assert!(g.is_creature(sq), "now a 2/2 Bird");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn catch_a_fish_lands_dinner_and_a_campsite() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::Upkeep);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let sq = put(&mut g, &set, "Sidequest: Catch a Fish", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        for _ in 0..3 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let fish = lib_card(&mut g, &set, "Elixir", PlayerId::P0); // artifact on top
+        mtg_core::rules::queue_trigger(&mut g, sq, TriggerKind::Upkeep, None);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let take = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("reveal and keep")
+            .clone();
+        apply_action(&mut g, &take);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(fish), ZoneKind::Hand, "dinner");
+        assert_eq!(g.card(sq).name, "Cooking Campsite", "transformed");
+        let food = g
+            .permanents_of(PlayerId::P0)
+            .find(|&o| g.card(o).name == "Food")
+            .expect("a Food token");
+
+        // The campsite feast: {3}, {T}, sacrifice the Food.
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let feast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice, .. }
+                if *source == sq && sacrifice.as_slice() == [food]))
+            .expect("the feast")
+            .clone();
+        apply_action(&mut g, &feast);
+        // Resolve the ability directly: the test driver would otherwise
+        // roll into the end step, where the Cactuar bounces itself to hand
+        // and the zone change strips the counter we want to observe.
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.plus_counters[cactuar.idx()], 1, "everyone eats");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn hunt_the_mark_summons_yiazmat() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let prey = put(&mut g, &set, "Cactuar", PlayerId::P1);
+        for _ in 0..2 {
+            put(&mut g, &set, "Treasure", PlayerId::P0);
+        }
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let sq = enter(&mut g, &set, "Sidequest: Hunt the Mark", PlayerId::P0);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(prey)]))
+            .expect("the entry bounty")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(prey), ZoneKind::Graveyard, "first kill");
+        assert_eq!(g.players[PlayerId::P1.idx()].creatures_lost_this_turn, 1);
+
+        // End step: a good hunting day pays a third Treasure — the Mark
+        // appears.
+        mtg_core::rules::queue_trigger(&mut g, sq, TriggerKind::EndStep, None);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(sq).name, "Yiazmat, Ultimate Mark", "transformed");
+        assert!(g.is_creature(sq));
+
+        // His shrug: {1}{B}, sacrifice a Treasure.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let shrug = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice, .. }
+                if *source == sq && !sacrifice.is_empty()))
+            .expect("feeds on the hoard")
+            .clone();
+        apply_action(&mut g, &shrug);
+        resolve_stack(&mut g);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, sq).has(Keywords::INDESTRUCTIBLE),
+            "shrugged"
+        );
+        assert!(g.has_flag(sq, mtg_core::state::ObjFlags::TAPPED), "at the price of a rest");
         g.assert_hash_consistent();
     }
 

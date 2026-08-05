@@ -126,10 +126,15 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         }
     }
 
-    // An actual death (not a replaced one): count it for the turn.
+    // An actual death (not a replaced one): count it for the turn,
+    // globally and per controlling player (Hunt the Mark's "died under an
+    // opponent's control").
     if g.on_battlefield(o) && g.is_creature(o) {
         let n = g.creatures_died_this_turn;
         g.set_creatures_died_this_turn(n.saturating_add(1));
+        let c = g.controller(o);
+        let lost = g.players[c.idx()].creatures_lost_this_turn.saturating_add(1);
+        g.set_creatures_lost_this_turn(c, lost);
     }
 
     // Last-known information (CR 608.2h): the zone change strips counters,
@@ -2053,6 +2058,14 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
             if let Some(p) = vp {
                 g.lose_life(p, amt);
                 dealt += amt;
+                // "If a player was dealt 6 or more combat damage this turn"
+                // (Sidequest: Play Blitzball) — tracked per victim.
+                if amt > 0 {
+                    let taken = g.players[p.idx()]
+                        .combat_damage_taken_this_turn
+                        .saturating_add(amt.clamp(0, 255) as u8);
+                    g.set_combat_damage_taken_this_turn(p, taken);
+                }
                 // "An opponent was dealt combat damage by a legendary
                 // creature this turn" (Blitzball).
                 if amt > 0
@@ -2242,6 +2255,17 @@ pub fn must_discard(g: &Game) -> bool {
 /// Perform the automatic parts of entering a step.
 fn begin_step(g: &mut Game) {
     match g.step {
+        Step::PreCombatMain => {
+            // "At the beginning of your first main phase" watchers
+            // (Sidequest: Raise a Chocobo).
+            if g.profile.has_custom_behavior {
+                let ap = g.active;
+                let watchers: Vec<ObjId> = g.permanents_of(ap).collect();
+                for w in watchers {
+                    queue_trigger(g, w, TriggerKind::FirstMain, None);
+                }
+            }
+        }
         Step::BeginCombat => {
             let n = g.combats_this_turn;
             g.set_combats_this_turn(n.saturating_add(1));
@@ -2271,6 +2295,8 @@ fn begin_step(g: &mut Game) {
                 g.set_flipped_coins_this_turn(p, false);
                 g.set_legendary_damaged_this_turn(p, false);
                 g.set_cards_drawn_this_turn(p, 0);
+                g.set_combat_damage_taken_this_turn(p, 0);
+                g.set_creatures_lost_this_turn(p, 0);
             }
             g.set_creatures_died_this_turn(0);
             g.set_combats_this_turn(0);
@@ -2375,7 +2401,18 @@ fn begin_step(g: &mut Game) {
             combat_damage(g, false);
             state_based_actions(g);
         }
-        Step::EndCombat => end_combat(g),
+        Step::EndCombat => {
+            end_combat(g);
+            // "At end of combat on your turn" watchers (Sidequest: Play
+            // Blitzball's transform check).
+            if g.profile.has_custom_behavior {
+                let ap = g.active;
+                let watchers: Vec<ObjId> = g.permanents_of(ap).collect();
+                for w in watchers {
+                    queue_trigger(g, w, TriggerKind::EndCombat, None);
+                }
+            }
+        }
         Step::EndStep => {
             let n = g.end_steps_this_turn;
             g.set_end_steps_this_turn(n.saturating_add(1));
