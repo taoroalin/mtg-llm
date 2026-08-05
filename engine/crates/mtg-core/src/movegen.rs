@@ -531,7 +531,9 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                 continue;
             }
             for mode in 0..n_modes {
-                let cost = b.mode_cost(g, o, mode).unwrap_or(card.mana_cost);
+                let cost = rules::effective_cast_cost(
+                    g, p, o, b.mode_cost(g, o, mode).unwrap_or(card.mana_cost),
+                );
                 if !ManaSolver::can_pay(&options, &cost, &pool) {
                     continue;
                 }
@@ -550,7 +552,9 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                     }
                 };
                 let reqs = b.mode_targets(g, o, mode);
-                let combos = target_combinations(g, &reqs, p, c.max_target_combos, Some((b, o)));
+                let combos = target_combinations_filtered(g, &reqs, p, c.max_target_combos, |g2, idx, t| {
+                    b.mode_target_legal(g2, o, mode, idx, t)
+                });
                 if combos.is_empty() {
                     continue; // A mode without a legal required target cannot be chosen.
                 }
@@ -588,6 +592,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             for x in 0..=MAX_X {
                 let mut cost = card.mana_cost;
                 cost.generic = cost.generic.saturating_add(x);
+                let cost = rules::effective_cast_cost(g, p, o, cost);
                 if !ManaSolver::can_pay(&options, &cost, &pool) {
                     break;
                 }
@@ -607,7 +612,8 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             continue;
         }
 
-        if !ManaSolver::can_pay(&options, &card.mana_cost, &pool) {
+        let eff_cost = rules::effective_cast_cost(g, p, o, card.mana_cost);
+        if !ManaSolver::can_pay(&options, &eff_cost, &pool) {
             continue;
         }
         if !c.allows_cast(g, o) {
@@ -620,7 +626,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             None => Vec::new(),
         };
 
-        let payments = ManaSolver::payments(&options, &card.mana_cost, c.max_payments);
+        let payments = ManaSolver::payments(&options, &eff_cost, c.max_payments);
         let combos =
             target_combinations(g, &reqs, p, c.max_target_combos, behavior.map(|b| (b, o)));
         if combos.is_empty() {
@@ -1165,6 +1171,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 .and_then(|b| b.mode_cost(g, *card, *mode))
                 .unwrap_or(g.card(*card).mana_cost);
             cost.generic = cost.generic.saturating_add(*x);
+            let cost = rules::effective_cast_cost(g, p, *card, cost);
             let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable payment");
             g.set_pool(p, pool);

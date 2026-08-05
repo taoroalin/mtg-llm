@@ -995,6 +995,53 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ultros, Obnoxious Octopus",
         make: || Box::new(Ultros),
     },
+    // "White spells you cast cost {1} less to cast. / If you would gain
+    // life, you gain twice that much life instead. / {4}{W}{W}, {T}:
+    // Creatures you control gain flying and lifelink until end of turn."
+    NamedBehavior {
+        name: "The Wind Crystal",
+        make: || Box::new(WindCrystal),
+    },
+    // "Green spells ... {1} less. / If one or more +1/+1 counters would be
+    // put on a creature you control, twice that many instead. / {4}{G}{G},
+    // {T}: Distribute two +1/+1 counters among one or two target creatures
+    // you control."
+    NamedBehavior {
+        name: "The Earth Crystal",
+        make: || Box::new(EarthCrystal),
+    },
+    // "Blue spells ... {1} less. / If an opponent would mill one or more
+    // cards, they mill that many cards plus four instead. / {4}{U}{U}, {T}:
+    // Each opponent mills cards equal to the number of cards in your hand."
+    NamedBehavior {
+        name: "The Water Crystal",
+        make: || Box::new(WaterCrystal),
+    },
+    // "Affinity for Birds / When Bartz and Boko enters, each other Bird you
+    // control deals damage equal to its power to target creature an opponent
+    // controls."
+    NamedBehavior {
+        name: "Bartz and Boko",
+        make: || Box::new(BartzAndBoko),
+    },
+    // "This spell costs {1} less to cast for each permanent card in your
+    // graveyard. / Reach / Immune — Prevent all combat damage that would be
+    // dealt to Diamond Weapon."
+    NamedBehavior {
+        name: "Diamond Weapon",
+        make: || Box::new(DiamondWeapon),
+    },
+    // "Affinity for Towns / Draw four cards."
+    NamedBehavior {
+        name: "Travel the Overworld",
+        make: || Box::new(TravelTheOverworld),
+    },
+    // "This spell costs {2} less to cast if it targets a tapped creature. /
+    // Destroy target nonland permanent."
+    NamedBehavior {
+        name: "Fate of the Sun-Cryst",
+        make: || Box::new(FateOfTheSunCryst),
+    },
     // "Choose one — • Take the Elevator — Create three 1/1 colorless Hero
     // creature tokens. • Take 59 Flights of Stairs — Tap up to three target
     // creatures. Put a stun counter on one of them."
@@ -1321,7 +1368,7 @@ impl CardBehavior for EvilReawakened {
         }
         let ts = g.next_timestamp();
         g.set_obj_timestamp(o, ts);
-        g.add_plus_counters(o, 2);
+        mtg_core::rules::put_plus_counters(g, o, 2);
         mtg_core::rules::on_permanent_entered(g, o);
     }
 }
@@ -1765,7 +1812,7 @@ impl CardBehavior for BlazingBomb {
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
         if kind == TriggerKind::CastNoncreature && ctx.x >= 4 && g.on_battlefield(source) {
-            g.add_plus_counters(source, 1);
+            mtg_core::rules::put_plus_counters(g, source, 1);
         }
     }
     fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
@@ -2359,7 +2406,7 @@ impl CardBehavior for Ultros {
             }
             _ => {
                 if ctx.x >= 8 && g.on_battlefield(source) {
-                    g.add_plus_counters(source, 8);
+                    mtg_core::rules::put_plus_counters(g, source, 8);
                 }
             }
         }
@@ -2546,6 +2593,215 @@ impl CardBehavior for FightOn {
     }
 }
 
+// ------------------------------------- cost reduction, crystals, replacements
+
+/// The Wind Crystal: white discount, doubled life gain, and a team blessing.
+struct WindCrystal;
+
+impl CardBehavior for WindCrystal {
+    fn spell_cost_reduction(&self, g: &Game, _self_obj: ObjId, spell: ObjId) -> u8 {
+        if g.card(spell).colors.has(Color::White) { 1 } else { 0 }
+    }
+    fn replace_life_gain(&self, _g: &Game, _self_obj: ObjId, amount: i32) -> i32 {
+        amount * 2
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{W}{W}").tap().effect(Effect::GrantKeywordsUntilEndOfTurn {
+            keywords: Keywords::FLYING.union(Keywords::LIFELINK),
+            what: Scope::CreaturesYouControl,
+        })]
+    }
+}
+
+/// The Earth Crystal: green discount, doubled +1/+1 counters on your
+/// creatures, and a two-counter distribution (each split is its own ability
+/// index — that IS the distribution choice).
+struct EarthCrystal;
+
+impl CardBehavior for EarthCrystal {
+    fn spell_cost_reduction(&self, g: &Game, _self_obj: ObjId, spell: ObjId) -> u8 {
+        if g.card(spell).colors.has(Color::Green) { 1 } else { 0 }
+    }
+    fn replace_plus_counters(&self, g: &Game, self_obj: ObjId, target: ObjId, n: i16) -> i16 {
+        if g.controller(target) == g.controller(self_obj) && g.is_creature(target) {
+            n * 2
+        } else {
+            n
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![
+            // Both counters on one creature...
+            AbilitySpec::new("{4}{G}{G}")
+                .tap()
+                .target(TargetRequirement::new(TargetKind::Creature).yours()),
+            // ...or one counter on each of two.
+            AbilitySpec::new("{4}{G}{G}")
+                .tap()
+                .target(TargetRequirement::new(TargetKind::Creature).yours())
+                .target(TargetRequirement::new(TargetKind::Creature).yours()),
+        ]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        let per_target = if index == 0 { 2 } else { 1 };
+        for t in &ctx.targets {
+            if let Some(o) = t.object() {
+                if g.on_battlefield(o) {
+                    // Through the funnel: the crystal doubles its own ability.
+                    mtg_core::rules::put_plus_counters(g, o, per_target);
+                }
+            }
+        }
+    }
+}
+
+/// The Water Crystal: blue discount, mills-plus-four, and a hand-sized mill.
+struct WaterCrystal;
+
+impl CardBehavior for WaterCrystal {
+    fn spell_cost_reduction(&self, g: &Game, _self_obj: ObjId, spell: ObjId) -> u8 {
+        if g.card(spell).colors.has(Color::Blue) { 1 } else { 0 }
+    }
+    fn replace_mill(&self, g: &Game, self_obj: ObjId, victim: PlayerId, n: u32) -> u32 {
+        if victim == g.controller(self_obj).opponent() { n + 4 } else { n }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{U}{U}").tap()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index == 0 {
+            let n = g.hand(ctx.controller).len() as u32;
+            mtg_core::rules::mill_cards(g, ctx.controller.opponent(), n);
+        }
+    }
+}
+
+/// Bartz and Boko: affinity for Birds, and a flock-sized ETB volley.
+struct BartzAndBoko;
+
+impl CardBehavior for BartzAndBoko {
+    fn self_cost_reduction(&self, g: &Game, spell: ObjId) -> u8 {
+        g.permanents_of(g.controller(spell))
+            .filter(|&o| g.is_creature(o) && has_subtype(g, o, "Bird"))
+            .count()
+            .min(u8::MAX as usize) as u8
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        let Some(victim) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(victim) {
+            return;
+        }
+        // "Each other Bird you control deals damage equal to its power":
+        // each bird is its own damage source, so each bird's own deathtouch
+        // and lifelink apply (CR 702.2, 702.15).
+        let birds: Vec<ObjId> = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| o != source && g.is_creature(o) && has_subtype(g, o, "Bird"))
+            .collect();
+        for bird in birds {
+            if !g.on_battlefield(victim) {
+                break;
+            }
+            let (power, _) = mtg_core::rules::derived_pt(g, bird);
+            if power <= 0 {
+                continue;
+            }
+            g.add_damage(victim, power as u16);
+            let k = mtg_core::rules::derived_keywords(g, bird);
+            if k.has(Keywords::DEATHTOUCH) {
+                g.add_flag(victim, mtg_core::state::ObjFlags::DEALT_DEATHTOUCH);
+            }
+            if k.has(Keywords::LIFELINK) {
+                mtg_core::rules::gain_life(g, ctx.controller, power as i32);
+            }
+        }
+    }
+}
+
+/// Diamond Weapon: cheaper per permanent card in your graveyard, and immune
+/// to combat damage.
+struct DiamondWeapon;
+
+impl CardBehavior for DiamondWeapon {
+    fn self_cost_reduction(&self, g: &Game, spell: ObjId) -> u8 {
+        g.zone(mtg_core::ids::ZoneKind::Graveyard, g.controller(spell))
+            .iter()
+            .filter(|&&o| g.card(o).types.is_permanent())
+            .count()
+            .min(u8::MAX as usize) as u8
+    }
+    fn combat_damage_immune(&self) -> bool {
+        true
+    }
+}
+
+/// Travel the Overworld: affinity for Towns; draw four.
+struct TravelTheOverworld;
+
+impl CardBehavior for TravelTheOverworld {
+    fn self_cost_reduction(&self, g: &Game, spell: ObjId) -> u8 {
+        g.permanents_of(g.controller(spell))
+            .filter(|&o| has_subtype(g, o, "Town"))
+            .count()
+            .min(u8::MAX as usize) as u8
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::DrawCards { count: 4, who: Scope::You });
+    }
+}
+
+/// Fate of the Sun-Cryst: the {2} discount against a tapped creature is
+/// mandatory, so the two prices are two disjoint modes — full price may not
+/// aim at what the discount must.
+struct FateOfTheSunCryst;
+
+impl FateOfTheSunCryst {
+    fn tapped_creature(g: &Game, o: ObjId) -> bool {
+        g.is_creature(o) && g.has_flag(o, mtg_core::state::ObjFlags::TAPPED)
+    }
+}
+
+impl CardBehavior for FateOfTheSunCryst {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        2
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::NonlandPermanent)]
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        if mode == 1 {
+            mtg_core::mana::ManaCost::parse("{2}{W}")
+        } else {
+            None
+        }
+    }
+    fn mode_labels(&self) -> &'static [&'static str] {
+        &["full price", "discounted vs tapped"]
+    }
+    fn mode_target_legal(&self, g: &Game, _source: ObjId, mode: u8, _idx: usize, t: Target) -> bool {
+        match t.object() {
+            Some(o) => Self::tapped_creature(g, o) == (mode == 1),
+            None => true,
+        }
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(g, ctx, &Effect::Destroy { what: Scope::Target(0) });
+    }
+}
+
 // ------------------------------------------------------------------ vehicles
 
 /// Magitek Armor: ETB Hero token; Crew 1.
@@ -2682,7 +2938,7 @@ impl CardBehavior for PhantomTrain {
     }
     fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
         if index == 0 && g.on_battlefield(source) {
-            g.add_plus_counters(source, 1);
+            mtg_core::rules::put_plus_counters(g, source, 1);
             g.add_flag(source, mtg_core::state::ObjFlags::ANIMATED);
         }
     }
@@ -2786,7 +3042,7 @@ impl CardBehavior for Rosa {
         }
         if let Some(o) = ctx.target(0).object() {
             if g.on_battlefield(o) {
-                g.add_plus_counters(o, 1);
+                mtg_core::rules::put_plus_counters(g, o, 1);
                 g.grant_keywords_until_eot(o, Keywords::LIFELINK);
             }
         }
@@ -3182,7 +3438,7 @@ impl CardBehavior for Landfall {
         match self.0 {
             LandfallKind::CounterSelf => {
                 if g.on_battlefield(source) {
-                    g.add_plus_counters(source, 1);
+                    mtg_core::rules::put_plus_counters(g, source, 1);
                 }
             }
             LandfallKind::PingOpponents => {
@@ -3222,7 +3478,7 @@ impl CardBehavior for Minwu {
             .filter(|&o| g.card(o).types.has(TypeSet::CREATURE) && has_subtype(g, o, "Cleric"))
             .collect();
         for c in clerics {
-            g.add_plus_counters(c, 1);
+            mtg_core::rules::put_plus_counters(g, c, 1);
         }
     }
 }
@@ -3244,7 +3500,7 @@ impl CardBehavior for ExcaliburII {
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
         if kind == TriggerKind::YouGainLife && g.on_battlefield(source) {
-            g.add_plus_counters(source, 1);
+            mtg_core::rules::put_plus_counters(g, source, 1);
         }
     }
     fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
@@ -3305,7 +3561,7 @@ impl CardBehavior for SephirothPlanetsHeir {
                 let theirs = g.objects.controller[dead.idx()] != ctx.controller;
                 let was_creature = g.card(dead).types.has(TypeSet::CREATURE);
                 if theirs && was_creature && g.on_battlefield(source) {
-                    g.add_plus_counters(source, 1);
+                    mtg_core::rules::put_plus_counters(g, source, 1);
                 }
             }
             _ => {}
@@ -6921,6 +7177,196 @@ mod tests {
         mtg_core::rules::resolve_top(&mut g);
         assert_eq!(g.zone_of(c1), ZoneKind::Hand);
         assert_eq!(g.zone_of(c2), ZoneKind::Hand);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn crystals_discount_their_color_and_double_their_thing() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "The Wind Crystal", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        // Aerith Rescue Mission is {3}{W}: four mana at full price, three
+        // with the crystal's discount.
+        let id = set.db.find_by_name("Aerith Rescue Mission").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        assert!(
+            legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell)),
+            "three mana suffices with the discount"
+        );
+
+        // Doubled life gain, seen through the one gain funnel.
+        let before = g.players[PlayerId::P0.idx()].life;
+        mtg_core::rules::gain_life(&mut g, PlayerId::P0, 3);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, before + 6);
+        // The opponent's gains are their own business.
+        let before = g.players[PlayerId::P1.idx()].life;
+        mtg_core::rules::gain_life(&mut g, PlayerId::P1, 3);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, before + 3);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn earth_crystal_doubles_counters_and_distributes() {
+        let set = fin();
+        let mut g = game(&set);
+        let crystal = put(&mut g, &set, "The Earth Crystal", PlayerId::P0);
+        let a = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let b = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        let theirs = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        for _ in 0..6 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        // The split mode exists with two distinct targets (checked before
+        // activating anything: the tap cost removes both modes).
+        assert!(actions.iter().any(
+            |x| matches!(x, Action::ActivateAbility { source, index: 1, targets, .. }
+                if *source == crystal
+                    && targets.as_slice() == [Target::Object(a), Target::Object(b)])
+        ));
+
+        // "Both on one" mode, doubled by the crystal itself: 2 -> 4.
+        let act = actions
+            .iter()
+            .find(|x| matches!(x, Action::ActivateAbility { source, index: 0, targets, .. }
+                if *source == crystal && targets.as_slice() == [Target::Object(a)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &act);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.objects.plus_counters[a.idx()], 4, "two counters, doubled");
+
+        // Counters on the opponent's creatures are not doubled.
+        mtg_core::rules::put_plus_counters(&mut g, theirs, 1);
+        assert_eq!(g.objects.plus_counters[theirs.idx()], 1);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn water_crystal_taxes_opposing_mills() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "The Water Crystal", PlayerId::P0);
+        let swamp = set.db.find_by_name("Swamp").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(swamp, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        mtg_core::rules::mill_cards(&mut g, PlayerId::P1, 2);
+        assert_eq!(g.library(PlayerId::P1).len(), 2, "two plus four milled");
+        mtg_core::rules::mill_cards(&mut g, PlayerId::P0, 2);
+        assert_eq!(g.library(PlayerId::P0).len(), 6, "your own mills untouched");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn diamond_weapon_costs_less_and_shrugs_combat_damage() {
+        let set = fin();
+        let mut g = game(&set);
+        let swamp = set.db.find_by_name("Swamp").unwrap();
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        for _ in 0..3 {
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        }
+        g.create_object(swamp, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        let id = set.db.find_by_name("Diamond Weapon").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        // Four permanent cards in the graveyard: {7}{G}{G} -> {3}{G}{G}.
+        let eff = mtg_core::rules::effective_cast_cost(&g, PlayerId::P0, spell, set.db.get(id).mana_cost);
+        assert_eq!(eff.generic, 3);
+
+        // Immune: a blocker deals it nothing.
+        let dw = put(&mut g, &set, "Diamond Weapon", PlayerId::P0);
+        let blocker = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        g.add_flag(dw, mtg_core::state::ObjFlags::ATTACKING);
+        g.add_flag(dw, mtg_core::state::ObjFlags::WAS_BLOCKED);
+        g.add_flag(blocker, mtg_core::state::ObjFlags::BLOCKING);
+        g.set_attached_to(blocker, dw);
+        mtg_core::rules::combat_damage(&mut g, false);
+        assert_eq!(g.objects.damage[dw.idx()], 0, "prevented");
+        assert!(g.objects.damage[blocker.idx()] > 0, "its own damage still lands");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn fate_of_the_sun_cryst_prices_by_target() {
+        let set = fin();
+        let mut g = game(&set);
+        let tapped = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.add_flag(tapped, mtg_core::state::ObjFlags::TAPPED);
+        let untapped = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        for _ in 0..3 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Fate of the Sun-Cryst").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        // Three mana: only the discounted mode, only at the tapped creature.
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        assert!(actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode: 1, targets, .. }
+            if *card == spell && targets.as_slice() == [Target::Object(tapped)])));
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::CastSpell { card, mode: 0, .. } if *card == spell)),
+            "full price needs five mana"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(untapped)])),
+            "the discount cannot aim at an untapped creature"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn bartz_affinity_counts_birds_and_the_flock_pecks() {
+        let set = fin();
+        let mut g = game(&set);
+        let bird_id = set.db.find_by_name("Bird").unwrap();
+        for _ in 0..2 {
+            let b = g.create_object(bird_id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+            g.clear_flag(b, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        }
+        let id = set.db.find_by_name("Bartz and Boko").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        // {3}{G}{G} with two Birds out: {1}{G}{G}.
+        let eff = mtg_core::rules::effective_cast_cost(&g, PlayerId::P0, spell, set.db.get(id).mana_cost);
+        assert_eq!(eff.generic, 1);
+
+        let bartz = put(&mut g, &set, "Bartz and Boko", PlayerId::P0);
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1);
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        b.resolve_trigger(
+            &mut g,
+            TriggerKind::EntersBattlefield,
+            bartz,
+            &ResolveCtx {
+                source: bartz,
+                controller: PlayerId::P0,
+                targets: vec![Target::Object(victim)],
+                x: 0,
+            },
+        );
+        assert_eq!(g.objects.damage[victim.idx()], 4, "two 2/2 Birds peck for four");
         g.assert_hash_consistent();
     }
 

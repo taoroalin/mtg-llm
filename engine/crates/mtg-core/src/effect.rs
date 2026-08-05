@@ -408,7 +408,7 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
         Effect::PutPlusCounters { count, what } => {
             for o in resolve_scope(g, ctx, *what) {
                 if g.on_battlefield(o) {
-                    g.add_plus_counters(o, *count);
+                    crate::rules::put_plus_counters(g, o, *count);
                 }
             }
         }
@@ -426,9 +426,7 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
         }
         Effect::Mill { count, who } => {
             for p in resolve_scope_players(ctx, *who) {
-                for _ in 0..*count {
-                    crate::rules::mill_card(g, p);
-                }
+                crate::rules::mill_cards(g, p, *count);
             }
         }
         Effect::CreateToken {
@@ -696,6 +694,47 @@ pub trait CardBehavior: Send + Sync {
     /// Data-driven description, if this card is expressible that way.
     fn script(&self) -> Option<&SpellScript> {
         None
+    }
+
+    /// "This spell costs {N} less to cast for each ..." — affinity and its
+    /// cousins (CR 601.2f). Consulted on the spell's own behavior; reduces
+    /// only the generic component, never below zero.
+    fn self_cost_reduction(&self, _g: &Game, _spell: ObjId) -> u8 {
+        0
+    }
+
+    /// "<color> spells you cast cost {1} less" — a static on a permanent,
+    /// applied to its controller's casts.
+    fn spell_cost_reduction(&self, _g: &Game, _self_obj: ObjId, _spell: ObjId) -> u8 {
+        0
+    }
+
+    /// Mode-aware target veto; the default ignores the mode. Needed when a
+    /// mode restricts targets the other modes allow (a discounted mode that
+    /// may only hit tapped creatures).
+    fn mode_target_legal(&self, g: &Game, source: ObjId, _mode: u8, idx: usize, t: Target) -> bool {
+        self.target_legal(g, source, idx, t)
+    }
+
+    /// Replacement: "if you would gain life, ..." (CR 614). Consulted on the
+    /// gaining player's permanents, in battlefield order.
+    fn replace_life_gain(&self, _g: &Game, _self_obj: ObjId, amount: i32) -> i32 {
+        amount
+    }
+
+    /// Replacement: "if one or more +1/+1 counters would be put on ..., ...".
+    fn replace_plus_counters(&self, _g: &Game, _self_obj: ObjId, _target: ObjId, n: i16) -> i16 {
+        n
+    }
+
+    /// Replacement: "if a player would mill one or more cards, ...".
+    fn replace_mill(&self, _g: &Game, _self_obj: ObjId, _victim: PlayerId, n: u32) -> u32 {
+        n
+    }
+
+    /// "Prevent all combat damage that would be dealt to this creature."
+    fn combat_damage_immune(&self) -> bool {
+        false
     }
 
     /// Crew N (CR 702.121): nonzero marks this card as a Vehicle whose crew

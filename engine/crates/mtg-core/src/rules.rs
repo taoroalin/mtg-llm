@@ -261,8 +261,79 @@ pub fn shuffle_library(g: &mut Game, p: PlayerId) {
     }
 }
 
+/// The total cost to cast a spell after every applicable reduction
+/// (CR 601.2f): the spell's own affinity-style reduction plus statics on the
+/// caster's permanents. Move generation and the cast action both call this,
+/// so they cannot disagree. Only the generic component shrinks.
+pub fn effective_cast_cost(
+    g: &Game,
+    caster: PlayerId,
+    spell: ObjId,
+    base: crate::mana::ManaCost,
+) -> crate::mana::ManaCost {
+    if !g.profile.has_custom_behavior {
+        return base;
+    }
+    let mut reduction: u32 = 0;
+    if let Some(b) = g.behaviors.get(g.card(spell).behavior) {
+        reduction += b.self_cost_reduction(g, spell) as u32;
+    }
+    for o in g.permanents_of(caster) {
+        if let Some(b) = g.behaviors.get(g.card(o).behavior) {
+            reduction += b.spell_cost_reduction(g, o, spell) as u32;
+        }
+    }
+    let mut c = base;
+    c.generic = c.generic.saturating_sub(reduction.min(u8::MAX as u32) as u8);
+    c
+}
+
+/// Put +1/+1 counters through the replacement funnel ("twice that many
+/// instead", CR 614.1c). Every effect that *puts* counters uses this; direct
+/// `add_plus_counters` remains for removal and for setup code.
+pub fn put_plus_counters(g: &mut Game, target: ObjId, n: i16) {
+    let mut n = n;
+    if n > 0 && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.battlefield().to_vec();
+        for w in watchers {
+            if let Some(b) = g.behaviors.clone().get(g.card(w).behavior) {
+                n = b.replace_plus_counters(g, w, target, n);
+            }
+        }
+    }
+    g.add_plus_counters(target, n);
+}
+
+/// Mill as one event, so "mills that many plus four instead" sees the whole
+/// amount (CR 614.1c) rather than firing once per card.
+pub fn mill_cards(g: &mut Game, p: PlayerId, count: u32) {
+    let mut count = count;
+    if count > 0 && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.battlefield().to_vec();
+        for w in watchers {
+            if let Some(b) = g.behaviors.clone().get(g.card(w).behavior) {
+                count = b.replace_mill(g, w, p, count);
+            }
+        }
+    }
+    for _ in 0..count {
+        mill_card(g, p);
+    }
+}
+
 /// Gain life and notify "whenever you gain life" watchers (CR 603.2, 118.16).
 pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
+    // Replacements first ("you gain twice that much life instead", CR 614):
+    // watchers below see the replaced amount, which is what actually happened.
+    let mut amount = amount;
+    if amount > 0 && g.profile.has_custom_behavior {
+        let repl: Vec<ObjId> = g.permanents_of(p).collect();
+        for w in repl {
+            if let Some(b) = g.behaviors.clone().get(g.card(w).behavior) {
+                amount = b.replace_life_gain(g, w, amount);
+            }
+        }
+    }
     g.gain_life(p, amount);
     if amount <= 0 || !g.profile.has_custom_behavior {
         return;
@@ -943,6 +1014,17 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
 
     for h in hits {
         if let Some(t) = h.target {
+            // "Prevent all combat damage that would be dealt to ..." — the
+            // whole hit evaporates, including its lifelink (no damage was
+            // dealt, CR 702.15a).
+            if g.profile.has_custom_behavior
+                && g.behaviors
+                    .clone()
+                    .get(g.card(t).behavior)
+                    .map_or(false, |b| b.combat_damage_immune())
+            {
+                continue;
+            }
             if g.on_battlefield(t) {
                 g.add_damage(t, h.amount.max(0) as u16);
                 if h.deathtouch {
