@@ -910,6 +910,10 @@ pub const ACTIVATED_BASE: u8 = 200;
 /// `kind - HAND_ACTIVATED_BASE`" — cycling and friends (CR 702.29).
 pub const HAND_ACTIVATED_BASE: u8 = 228;
 
+/// `ability_kind` values at or above this encode "graveyard ability number
+/// `kind - GRAVE_ACTIVATED_BASE`" (Relentless X-ATM092's self-return).
+pub const GRAVE_ACTIVATED_BASE: u8 = 240;
+
 /// `ability_kind` for a crew ability on the stack (CR 702.121b). Sits below
 /// ACTIVATED_BASE but above every kind-and-instance encoding.
 pub const CREW_KIND: u8 = 199;
@@ -974,6 +978,10 @@ pub fn mark_playable_from_exile(g: &mut Game, card: ObjId, p: PlayerId) {
 pub const EXILE_GRANT_FREE: u16 = 1;
 /// Bit 1: "mana of any type can be spent to cast it".
 pub const EXILE_GRANT_ANY: u16 = 2;
+/// Bit 2: exiled "until <the linked permanent> leaves the battlefield"
+/// (White Auracite). The link lives in `attached_to`; the state-based scan
+/// returns the card to the battlefield once the link is broken (CR 610.3).
+pub const EXILE_RETURN_ON_LEAVE: u16 = 4;
 
 /// As [`mark_playable_from_exile`], carrying how the cast is paid.
 pub fn mark_playable_from_exile_with(
@@ -1390,6 +1398,12 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
             g.add_flag(source, ObjFlags::ANIMATED);
         }
         crate::effect::Resolution::Done
+    } else if raw_kind >= GRAVE_ACTIVATED_BASE {
+        let index = (raw_kind - GRAVE_ACTIVATED_BASE) as usize;
+        if let Some(b) = g.behaviors.clone().get(behavior) {
+            b.resolve_graveyard_activated(g, index, source, &ctx);
+        }
+        crate::effect::Resolution::Done
     } else if raw_kind >= HAND_ACTIVATED_BASE {
         let index = (raw_kind - HAND_ACTIVATED_BASE) as usize;
         match g.behaviors.clone().get(behavior) {
@@ -1648,6 +1662,43 @@ pub fn state_based_actions(g: &mut Game) -> bool {
             changed = true;
         }
 
+        // Cards exiled "until <the linked permanent> leaves the battlefield"
+        // (White Auracite) come home the moment the link breaks (CR 610.3).
+        // The return is an entry: timestamped, summoning-sick, ETB triggers.
+        if g.profile.has_custom_behavior {
+            let returning: Vec<ObjId> = [PlayerId::P0, PlayerId::P1]
+                .iter()
+                .flat_map(|&p| g.zone(ZoneKind::Exile, p).iter().copied())
+                .filter(|&o| {
+                    // Spent ability objects and dead tokens park in exile
+                    // with arbitrary x_value; only real cards carry the bit.
+                    // The link must also EXIST and be off the battlefield:
+                    // a card countered off the stack can carry a stale
+                    // x_value, but never a stale exile-link too (leaving the
+                    // battlefield strips both, and the exiler sets both).
+                    !g.has_flag(o, ObjFlags::IS_ABILITY)
+                        && !g.has_flag(o, ObjFlags::TOKEN)
+                        && g.objects.x_value[o.idx()] & EXILE_RETURN_ON_LEAVE != 0
+                        && {
+                            let link = g.objects.attached_to[o.idx()];
+                            link.is_some() && !g.on_battlefield(link)
+                        }
+                })
+                .collect();
+            for o in returning {
+                let owner = g.objects.owner[o.idx()];
+                g.set_x_value(o, 0);
+                g.set_attached_to(o, ObjId::NONE);
+                g.move_to_zone(o, ZoneKey::new(ZoneKind::Battlefield, owner));
+                g.set_controller(o, owner);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                g.add_flag(o, ObjFlags::SUMMONING_SICK);
+                on_permanent_entered(g, o);
+                changed = true;
+            }
+        }
+
         any |= changed;
         if !changed {
             return any;
@@ -1708,11 +1759,18 @@ pub fn can_attack(g: &Game, o: ObjId) -> bool {
 
 /// Number of blockers an attacker requires, from menace and similar.
 pub fn min_blockers(g: &Game, attacker: ObjId) -> usize {
-    if derived_keywords(g, attacker).has(Keywords::MENACE) {
+    let base = if derived_keywords(g, attacker).has(Keywords::MENACE) {
         2
     } else {
         1
-    }
+    };
+    // "Can't be blocked except by three or more creatures" (Relentless
+    // X-ATM092) — behavior-side floor, combined with menace by maximum.
+    let floor = g
+        .behaviors
+        .get(g.card(attacker).behavior)
+        .map_or(1, |b| b.blockers_required(g, attacker));
+    base.max(floor)
 }
 
 /// Deal combat damage for one strike step.

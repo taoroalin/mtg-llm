@@ -2145,6 +2145,39 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Weapons Vendor",
         make: || Box::new(WeaponsVendor),
     },
+    // "When this artifact enters, exile target nonland permanent an opponent
+    // controls until this artifact leaves the battlefield. / {T}: Add {W}."
+    NamedBehavior {
+        name: "White Auracite",
+        make: || Box::new(WhiteAuracite),
+    },
+    // "This creature can't be blocked except by three or more creatures. /
+    // {8}: Return this card from your graveyard to the battlefield tapped
+    // with a finality counter on it."
+    NamedBehavior {
+        name: "Relentless X-ATM092",
+        make: || Box::new(RelentlessXAtm092),
+    },
+    // "This land enters tapped. As it enters, choose a color. / {T}: Add one
+    // mana of the chosen color."
+    NamedBehavior {
+        name: "Crossroads Village",
+        make: || Box::new(CrossroadsVillage),
+    },
+    // "When this creature enters, choose one — Destroy target creature that
+    // was dealt damage this turn.; Exile up to two target cards from a
+    // single graveyard."
+    NamedBehavior {
+        name: "Qutrub Forayer",
+        make: || Box::new(QutrubForayer),
+    },
+    // "During your turn, as long as Cloud is equipped, it has double strike
+    // and indestructible. / Equip abilities you activate that target Cloud
+    // cost {2} less to activate."
+    NamedBehavior {
+        name: "Cloud, Planet's Champion",
+        make: || Box::new(CloudPlanetsChampion),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -12059,6 +12092,281 @@ impl CardBehavior for WeaponsVendor {
     }
 }
 
+// ------------------------------- linked exile, graveyard returns, stored picks
+
+/// White Auracite: jails a nonland permanent until the crystal shatters
+/// (the return runs in the state-based scan). The {T}: Add {W} is data.
+struct WhiteAuracite;
+
+impl CardBehavior for WhiteAuracite {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::NonlandPermanent).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        // If the crystal already left, the exile would immediately undo
+        // itself (CR 610.3a) — collapse: don't exile at all.
+        if !g.on_battlefield(source) {
+            return;
+        }
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) {
+            return;
+        }
+        let owner = g.objects.owner[t.idx()];
+        g.move_to_zone(t, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        // Set after the zone-change strip: the link and the return bit.
+        g.set_attached_to(t, source);
+        g.set_x_value(t, mtg_core::rules::EXILE_RETURN_ON_LEAVE);
+    }
+}
+
+/// Relentless X-ATM092: three-blocker floor, and it crawls back out of the
+/// graveyard for {8}, tapped, with a finality counter.
+struct RelentlessXAtm092;
+
+impl CardBehavior for RelentlessXAtm092 {
+    fn blockers_required(&self, _g: &Game, _self_obj: ObjId) -> usize {
+        3
+    }
+    fn graveyard_abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{8}")]
+    }
+    fn resolve_graveyard_activated(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        _ctx: &ResolveCtx,
+    ) {
+        if index != 0 || g.zone_of(source) != ZoneKind::Graveyard {
+            return; // left the graveyard before resolution — fizzle
+        }
+        let owner = g.objects.owner[source.idx()];
+        g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        g.set_controller(source, owner);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(source, ts);
+        g.add_flag(source, mtg_core::state::ObjFlags::TAPPED);
+        g.add_flag(source, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        // The finality counter: dies -> exile instead, permanently.
+        g.add_counter_keywords(source, Keywords::EXILES_WHEN_DYING);
+        mtg_core::rules::on_permanent_entered(g, source);
+    }
+}
+
+/// Crossroads Village: "As it enters, choose a color" (collapsed to an
+/// entry choice resolved immediately after; nothing can read the choice in
+/// between). The color, stored 1-based in x_value, feeds a behavior-side
+/// mana option.
+struct CrossroadsVillage;
+
+impl CardBehavior for CrossroadsVillage {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if !g.on_battlefield(source) {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        (0..5).map(Pick::Index).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let land = g.objects.ability_source[ctx.source.idx()];
+        if let Pick::Index(i) = pick {
+            if g.on_battlefield(land) {
+                g.set_x_value(land, i as u16 + 1);
+            }
+        }
+        Resolution::Done
+    }
+    fn behavior_mana_option(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+    ) -> Option<mtg_core::mana::ManaOption> {
+        let v = g.objects.x_value[self_obj.idx()];
+        if v == 0 || v > 5 {
+            return None; // no color chosen (yet)
+        }
+        let color = mtg_core::mana::COLORS[v as usize - 1];
+        Some(mtg_core::mana::ManaOption {
+            source: self_obj,
+            produces: mtg_core::mana::ColorSet::of(color),
+            amount: 1,
+            colorless: false,
+        })
+    }
+}
+
+/// Qutrub Forayer: entry choice — kill something already bloodied today,
+/// or pick a graveyard clean (up to two cards, one yard).
+struct QutrubForayer;
+
+impl QutrubForayer {
+    const PICK_KILL: u16 = 1;
+    const PICK_YARD_A: u16 = 2;
+    /// Stage 10+owner: second card, same graveyard as the first.
+    const PICK_YARD_B: u16 = 10;
+
+    fn bloodied(g: &Game, o: ObjId) -> bool {
+        g.is_creature(o) && g.objects.damage[o.idx()] > 0
+    }
+    fn yard_cards(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        g.zone(ZoneKind::Graveyard, p).to_vec()
+    }
+}
+
+impl CardBehavior for QutrubForayer {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let _ = g;
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, _source: ObjId, stage: u16) -> Vec<Pick> {
+        match stage {
+            0 => {
+                // The mode requiring a target is only choosable when a
+                // legal target exists (CR 601.2b via 603.3d, collapsed to
+                // resolution time).
+                let mut modes = Vec::new();
+                if g.battlefield().iter().any(|&o| Self::bloodied(g, o)) {
+                    modes.push(Pick::Index(0));
+                }
+                modes.push(Pick::Index(1));
+                modes
+            }
+            Self::PICK_KILL => g
+                .battlefield()
+                .iter()
+                .copied()
+                .filter(|&o| Self::bloodied(g, o))
+                .map(Pick::Object)
+                .collect(),
+            Self::PICK_YARD_A => {
+                let mut picks: Vec<Pick> = Self::yard_cards(g, PlayerId::P0)
+                    .into_iter()
+                    .chain(Self::yard_cards(g, PlayerId::P1))
+                    .map(Pick::Object)
+                    .collect();
+                picks.push(Pick::Decline); // "up to two"
+                picks
+            }
+            s => {
+                let yard = PlayerId(( s - Self::PICK_YARD_B) as u8);
+                let mut picks: Vec<Pick> =
+                    Self::yard_cards(g, yard).into_iter().map(Pick::Object).collect();
+                picks.push(Pick::Decline);
+                picks
+            }
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        match stage {
+            0 => match pick {
+                Pick::Index(0) => Resolution::NeedsChoice { player: p, stage: Self::PICK_KILL },
+                _ => Resolution::NeedsChoice { player: p, stage: Self::PICK_YARD_A },
+            },
+            Self::PICK_KILL => {
+                if let Pick::Object(o) = pick {
+                    if g.on_battlefield(o) {
+                        mtg_core::rules::destroy_permanent(g, o);
+                    }
+                }
+                Resolution::Done
+            }
+            Self::PICK_YARD_A => {
+                let Pick::Object(o) = pick else { return Resolution::Done };
+                let yard = g.objects.zone_player[o.idx()];
+                let owner_zone = g.zone_of(o);
+                if owner_zone != ZoneKind::Graveyard {
+                    return Resolution::Done;
+                }
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                // "From a single graveyard" — the second pick stays home.
+                if Self::yard_cards(g, yard).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: p, stage: Self::PICK_YARD_B + yard.0 as u16 }
+            }
+            _ => {
+                if let Pick::Object(o) = pick {
+                    if g.zone_of(o) == ZoneKind::Graveyard {
+                        let owner = g.objects.owner[o.idx()];
+                        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                    }
+                }
+                Resolution::Done
+            }
+        }
+    }
+}
+
+/// Cloud, Planet's Champion: an armed Cloud on the offensive turn is a
+/// double-striking, indestructible problem — and his fitting fees are
+/// subsidized.
+struct CloudPlanetsChampion;
+
+impl CloudPlanetsChampion {
+    fn is_equipped(g: &Game, cloud: ObjId) -> bool {
+        g.battlefield().iter().any(|&e| {
+            g.objects.attached_to[e.idx()] == cloud && has_subtype(g, e, "Equipment")
+        })
+    }
+}
+
+impl CardBehavior for CloudPlanetsChampion {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if other == self_obj
+            && g.active == g.controller(self_obj)
+            && Self::is_equipped(g, self_obj)
+        {
+            Keywords::DOUBLE_STRIKE.union(Keywords::INDESTRUCTIBLE)
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn equip_discount_for_target(&self, g: &Game, self_obj: ObjId, target: ObjId) -> u8 {
+        // "Equip abilities YOU activate that target Cloud": the activator
+        // is the equipment's controller, and equip only targets your own
+        // creatures, so controller-of-Cloud is exactly the activator.
+        let _ = g;
+        if target == self_obj {
+            2
+        } else {
+            0
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -19050,6 +19358,218 @@ mod tests {
             g.objects.plus_counters[cactuar.idx()],
             1,
             "the reflexive search reward lands"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn white_auracite_jails_until_it_leaves() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        // A parked land drop and stocked libraries keep the driver from
+        // rolling into the next turn after the trigger resolves.
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let auracite = enter(&mut g, &set, "White Auracite", PlayerId::P0);
+        resolve_stack(&mut g); // the ETB auto-targets the only candidate
+        assert_eq!(g.zone_of(toad), ZoneKind::Exile, "jailed");
+        assert_eq!(g.objects.attached_to[toad.idx()], auracite);
+
+        // The crystal shatters: the prisoner walks, back under its owner.
+        mtg_core::rules::destroy_permanent(&mut g, auracite);
+        mtg_core::rules::state_based_actions(&mut g);
+        assert!(g.on_battlefield(toad), "released on the crystal's exit");
+        assert_eq!(g.controller(toad), PlayerId::P1);
+        resolve_stack(&mut g); // its re-entry triggers, if any
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn xatm092_crawls_back_for_eight() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let xatm = g.create_object(
+            set.db.find_by_name("Relentless X-ATM092").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        for _ in 0..8 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let c = ConstraintSet::new();
+        let ret = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == xatm))
+            .expect("{8} from the graveyard")
+            .clone();
+        apply_action(&mut g, &ret);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(xatm));
+        assert!(g.has_flag(xatm, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(mtg_core::rules::min_blockers(&g, xatm), 3, "three-blocker floor");
+
+        // The finality counter: a later death is an exile.
+        mtg_core::rules::destroy_permanent(&mut g, xatm);
+        assert_eq!(g.zone_of(xatm), ZoneKind::Exile, "finality: exiled, not buried");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn crossroads_village_taps_for_the_chosen_color() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // (enters-tapped is data, exercised by the land-drop path in the
+        // Town cycle test; enter() bypasses it.)
+        let village = enter(&mut g, &set, "Crossroads Village", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let black = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(2), .. }))
+            .expect("five colors on offer")
+            .clone();
+        apply_action(&mut g, &black);
+        resolve_stack(&mut g);
+        mtg_core::rules::untap(&mut g, village);
+        let opts = mtg_core::movegen::mana_options(&g, PlayerId::P0);
+        assert!(
+            opts.iter().any(|m| m.source == village
+                && m.produces == mtg_core::mana::ColorSet::of(Color::Black)),
+            "taps for the chosen color"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn qutrub_kills_the_bloodied_or_raids_a_yard() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        g.set_damage(toad, 2);
+        let q1 = enter(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let kill_mode = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("a bloodied creature unlocks mode one")
+            .clone();
+        apply_action(&mut g, &kill_mode);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, toad);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Graveyard, "finished off");
+        let _ = q1;
+
+        // A second forayer raids the graveyard the toad just fell into.
+        let junk = g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P1,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1),
+            false,
+        );
+        enter(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        let raid_mode = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("yard mode")
+            .clone();
+        apply_action(&mut g, &raid_mode);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, toad);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, junk);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Exile);
+        assert_eq!(g.zone_of(junk), ZoneKind::Exile, "two cards, one yard");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cloud_fights_armed_and_equips_cheap() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cloud = put(&mut g, &set, "Cloud, Planet's Champion", PlayerId::P0);
+        put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let blade = put(&mut g, &set, "Excalibur II", PlayerId::P0); // Equip {3}
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // One Forest: {3} is unpayable, {3}-{2} reaches Cloud alone.
+        let c = ConstraintSet::new();
+        let acts = legal_actions(&g, &c);
+        let equip = acts
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == blade && targets.first() == Some(&Target::Object(cloud))))
+            .expect("subsidized fitting reaches Cloud")
+            .clone();
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == blade && targets.first() != Some(&Target::Object(cloud)))),
+            "full price elsewhere is out of reach"
+        );
+        // Unarmed, he is a plain 4/4 even on his own turn.
+        assert!(
+            !mtg_core::rules::derived_keywords(&g, cloud).has(Keywords::DOUBLE_STRIKE),
+            "no blade, no flurry"
+        );
+        apply_action(&mut g, &equip);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.attached_to[blade.idx()], cloud);
+        let kw = mtg_core::rules::derived_keywords(&g, cloud);
+        assert!(kw.has(Keywords::DOUBLE_STRIKE) && kw.has(Keywords::INDESTRUCTIBLE));
+        g.set_active(PlayerId::P1);
+        assert!(
+            !mtg_core::rules::derived_keywords(&g, cloud).has(Keywords::INDESTRUCTIBLE),
+            "the champion stands down on the defensive"
         );
         g.assert_hash_consistent();
     }

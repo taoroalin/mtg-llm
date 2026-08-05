@@ -15,7 +15,6 @@
 //! identical `impl` blocks — not to be a universal language. When a card starts
 //! to strain it, write the Rust.
 
-use crate::card::TypeSet;
 use crate::ids::{ObjId, PlayerId, ZoneKind};
 use crate::state::{Game, ObjFlags};
 
@@ -864,6 +863,25 @@ pub trait CardBehavior: Send + Sync {
         Vec::new()
     }
 
+    /// Activated abilities that work from the graveyard ("{8}: Return this
+    /// card from your graveyard to the battlefield" — Relentless X-ATM092).
+    /// Mana-and-life costs only: the card is not on the battlefield, so
+    /// tap/sacrifice-self costs make no sense here.
+    fn graveyard_abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        Vec::new()
+    }
+
+    /// Resolve graveyard ability `index`. The source may have left the
+    /// graveyard by resolution (it fizzles by its own zone check).
+    fn resolve_graveyard_activated(
+        &self,
+        _g: &mut Game,
+        _index: usize,
+        _source: ObjId,
+        _ctx: &ResolveCtx,
+    ) {
+    }
+
     /// Resolve hand ability `index`; may suspend. The default replays the
     /// spec's effect list, which covers plain cycling's "draw a card".
     fn resolve_hand_activated_staged(
@@ -1090,6 +1108,32 @@ pub trait CardBehavior: Send + Sync {
     /// decides scope (other-than-self, same controller, type filters).
     fn grants_any_color_mana(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> bool {
         false
+    }
+
+    /// A behavior-side unrestricted tap-for-mana mode the card's printed
+    /// data cannot express ("Add one mana of the chosen color" — Crossroads
+    /// Village, reading its stored as-enters choice). Folded into
+    /// `mana_options` with the usual tapped/locked/summoning-sick checks.
+    fn behavior_mana_option(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+    ) -> Option<crate::mana::ManaOption> {
+        None
+    }
+
+    /// "Can't be blocked except by N or more creatures" (Relentless
+    /// X-ATM092). Combined with menace by maximum in `rules::min_blockers`.
+    fn blockers_required(&self, _g: &Game, _self_obj: ObjId) -> usize {
+        1
+    }
+
+    /// "Equip abilities you activate that target Cloud cost {2} less to
+    /// activate" — a per-target discount on equip activations, consulted
+    /// for each candidate target of an `is_equip` ability the controller
+    /// of `self_obj` activates.
+    fn equip_discount_for_target(&self, _g: &Game, _self_obj: ObjId, _target: ObjId) -> u8 {
+        0
     }
 
     /// Replacement: "the first time you flip one or more coins each turn,

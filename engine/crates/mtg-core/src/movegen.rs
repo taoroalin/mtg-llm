@@ -179,6 +179,23 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
     // to the grantee, and the mana is unrestricted — usable for anything,
     // ward costs included.
     if g.profile.has_custom_behavior {
+        // Behavior-side tap modes the printed data cannot express
+        // (Crossroads Village's stored color choice).
+        for o in g.permanents_of(p) {
+            if g.has_flag(o, ObjFlags::TAPPED)
+                || rules::abilities_locked(g, o)
+                || (g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK))
+            {
+                continue;
+            }
+            if let Some(opt) = g
+                .behaviors
+                .get(g.card(o).behavior)
+                .and_then(|b| b.behavior_mana_option(g, o))
+            {
+                out.push(opt);
+            }
+        }
         let granters: Vec<ObjId> = g
             .permanents_of(p)
             .filter(|&w| {
@@ -233,6 +250,78 @@ pub fn restricted_mana_ready(g: &Game, p: PlayerId) -> Vec<ObjId> {
                     .is_some_and(|b| b.has_restricted_mana())
         })
         .collect()
+}
+
+/// Total "equip abilities you activate that target X cost {N} less"
+/// discount for one activation (Cloud, Planet's Champion). Zero unless the
+/// spec is an equip ability and its first target enjoys a discount.
+fn equip_target_discount(
+    g: &Game,
+    p: PlayerId,
+    spec: &crate::effect::AbilitySpec,
+    targets: &[Target],
+) -> u8 {
+    if !spec.is_equip || !g.profile.has_custom_behavior {
+        return 0;
+    }
+    let Some(Target::Object(t)) = targets.first() else {
+        return 0;
+    };
+    g.permanents_of(p)
+        .filter_map(|w| {
+            g.behaviors
+                .get(g.card(w).behavior)
+                .map(|b| b.equip_discount_for_target(g, w, *t))
+        })
+        .sum()
+}
+
+/// Generate activations of graveyard abilities (Relentless X-ATM092's
+/// "{8}: Return this card from your graveyard to the battlefield").
+fn gen_graveyard_activated(
+    g: &Game,
+    c: &ConstraintSet,
+    p: PlayerId,
+    options: &[ManaOption],
+    restricted: &[ObjId],
+    pool: &crate::mana::ManaPool,
+    out: &mut Vec<Action>,
+) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let yard: Vec<ObjId> = g.zone(ZoneKind::Graveyard, p).to_vec();
+    for (_, group) in group_by_class(g, &yard) {
+        let o = group[0];
+        let Some(b) = g.behaviors.get(g.card(o).behavior) else {
+            continue;
+        };
+        for (index, spec) in b.graveyard_abilities(g, o).into_iter().enumerate() {
+            let options: std::borrow::Cow<[ManaOption]> = if restricted.is_empty() {
+                std::borrow::Cow::Borrowed(options)
+            } else {
+                std::borrow::Cow::Owned(restricted_mana_extras(
+                    g,
+                    options,
+                    restricted,
+                    crate::effect::SpendPurpose::Ability { source: o, equip: false },
+                ))
+            };
+            if !ManaSolver::can_pay(&options, &spec.mana, pool) {
+                continue;
+            }
+            for payment in ManaSolver::payments(&options, &spec.mana, c.max_payments) {
+                out.push(Action::ActivateAbility {
+                    source: o,
+                    index: index as u8,
+                    payment,
+                    sacrifice: Vec::new(),
+                    targets: Vec::new(),
+                    x: 0,
+                });
+            }
+        }
+    }
 }
 
 /// Base options plus whatever restricted sources allow for this purpose.
@@ -990,6 +1079,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     }
 
     gen_hand_activated(g, c, p, &options, &restricted, &pool, &mut out);
+    gen_graveyard_activated(g, c, p, &options, &restricted, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &restricted, &pool, &mut out);
     gen_crew(g, c, p, &mut out);
@@ -1227,7 +1317,12 @@ fn gen_activated(
                     }
                 }
             }
-            if !ManaSolver::can_pay(&usable, &spec.mana, pool) {
+            // Equip specs skip this fast-path filter: a per-target discount
+            // (Cloud) can make an otherwise unpayable cost payable, and the
+            // per-tier can_pay below is exact.
+            if !(spec.is_equip && g.profile.has_custom_behavior)
+                && !ManaSolver::can_pay(&usable, &spec.mana, pool)
+            {
                 continue;
             }
 
@@ -1286,24 +1381,38 @@ fn gen_activated(
             } else {
                 (spec.x_min..=12).collect()
             };
+            // Per-target equip discounts (Cloud, Planet's Champion) make
+            // the cost depend on the chosen target: group combos by their
+            // discount and enumerate payments per group.
+            let discounts: Vec<u8> =
+                combos.iter().map(|t| equip_target_discount(g, p, &spec, t)).collect();
+            let mut discount_tiers: Vec<u8> = discounts.clone();
+            discount_tiers.sort_unstable();
+            discount_tiers.dedup();
             for x in x_values {
-                let mut cost = spec.mana;
-                cost.generic = cost.generic.saturating_add(x.saturating_mul(spec.x_weight));
-                if !ManaSolver::can_pay(&usable, &cost, pool) {
-                    continue;
-                }
-                let payments = ManaSolver::payments(&usable, &cost, c.max_payments);
-                for payment in &payments {
-                    for sac in &sac_choices {
-                        for targets in &combos {
-                            out.push(Action::ActivateAbility {
-                                source: o,
-                                index: index as u8,
-                                payment: payment.clone(),
-                                sacrifice: sac.clone(),
-                                targets: targets.clone(),
-                                x,
-                            });
+                for &d in &discount_tiers {
+                    let mut cost = spec.mana;
+                    cost.generic = cost.generic.saturating_add(x.saturating_mul(spec.x_weight));
+                    cost.generic = cost.generic.saturating_sub(d);
+                    if !ManaSolver::can_pay(&usable, &cost, pool) {
+                        continue;
+                    }
+                    let payments = ManaSolver::payments(&usable, &cost, c.max_payments);
+                    for payment in &payments {
+                        for sac in &sac_choices {
+                            for (targets, &td) in combos.iter().zip(&discounts) {
+                                if td != d {
+                                    continue;
+                                }
+                                out.push(Action::ActivateAbility {
+                                    source: o,
+                                    index: index as u8,
+                                    payment: payment.clone(),
+                                    sacrifice: sac.clone(),
+                                    targets: targets.clone(),
+                                    x,
+                                });
+                            }
                         }
                     }
                 }
@@ -1655,10 +1764,20 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             x,
         } => {
             let behavior_id = g.card(*source).behavior;
+            // A graveyard card activates its graveyard ability list
+            // (Relentless X-ATM092's self-return); battlefield permanents
+            // their normal one.
+            let in_graveyard = g.zone_of(*source) == ZoneKind::Graveyard;
             let spec = g
                 .behaviors
                 .get(behavior_id)
-                .map(|b| b.abilities(g, *source))
+                .map(|b| {
+                    if in_graveyard {
+                        b.graveyard_abilities(g, *source)
+                    } else {
+                        b.abilities(g, *source)
+                    }
+                })
                 .and_then(|specs| specs.get(*index as usize).cloned())
                 .expect("activated an ability the card does not have");
 
@@ -1674,6 +1793,11 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             pay_taps(g, payment, &mut pool);
             let mut cost = spec.mana;
             cost.generic = cost.generic.saturating_add(x.saturating_mul(spec.x_weight));
+            // Per-target equip discounts (Cloud, Planet's Champion) were
+            // applied at generation; mirror them so the spend balances.
+            cost.generic = cost
+                .generic
+                .saturating_sub(equip_target_discount(g, p, &spec, targets));
             let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable activation");
             g.set_pool(p, pool);
@@ -1724,7 +1848,12 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             let card = g.objects.card[source.idx()];
             let ability = g.create_object(card, p, ZoneKey::new(ZoneKind::Stack, p), true);
             g.add_flag(ability, ObjFlags::IS_ABILITY);
-            g.set_ability_kind(ability, rules::ACTIVATED_BASE + *index);
+            let base = if in_graveyard {
+                rules::GRAVE_ACTIVATED_BASE
+            } else {
+                rules::ACTIVATED_BASE
+            };
+            g.set_ability_kind(ability, base + *index);
             g.set_ability_source(ability, *source);
             g.set_stack_targets(ability, targets);
             // x_value carries the chosen X for {X} abilities; otherwise the
