@@ -525,6 +525,115 @@ pub const DELAYED_SAC_KIND: u8 = 98;
 /// beginning of the next end step" trigger (CR 603.7).
 pub const DELAYED_RETURN_KIND: u8 = 97;
 
+/// `ability_kind` for a ward trigger (CR 702.21): counter the targeting
+/// spell unless its controller pays. The ward ability's target0 names the
+/// targeting spell; x_value carries the cost (values below 1000 are generic
+/// mana, 1000+n is "pay n life").
+pub const WARD_KIND: u8 = 96;
+
+/// The ward protecting a permanent, if any: its own behavior's, or one
+/// granted from the battlefield.
+pub fn ward_of(g: &Game, o: ObjId) -> Option<crate::effect::WardCost> {
+    if !g.profile.has_custom_behavior {
+        return None;
+    }
+    if let Some(b) = g.behaviors.get(g.card(o).behavior) {
+        if let Some(w) = b.ward_cost(g, o) {
+            return Some(w);
+        }
+    }
+    for other in g.battlefield() {
+        if let Some(b) = g.behaviors.get(g.card(*other).behavior) {
+            if let Some(w) = b.granted_ward(g, *other, o) {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+/// A spell or ability just chose targets on the stack: fire ward triggers
+/// for each warded permanent an *opponent* of its controller targeted
+/// (CR 702.21a). The cost is snapshotted onto the trigger.
+pub fn fire_ward_triggers(g: &mut Game, stack_obj: ObjId, actor: PlayerId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let targets = g.stack_targets(stack_obj);
+    for t in targets {
+        let Some(o) = t.object() else { continue };
+        if !g.on_battlefield(o) || g.controller(o) == actor {
+            continue;
+        }
+        let Some(w) = ward_of(g, o) else { continue };
+        let x = match w {
+            crate::effect::WardCost::Mana(n) => n as u16,
+            crate::effect::WardCost::LifeEqualPower => 1000 + derived_pt(g, o).0.max(0) as u16,
+        };
+        let controller = g.controller(o);
+        let card = g.objects.card[o.idx()];
+        let ability = g.create_object(
+            card,
+            controller,
+            ZoneKey::new(ZoneKind::PendingTrigger, controller),
+            true,
+        );
+        g.add_flag(ability, ObjFlags::IS_ABILITY);
+        g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
+        g.set_ability_kind(ability, WARD_KIND);
+        g.set_ability_source(ability, o);
+        g.set_x_value(ability, x);
+        g.set_stack_targets(ability, &[crate::effect::Target::Object(stack_obj)]);
+    }
+}
+
+/// The pay-or-lose picks a resolving ward offers the spell's controller.
+pub fn ward_picks(g: &Game, ward: ObjId) -> Vec<crate::effect::Pick> {
+    use crate::effect::Pick;
+    let Some(spell) = g.stack_targets(ward).first().and_then(|t| t.object()) else {
+        return vec![Pick::Decline];
+    };
+    let payer = g.controller(spell);
+    let x = g.objects.x_value[ward.idx()];
+    let mut picks = Vec::new();
+    if x >= 1000 {
+        let life = (x - 1000) as i32;
+        if g.players[payer.idx()].life >= life {
+            picks.push(Pick::Index(0));
+        }
+    } else {
+        let options = crate::movegen::mana_options(g, payer);
+        let mut cost = crate::mana::ManaCost::FREE;
+        cost.generic = x.min(u8::MAX as u16) as u8;
+        let n = crate::mana::ManaSolver::payments(&options, &cost, 4).len();
+        for i in 0..n.min(u8::MAX as usize) {
+            picks.push(Pick::Index(i as u8));
+        }
+    }
+    picks.push(Pick::Decline);
+    picks
+}
+
+/// Counter a spell on the stack, honoring "can't be countered" and
+/// flashback's exile-instead (CR 702.34a).
+pub fn counter_stack_object(g: &mut Game, spell: ObjId) {
+    if g.card(spell).cant_be_countered {
+        return;
+    }
+    if g.zone_of(spell) != ZoneKind::Stack {
+        return;
+    }
+    let owner = g.objects.owner[spell.idx()];
+    g.set_ability_kind(spell, 0);
+    g.set_x_value(spell, 0);
+    let zone = if g.has_flag(spell, ObjFlags::FLASHBACK) {
+        ZoneKind::Exile
+    } else {
+        ZoneKind::Graveyard
+    };
+    g.move_to_zone(spell, ZoneKey::new(zone, owner));
+}
+
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
 fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
     ResolveCtx {
@@ -589,6 +698,40 @@ pub fn apply_pick(g: &mut Game, obj: ObjId, pick: crate::effect::Pick) {
         return;
     };
     g.clear_choice(obj);
+
+    // Ward picks are handled by the rules, not a card behavior: the ward
+    // ability object shares its card with the warded permanent, whose own
+    // choice stages must not be confused with this one.
+    if g.has_flag(obj, ObjFlags::IS_ABILITY) && g.objects.ability_kind[obj.idx()] == WARD_KIND {
+        if let Some(spell) = g.stack_targets(obj).first().and_then(|t| t.object()) {
+            match pick {
+                crate::effect::Pick::Decline => counter_stack_object(g, spell),
+                crate::effect::Pick::Index(i) => {
+                    let payer = g.controller(spell);
+                    let x = g.objects.x_value[obj.idx()];
+                    if x >= 1000 {
+                        g.lose_life(payer, (x - 1000) as i32);
+                    } else {
+                        let options = crate::movegen::mana_options(g, payer);
+                        let mut cost = crate::mana::ManaCost::FREE;
+                        cost.generic = x.min(u8::MAX as u16) as u8;
+                        let payments = crate::mana::ManaSolver::payments(&options, &cost, 4);
+                        if let Some(payment) = payments.get(i as usize) {
+                            let mut pool = g.players[payer.idx()].pool;
+                            crate::movegen::pay_taps(g, payment, &mut pool);
+                            let paid = pool.try_spend(&cost);
+                            debug_assert!(paid, "offered an unpayable ward ransom");
+                            g.set_pool(payer, pool);
+                        }
+                    }
+                }
+                crate::effect::Pick::Object(_) => {}
+            }
+        }
+        finish_resolution(g, obj);
+        return;
+    }
+
     let card = g.objects.card[obj.idx()];
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, obj);
@@ -610,7 +753,23 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, ability);
 
-    let r = if raw_kind == DELAYED_RETURN_KIND {
+    let r = if raw_kind == WARD_KIND {
+        // Ward resolving: the targeting spell's controller pays or it dies.
+        let spell = g.stack_targets(ability).first().and_then(|t| t.object());
+        match spell {
+            Some(sp) if g.zone_of(sp) == ZoneKind::Stack && !g.card(sp).cant_be_countered => {
+                let payer = g.controller(sp);
+                // No way to pay: countered outright, no decision to offer.
+                if ward_picks(g, ability).len() <= 1 {
+                    counter_stack_object(g, sp);
+                    crate::effect::Resolution::Done
+                } else {
+                    crate::effect::Resolution::NeedsChoice { player: payer, stage: 0 }
+                }
+            }
+            _ => crate::effect::Resolution::Done,
+        }
+    } else if raw_kind == DELAYED_RETURN_KIND {
         if g.on_battlefield(source) {
             g.clear_flag(source, ObjFlags::RETURN_AT_END_STEP);
             let owner = g.objects.owner[source.idx()];

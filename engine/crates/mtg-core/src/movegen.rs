@@ -392,6 +392,17 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     // passing priority — the game cannot proceed without it (CR 608.2's
     // resolution is atomic from the outside; only the chooser acts).
     if let Some((obj, _, stage)) = rules::pending_choice(g) {
+        // Ward ransoms are rules-level picks, not behavior stages.
+        if g.has_flag(obj, ObjFlags::IS_ABILITY)
+            && g.objects.ability_kind[obj.idx()] == rules::WARD_KIND
+        {
+            out.clear();
+            for pick in rules::ward_picks(g, obj) {
+                out.push(Action::MakeChoice { object: obj, pick });
+            }
+            debug_assert!(!out.is_empty(), "a ward must always offer at least Decline");
+            return out;
+        }
         let source = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
             g.objects.ability_source[obj.idx()]
         } else {
@@ -1281,6 +1292,8 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if from_graveyard {
                 g.add_flag(*card, ObjFlags::FLASHBACK);
             }
+            // Warded opposing targets get their say (CR 702.21a).
+            rules::fire_ward_triggers(g, *card, p);
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }
@@ -1295,6 +1308,8 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // Explicit marker: declining an optional target writes nothing to
             // the target columns, so "chosen" needs its own bit.
             g.add_flag(*ability, ObjFlags::TARGETS_CHOSEN);
+            let actor = g.objects.controller[ability.idx()];
+            rules::fire_ward_triggers(g, *ability, actor);
         }
         Action::ActivateAbility {
             source,
@@ -1362,6 +1377,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_ability_source(ability, *source);
             g.set_stack_targets(ability, targets);
             g.set_x_value(ability, last_power.max(0) as u16);
+            rules::fire_ward_triggers(g, ability, p);
             g.set_passes(0);
             g.set_priority(p);
         }

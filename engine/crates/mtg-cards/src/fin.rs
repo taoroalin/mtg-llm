@@ -41,7 +41,7 @@ use mtg_core::card::{BehaviorId, CardDb, Keywords, TypeSet};
 use mtg_core::effect::{
     apply_effect, AbilitySpec, BehaviorRegistry, CardBehavior, Effect, Pick, Resolution,
     ResolveCtx, Scope, ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement,
-    TriggerKind,
+    TriggerKind, WardCost,
 };
 use mtg_core::ids::{ObjId, PlayerId, ZoneKind};
 use mtg_core::mana::Color;
@@ -1100,6 +1100,27 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Aettir and Priwen",
         make: || Box::new(AettirAndPriwen),
+    },
+    // "Ward—Pay life equal to Raubahn's power. / Whenever Raubahn attacks,
+    // attach up to one target Equipment you control to target attacking
+    // creature."
+    NamedBehavior {
+        name: "Raubahn, Bull of Ala Mhigo",
+        make: || Box::new(Raubahn),
+    },
+    // "During your turn, Yuna and enchantment creatures you control have
+    // trample, lifelink, and ward {2}. / At the beginning of your end step,
+    // return up to one target enchantment card from your graveyard to the
+    // battlefield with a finality counter on it."
+    NamedBehavior {
+        name: "Yuna, Hope of Spira",
+        make: || Box::new(Yuna),
+    },
+    // "Job select / Equipped creature gets +2/+1, has ward {1}, and is a
+    // Knight in addition to its other types. / Equip {4}"
+    NamedBehavior {
+        name: "Paladin's Arms",
+        make: || Box::new(PaladinsArms::new()),
     },
     // "When Cloud enters, search your library for an Equipment card ... /
     // As long as Cloud is equipped, if a triggered ability of Cloud or an
@@ -3507,6 +3528,174 @@ impl CardBehavior for ThunderMagic {
 }
 
 // ---------------------------------------------------- equipment family, two
+
+/// Raubahn, Bull of Ala Mhigo: ward — pay life equal to his power; attacking
+/// lets him toss a piece of your gear onto any attacker.
+struct Raubahn;
+
+impl CardBehavior for Raubahn {
+    fn ward_cost(&self, _g: &Game, _self_obj: ObjId) -> Option<WardCost> {
+        Some(WardCost::LifeEqualPower)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Attacks {
+            vec![
+                TargetRequirement::new(TargetKind::Permanent).yours().optional(),
+                TargetRequirement::new(TargetKind::Creature),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::Attacks {
+            return true;
+        }
+        match (idx, t.object()) {
+            (0, Some(o)) => has_subtype(g, o, "Equipment"),
+            (1, Some(o)) => g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING),
+            _ => true,
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks {
+            return;
+        }
+        let (Some(gear), Some(rider)) = (ctx.target(0).object(), ctx.target(1).object()) else {
+            return;
+        };
+        if g.on_battlefield(gear) && g.on_battlefield(rider) {
+            g.set_attached_to(gear, rider);
+        }
+    }
+}
+
+/// Yuna, Hope of Spira: your-turn blessings for herself and enchantment
+/// creatures, and an end-step reanimation with a finality counter — which is
+/// the counter-keyword form of exiles-when-dying, so the existing death path
+/// already honors it.
+struct Yuna;
+
+impl Yuna {
+    fn blessed(g: &Game, self_obj: ObjId, other: ObjId) -> bool {
+        if g.active != g.controller(self_obj) || g.controller(other) != g.controller(self_obj) {
+            return false;
+        }
+        other == self_obj
+            || (g.is_creature(other) && g.card(other).types.has(TypeSet::ENCHANTMENT))
+    }
+}
+
+impl CardBehavior for Yuna {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if g.on_battlefield(other) && Self::blessed(g, self_obj, other) {
+            Keywords::TRAMPLE.union(Keywords::LIFELINK).union(Keywords::WARD)
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn granted_ward(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Option<WardCost> {
+        if g.on_battlefield(other) && Self::blessed(g, self_obj, other) {
+            Some(WardCost::Mana(2))
+        } else {
+            None
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EndStep {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::EndStep
+            || t.object().map_or(true, |o| g.card(o).types.has(TypeSet::ENCHANTMENT))
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EndStep || g.active != ctx.controller {
+            return;
+        }
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) != ZoneKind::Graveyard {
+            return;
+        }
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller));
+        g.set_controller(o, ctx.controller);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(o, ts);
+        // The finality counter: a keyword counter that exiles on death.
+        g.add_counter_keywords(o, Keywords::EXILES_WHEN_DYING);
+        mtg_core::rules::on_permanent_entered(g, o);
+    }
+}
+
+/// Paladin's Arms: the generic Equipment chassis plus a granted ward {1}.
+struct PaladinsArms(Equipment);
+
+impl PaladinsArms {
+    fn new() -> Self {
+        let mut e = Equipment::job("{4}", (2, 1), "Knight");
+        e.grants = Keywords::WARD;
+        PaladinsArms(e)
+    }
+}
+
+impl CardBehavior for PaladinsArms {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.0.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.0.resolve_activated(g, index, source, ctx)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        self.0.triggers_on(kind)
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        self.0.trigger_targets(g, kind, source)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        self.0.resolve_trigger(g, kind, source, ctx)
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.0.static_pt_bonus(g, self_obj, other)
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        self.0.static_keyword_grant(g, self_obj, other)
+    }
+    fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
+        self.0.granted_subtypes(g, self_obj, other)
+    }
+    fn granted_ward(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Option<WardCost> {
+        if g.objects.attached_to[self_obj.idx()] == other && g.on_battlefield(other) {
+            Some(WardCost::Mana(1))
+        } else {
+            None
+        }
+    }
+}
+
 
 /// Aettir and Priwen: equipped creature has base P/T X/X, X = your life.
 /// Base-setting commutes with counters here (final = X + counters), so the
@@ -9449,6 +9638,164 @@ mod tests {
         assert!(matches!(r, Resolution::Done), "nothing left to move");
         assert_eq!(g.objects.attached_to[s1.idx()], beatrix);
         assert_eq!(g.objects.attached_to[sword2.idx()], beatrix);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ward_ransoms_an_opposing_spell() {
+        let set = fin();
+        let mut g = game(&set);
+        // P1 controls Yuna; on P1's turn she has ward {2}.
+        let yuna = put(&mut g, &set, "Yuna, Hope of Spira", PlayerId::P1);
+        g.set_active(PlayerId::P1);
+        // P0 tries to Overkill her with exactly enough mana for the spell.
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        let id = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_priority(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::Upkeep); // instant-speed window on P1's turn
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(yuna)]))
+            .expect("Overkill can target her — ward is a tax, not hexproof")
+            .clone();
+        apply_action(&mut g, &cast);
+
+        // The ward trigger is pending; resolve it: the *caster* faces the
+        // ransom.
+        settle(&mut g);
+        resolve_stack_until_choice(&mut g);
+        let pending = mtg_core::rules::pending_choice(&g).expect("ward ransom");
+        assert_eq!(pending.1, PlayerId::P0, "the spell's controller pays");
+
+        // Branch A: pay {2} (two swamps remain untapped).
+        let actions = legal_actions(&g, &c);
+        let pay = actions
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("paying is possible")
+            .clone();
+        apply_action(&mut g, &pay);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(yuna), "paid: Overkill resolves and kills her");
+        g.assert_hash_consistent();
+
+        // Branch B: decline — the spell dies instead.
+        let mut g = game(&set);
+        let yuna = put(&mut g, &set, "Yuna, Hope of Spira", PlayerId::P1);
+        g.set_active(PlayerId::P1);
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_priority(PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::Upkeep);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        settle(&mut g);
+        // Every swamp went into casting: the ransom is unpayable, so the
+        // ward counters outright without offering a hollow decision.
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(spell), ZoneKind::Graveyard, "countered by the ward");
+        assert!(g.on_battlefield(yuna), "she stands");
+        g.assert_hash_consistent();
+    }
+
+    /// Advance until a suspended pick exists, resolving whatever is on the
+    /// stack in the meantime.
+    fn resolve_stack_until_choice(g: &mut Game) {
+        let c = ConstraintSet::new();
+        for _ in 0..64 {
+            if mtg_core::rules::pending_choice(g).is_some() {
+                return;
+            }
+            if !mtg_core::rules::advance_to_decision(g, &c) {
+                return;
+            }
+            let actions = legal_actions(g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::OrderTriggers(_)))
+                .or_else(|| actions.iter().find(|a| matches!(a, Action::PassPriority)))
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone());
+            apply_action(g, &choice);
+        }
+    }
+
+    #[test]
+    fn raubahn_ward_costs_life_and_his_trigger_moves_gear() {
+        let set = fin();
+        let mut g = game(&set);
+        let raubahn = put(&mut g, &set, "Raubahn, Bull of Ala Mhigo", PlayerId::P1);
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        settle(&mut g);
+        resolve_stack_until_choice(&mut g);
+        let life = g.players[PlayerId::P0.idx()].life;
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("life payment offered")
+            .clone();
+        apply_action(&mut g, &pay);
+        assert_eq!(
+            g.players[PlayerId::P0.idx()].life,
+            life - 2,
+            "paid life equal to his power"
+        );
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(raubahn), "and the spell still resolved");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn yunas_finality_counter_exiles_on_death() {
+        let set = fin();
+        let mut g = game(&set);
+        let yuna = put(&mut g, &set, "Yuna, Hope of Spira", PlayerId::P0);
+        // A dead enchantment creature in the graveyard: Summon: Shiva.
+        let shiva_id = set.db.find_by_name("Summon: Shiva").unwrap();
+        let shiva = g.create_object(shiva_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+
+        let id = set.db.find_by_name("Yuna, Hope of Spira").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx {
+            source: yuna,
+            controller: PlayerId::P0,
+            targets: vec![Target::Object(shiva)],
+            x: 0,
+        };
+        b.resolve_trigger(&mut g, TriggerKind::EndStep, yuna, &ctx);
+        assert!(g.on_battlefield(shiva), "reanimated");
+        assert!(g.keywords(shiva).has(Keywords::EXILES_WHEN_DYING), "finality counter");
+
+        mtg_core::rules::destroy_permanent(&mut g, shiva);
+        assert_eq!(g.zone_of(shiva), ZoneKind::Exile, "finality: exiled, not dead");
         g.assert_hash_consistent();
     }
 

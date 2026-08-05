@@ -184,6 +184,15 @@ impl TargetRequirement {
     }
 }
 
+/// What a ward asks of the spell's controller (CR 702.21).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WardCost {
+    /// "Ward {N}" — generic mana.
+    Mana(u8),
+    /// "Ward—Pay life equal to this creature's power."
+    LifeEqualPower,
+}
+
 /// A chosen target: either an object or a player.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -766,6 +775,16 @@ pub trait CardBehavior: Send + Sync {
     /// "Prevent all combat damage that would be dealt to this creature."
     fn combat_damage_immune(&self) -> bool {
         false
+    }
+
+    /// This permanent's own ward (CR 702.21), if any.
+    fn ward_cost(&self, _g: &Game, _self_obj: ObjId) -> Option<WardCost> {
+        None
+    }
+
+    /// Ward granted by this permanent to another ("has ward {1}").
+    fn granted_ward(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> Option<WardCost> {
+        None
     }
 
     /// Death replacement watched from the battlefield: "if a creature would
