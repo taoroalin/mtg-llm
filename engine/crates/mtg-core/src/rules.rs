@@ -1045,6 +1045,9 @@ pub fn can_block(g: &Game, blocker: ObjId, attacker: ObjId) -> bool {
         return false;
     }
     let ak = derived_keywords(g, attacker);
+    if ak.has(Keywords::UNBLOCKABLE) {
+        return false;
+    }
     let bk = derived_keywords(g, blocker);
 
     if ak.has(Keywords::FLYING) && !(bk.has(Keywords::FLYING) || bk.has(Keywords::REACH)) {
@@ -1071,10 +1074,16 @@ pub fn can_block(g: &Game, blocker: ObjId, attacker: ObjId) -> bool {
 
 /// Whether a creature can be declared as an attacker.
 pub fn can_attack(g: &Game, o: ObjId) -> bool {
+    // "Can attack as though it didn't have defender" is the card's own call.
+    let defender_stops = derived_keywords(g, o).has(Keywords::DEFENDER)
+        && !g
+            .behaviors
+            .get(g.card(o).behavior)
+            .map_or(false, |b| b.attacks_despite_defender(g, o));
     g.on_battlefield(o)
         && g.is_creature(o)
         && !g.has_flag(o, ObjFlags::TAPPED)
-        && !derived_keywords(g, o).has(Keywords::DEFENDER)
+        && !defender_stops
         && (!g.has_flag(o, ObjFlags::SUMMONING_SICK)
             || derived_keywords(g, o).has(Keywords::HASTE))
 }

@@ -1101,6 +1101,53 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Aettir and Priwen",
         make: || Box::new(AettirAndPriwen),
     },
+    // "Defender, menace / As long as this creature has a counter on it, it
+    // can attack as though it didn't have defender. / {5}{B}: Put two +1/+1
+    // counters on this creature."
+    NamedBehavior {
+        name: "Demon Wall",
+        make: || Box::new(DemonWall),
+    },
+    // "When Sazh enters, you may search for a Bird or basic land card ... /
+    // Whenever Sazh attacks, put a +1/+1 counter on target creature, then
+    // double the number of +1/+1 counters on that creature."
+    NamedBehavior {
+        name: "Sazh Katzroy",
+        make: || Box::new(SazhKatzroy),
+    },
+    // "Vigilance, menace, trample, reach, haste / When Ragnarok dies,
+    // destroy target permanent and return target nonlegendary permanent
+    // card from your graveyard to the battlefield."
+    NamedBehavior {
+        name: "Ragnarok, Divine Deliverance",
+        make: || Box::new(RagnarokDD),
+    },
+    // "Search your library for up to two basic land cards and/or Town cards
+    // with different names, put them onto the battlefield tapped, then
+    // shuffle."
+    NamedBehavior {
+        name: "Reach the Horizon",
+        make: || Box::new(ReachTheHorizon),
+    },
+    // "Choose target spell. Surveil 2, then counter the chosen spell unless
+    // its controller pays {1} for each card in your graveyard."
+    NamedBehavior {
+        name: "Swallowed by Leviathan",
+        make: || Box::new(SwallowedByLeviathan),
+    },
+    // "Menace / Whenever another creature or artifact you control dies, put
+    // a +1/+1 counter on Judge Magister Gabranth."
+    NamedBehavior {
+        name: "Judge Magister Gabranth",
+        make: || Box::new(Gabranth),
+    },
+    // "Whenever you cast a noncreature spell, if at least four mana was
+    // spent to cast it, put a +1/+1 counter on this creature and it can't be
+    // blocked this turn."
+    NamedBehavior {
+        name: "Sahagin",
+        make: || Box::new(Sahagin),
+    },
     // "Ward—Pay life equal to Raubahn's power. / Whenever Raubahn attacks,
     // attach up to one target Equipment you control to target attacking
     // creature."
@@ -4021,6 +4068,424 @@ impl CardBehavior for Beatrix {
                 }
             }
             _ => Resolution::Done,
+        }
+    }
+}
+
+// ------------------------------------------------------------- misc sweep 2
+
+/// Demon Wall: a defender that forgets it is one once it has any counter.
+struct DemonWall;
+
+impl CardBehavior for DemonWall {
+    fn attacks_despite_defender(&self, g: &Game, self_obj: ObjId) -> bool {
+        let i = self_obj.idx();
+        g.objects.plus_counters[i] != 0
+            || g.objects.stun_counters[i] != 0
+            || g.objects.counter_keywords[i] != 0
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{5}{B}")]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 && g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 2);
+        }
+    }
+}
+
+/// Sazh Katzroy: a Bird-or-basic tutor on entry; his attack blesses a
+/// creature and then doubles its counters.
+struct SazhKatzroy;
+
+impl SazhKatzroy {
+    fn findable(g: &Game, o: ObjId) -> bool {
+        has_subtype(g, o, "Bird")
+            || (g.card(o).types.has(TypeSet::LAND)
+                && g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC))
+    }
+}
+
+impl CardBehavior for SazhKatzroy {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Attacks {
+            vec![TargetRequirement::new(TargetKind::Creature)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                let any = g.library(ctx.controller).iter().any(|&o| Self::findable(g, o));
+                if !any {
+                    mtg_core::rules::shuffle_library(g, ctx.controller);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::Attacks => {
+                if let Some(o) = ctx.target(0).object() {
+                    if g.on_battlefield(o) {
+                        // One counter, then "double the number" — which is
+                        // putting the current total again, through the
+                        // replacement funnel both times.
+                        mtg_core::rules::put_plus_counters(g, o, 1);
+                        let now = g.objects.plus_counters[o.idx()];
+                        if now > 0 {
+                            mtg_core::rules::put_plus_counters(g, o, now);
+                        }
+                    }
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| Self::findable(g, o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
+        Resolution::Done
+    }
+}
+
+/// Ragnarok, Divine Deliverance: a death knell that smites one permanent and
+/// raises another. Both targets are required; if either has no legal choice
+/// the whole trigger is removed (CR 603.3d), which the all-or-nothing target
+/// fallback models exactly.
+struct RagnarokDD;
+
+impl CardBehavior for RagnarokDD {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Dies
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Dies {
+            vec![
+                TargetRequirement::new(TargetKind::Permanent),
+                TargetRequirement::new(TargetKind::CardInGraveyard).yours(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::Dies || idx != 1 {
+            return true;
+        }
+        t.object().map_or(true, |o| {
+            g.card(o).types.is_permanent()
+                && !g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+        })
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Dies {
+            return;
+        }
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                mtg_core::rules::destroy_permanent(g, o);
+            }
+        }
+        if let Some(o) = ctx.target(1).object() {
+            if g.zone_of(o) == ZoneKind::Graveyard {
+                let p = ctx.controller;
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p));
+                g.set_controller(o, p);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                let ts = g.next_timestamp();
+                g.set_obj_timestamp(o, ts);
+                mtg_core::rules::on_permanent_entered(g, o);
+            }
+        }
+    }
+}
+
+/// Reach the Horizon: up to two basic/Town cards with different names, onto
+/// the battlefield tapped. The first pick is remembered in the spell's x so
+/// the second can insist on a different name.
+struct ReachTheHorizon;
+
+impl ReachTheHorizon {
+    fn findable(g: &Game, o: ObjId) -> bool {
+        g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC) || has_subtype(g, o, "Town")
+    }
+    fn deploy(g: &mut Game, o: ObjId, p: PlayerId) {
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, p));
+        g.set_controller(o, p);
+        g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(o, ts);
+        mtg_core::rules::on_permanent_entered(g, o);
+    }
+}
+
+impl CardBehavior for ReachTheHorizon {
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let any = g.library(ctx.controller).iter().any(|&o| Self::findable(g, o));
+        if !any {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let first: Option<mtg_core::ids::CardId> = if stage == 1 {
+            let v = g.objects.x_value[source.idx()];
+            if v > 0 { Some(v - 1) } else { None }
+        } else {
+            None
+        };
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| Self::findable(g, o))
+            .filter(|&o| first.map_or(true, |f| g.objects.card[o.idx()] != f))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        match pick {
+            Pick::Object(o) => {
+                let card = g.objects.card[o.idx()];
+                Self::deploy(g, o, ctx.controller);
+                if stage == 0 {
+                    // Remember the first find's card so the second differs.
+                    g.set_x_value(ctx.source, card + 1);
+                    let more = g
+                        .library(ctx.controller)
+                        .iter()
+                        .any(|&x| Self::findable(g, x) && g.objects.card[x.idx()] != card);
+                    if more {
+                        return Resolution::NeedsChoice { player: ctx.controller, stage: 1 };
+                    }
+                }
+                mtg_core::rules::shuffle_library(g, ctx.controller);
+                Resolution::Done
+            }
+            _ => {
+                mtg_core::rules::shuffle_library(g, ctx.controller);
+                Resolution::Done
+            }
+        }
+    }
+}
+
+/// Swallowed by Leviathan: surveil 2, then the chosen spell drowns unless
+/// its controller pays {1} per card in your graveyard — counted after the
+/// surveil, which is the point of the card.
+struct SwallowedByLeviathan;
+
+impl SwallowedByLeviathan {
+    const RANSOM: u16 = 10;
+    fn ransom_payments(g: &Game, payer: PlayerId, n: u32) -> Vec<mtg_core::mana::Payment> {
+        let options = mtg_core::movegen::mana_options(g, payer);
+        let mut cost = mtg_core::mana::ManaCost::FREE;
+        cost.generic = n.min(u8::MAX as u32) as u8;
+        mtg_core::mana::ManaSolver::payments(&options, &cost, 4)
+    }
+    fn ransom_amount(g: &Game, caster: PlayerId) -> u32 {
+        g.zone(ZoneKind::Graveyard, caster).len() as u32
+    }
+    fn settle_ransom(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(spell) = ctx.target(0).object() else { return Resolution::Done };
+        if g.zone_of(spell) != ZoneKind::Stack || g.card(spell).cant_be_countered {
+            return Resolution::Done;
+        }
+        let n = Self::ransom_amount(g, ctx.controller);
+        if n == 0 {
+            // Paying {0} is trivially chosen: the spell survives.
+            return Resolution::Done;
+        }
+        let payer = g.controller(spell);
+        if Self::ransom_payments(g, payer, n).is_empty() {
+            mtg_core::rules::counter_stack_object(g, spell);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: payer, stage: Self::RANSOM }
+    }
+}
+
+impl CardBehavior for SwallowedByLeviathan {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::SpellOnStack)]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(spell) = ctx.target(0).object() else { return Resolution::Done };
+        if g.zone_of(spell) != ZoneKind::Stack {
+            return Resolution::Done; // sole target illegal: whole spell fizzles
+        }
+        if g.library(ctx.controller).is_empty() {
+            return self.settle_ransom(g, ctx);
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        if stage == Self::RANSOM {
+            let Some(spell) = g.stack_targets(source).first().and_then(|t| t.object()) else {
+                return vec![Pick::Decline];
+            };
+            let payer = g.controller(spell);
+            let n = Self::ransom_amount(g, g.controller(source));
+            let k = Self::ransom_payments(g, payer, n).len();
+            let mut picks: Vec<Pick> = (0..k.min(u8::MAX as usize) as u8).map(Pick::Index).collect();
+            picks.push(Pick::Decline);
+            picks
+        } else {
+            // Surveil stages: binary keep/yard (and order) picks.
+            vec![Pick::Index(0), Pick::Index(1)]
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if stage == Self::RANSOM {
+            let Some(spell) = ctx.target(0).object() else { return Resolution::Done };
+            match pick {
+                Pick::Decline => mtg_core::rules::counter_stack_object(g, spell),
+                Pick::Index(i) => {
+                    let payer = g.controller(spell);
+                    let n = Self::ransom_amount(g, p);
+                    let payments = Self::ransom_payments(g, payer, n);
+                    if let Some(payment) = payments.get(i as usize) {
+                        let mut pool = g.players[payer.idx()].pool;
+                        mtg_core::movegen::pay_taps(g, payment, &mut pool);
+                        let mut cost = mtg_core::mana::ManaCost::FREE;
+                        cost.generic = n.min(u8::MAX as u32) as u8;
+                        let paid = pool.try_spend(&cost);
+                        debug_assert!(paid, "offered an unpayable Leviathan ransom");
+                        g.set_pool(payer, pool);
+                    }
+                }
+                Pick::Object(_) => {}
+            }
+            return Resolution::Done;
+        }
+        // Surveil 2 as in Valkyrie: stages 0-3.
+        let yard = pick == Pick::Index(1);
+        match stage {
+            0 => {
+                let had_second = g.library(p).len() >= 2;
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                if !had_second {
+                    return self.settle_ransom(g, ctx);
+                }
+                Resolution::NeedsChoice { player: p, stage: if yard { 2 } else { 1 } }
+            }
+            2 => {
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                self.settle_ransom(g, ctx)
+            }
+            1 => {
+                let n = g.library(p).len();
+                let b = g.library(p)[n - 2];
+                if yard {
+                    let owner = g.objects.owner[b.idx()];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                    return self.settle_ransom(g, ctx);
+                }
+                Resolution::NeedsChoice { player: p, stage: 3 }
+            }
+            3 => {
+                if yard {
+                    let n = g.library(p).len();
+                    let b = g.library(p)[n - 2];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+                }
+                self.settle_ransom(g, ctx)
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
+/// Judge Magister Gabranth: another of yours dying feeds him.
+struct Gabranth;
+
+impl CardBehavior for Gabranth {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::SomethingDied
+    }
+    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+        if kind != TriggerKind::SomethingDied {
+            return true;
+        }
+        let Some(v) = x else { return false };
+        // Only the type is checkable here (the hook has no source); the
+        // "another ... you control" half is re-checked at resolution.
+        let ty = g.card(ObjId(v)).types;
+        ty.has(TypeSet::CREATURE) || ty.has(TypeSet::ARTIFACT)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::SomethingDied || !g.on_battlefield(source) {
+            return;
+        }
+        let dead = ObjId(ctx.x as u16);
+        // "Another creature or artifact YOU control": re-checked here with
+        // the dead object's last-known controller.
+        if dead == source || g.objects.controller[dead.idx()] != ctx.controller {
+            return;
+        }
+        let ty = g.card(dead).types;
+        if ty.has(TypeSet::CREATURE) || ty.has(TypeSet::ARTIFACT) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+        }
+    }
+}
+
+/// Sahagin: a big-spell payoff — a counter and unblockability for the turn.
+struct Sahagin;
+
+impl CardBehavior for Sahagin {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+        kind != TriggerKind::CastNoncreature || x.unwrap_or(0) >= 4
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && ctx.x >= 4 && g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+            g.grant_keywords_until_eot(source, Keywords::UNBLOCKABLE);
         }
     }
 }
@@ -9796,6 +10261,94 @@ mod tests {
 
         mtg_core::rules::destroy_permanent(&mut g, shiva);
         assert_eq!(g.zone_of(shiva), ZoneKind::Exile, "finality: exiled, not dead");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn misc_sweep_two_batch() {
+        let set = fin();
+
+        // Demon Wall: cannot attack bare, can with any counter.
+        let mut g = game(&set);
+        let wall = put(&mut g, &set, "Demon Wall", PlayerId::P0);
+        assert!(!mtg_core::rules::can_attack(&g, wall), "a defender");
+        mtg_core::rules::put_plus_counters(&mut g, wall, 1);
+        assert!(mtg_core::rules::can_attack(&g, wall), "counters wake it up");
+
+        // Sazh: bless-then-double through the counter funnel.
+        let mut g = game(&set);
+        let sazh = put(&mut g, &set, "Sazh Katzroy", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.add_plus_counters(toad, 2);
+        let id = set.db.find_by_name("Sazh Katzroy").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx {
+            source: sazh,
+            controller: PlayerId::P0,
+            targets: vec![Target::Object(toad)],
+            x: 0,
+        };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::Attacks, sazh, &ctx);
+        assert!(matches!(r, Resolution::Done));
+        assert_eq!(g.objects.plus_counters[toad.idx()], 6, "(2+1) doubled");
+
+        // Sahagin: a four-mana spell makes it unblockable for the turn.
+        let mut g = game(&set);
+        let fish = put(&mut g, &set, "Sahagin", PlayerId::P0);
+        let blocker = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        mtg_core::rules::queue_trigger(&mut g, fish, TriggerKind::CastNoncreature, Some(5));
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[fish.idx()], 1);
+        assert!(!mtg_core::rules::can_block(&g, blocker, fish), "can't be blocked");
+        g.clear_eot_effects();
+        assert!(mtg_core::rules::can_block(&g, blocker, fish), "only for the turn");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn swallowed_by_leviathan_ransoms_after_the_surveil() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..3 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        // My library: two cards to surveil into the yard, growing the ransom.
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..2 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        // The victim spell on the stack; P1 has one untapped land — enough
+        // for {1} but not {2}.
+        put(&mut g, &set, "Swamp", PlayerId::P1);
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let victim = g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Stack, PlayerId::P1), false);
+        let id = set.db.find_by_name("Swallowed by Leviathan").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        // Surveil both cards into the graveyard: ransom becomes {2}.
+        for _ in 0..2 {
+            let yard_pick = legal_actions(&g, &c)
+                .iter()
+                .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+                .expect("surveil pick")
+                .clone();
+            apply_action(&mut g, &yard_pick);
+        }
+        // {2} with one land: unpayable — countered outright, no choice.
+        assert!(mtg_core::rules::pending_choice(&g).is_none(), "no hollow decision");
+        assert_eq!(g.zone_of(victim), ZoneKind::Graveyard, "swallowed");
         g.assert_hash_consistent();
     }
 

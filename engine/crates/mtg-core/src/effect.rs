@@ -777,6 +777,11 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// "This creature can attack as though it didn't have defender."
+    fn attacks_despite_defender(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        false
+    }
+
     /// This permanent's own ward (CR 702.21), if any.
     fn ward_cost(&self, _g: &Game, _self_obj: ObjId) -> Option<WardCost> {
         None

@@ -132,6 +132,9 @@ keywords! {
     // of turn through the same `eot_keywords` column as real keyword grants,
     // so it is journaled, hashed, and cleared by cleanup like "gains flying".
     EXILES_WHEN_DYING = 21, "Exiles when dying";
+    // Likewise a marker, not a printed keyword: "can't be blocked this
+    // turn", granted until end of turn.
+    UNBLOCKABLE   = 22, "Can't be blocked";
 }
 
 impl Keywords {
