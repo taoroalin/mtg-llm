@@ -65,6 +65,10 @@ bitflags_lite! {
         /// with the other until-end-of-turn state, and stripped on leaving
         /// the battlefield.
         const ANIMATED         = 1 << 12;
+        /// "Sacrifice it at the beginning of the next end step" — a delayed
+        /// one-shot trigger (CR 603.7) waiting on this permanent. The next
+        /// end step (anyone's) queues a real sacrifice trigger for it.
+        const SAC_AT_END_STEP  = 1 << 13;
     }
 }
 

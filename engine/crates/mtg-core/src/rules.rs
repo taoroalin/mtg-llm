@@ -483,6 +483,10 @@ pub const HAND_ACTIVATED_BASE: u8 = 200;
 /// capped at six, so trigger encodings stay under 96).
 pub const CREW_KIND: u8 = 99;
 
+/// `ability_kind` for a delayed "sacrifice it at the beginning of the next
+/// end step" trigger (CR 603.7). A real stack object: players can respond.
+pub const DELAYED_SAC_KIND: u8 = 98;
+
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
 fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
     ResolveCtx {
@@ -562,7 +566,13 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, ability);
 
-    let r = if raw_kind == CREW_KIND {
+    let r = if raw_kind == DELAYED_SAC_KIND {
+        if g.on_battlefield(source) {
+            g.clear_flag(source, ObjFlags::SAC_AT_END_STEP);
+            move_to_graveyard(g, source);
+        }
+        crate::effect::Resolution::Done
+    } else if raw_kind == CREW_KIND {
         // Crew resolving: the Vehicle becomes an artifact creature for the
         // turn — if it is still around (CR 702.121b).
         if g.on_battlefield(source) {
@@ -1234,6 +1244,21 @@ fn begin_step(g: &mut Game) {
             let objs: Vec<ObjId> = g.battlefield().to_vec();
             for o in objs {
                 queue_trigger(g, o, TriggerKind::EndStep, None);
+                // Delayed sacrifices fire at the *next* end step, whoever's
+                // turn it is (CR 603.7a) — as real triggers, not culls.
+                if g.has_flag(o, ObjFlags::SAC_AT_END_STEP) {
+                    let controller = g.objects.controller[o.idx()];
+                    let card = g.objects.card[o.idx()];
+                    let ability = g.create_object(
+                        card,
+                        controller,
+                        ZoneKey::new(ZoneKind::PendingTrigger, controller),
+                        true,
+                    );
+                    g.add_flag(ability, ObjFlags::IS_ABILITY);
+                    g.set_ability_kind(ability, DELAYED_SAC_KIND);
+                    g.set_ability_source(ability, o);
+                }
             }
         }
         Step::Cleanup => {

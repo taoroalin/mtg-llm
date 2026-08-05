@@ -1017,6 +1017,13 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "The Water Crystal",
         make: || Box::new(WaterCrystal),
     },
+    // "Red spells ... {1} less. / Creatures you control have haste. /
+    // {4}{R}{R}, {T}: Create a token that's a copy of target creature you
+    // control. Sacrifice it at the beginning of the next end step."
+    NamedBehavior {
+        name: "The Fire Crystal",
+        make: || Box::new(FireCrystal),
+    },
     // "Affinity for Birds / When Bartz and Boko enters, each other Bird you
     // control deals damage equal to its power to target creature an opponent
     // controls."
@@ -2652,6 +2659,52 @@ impl CardBehavior for EarthCrystal {
                 }
             }
         }
+    }
+}
+
+/// The Fire Crystal: red discount, team haste, and a short-lived copy.
+struct FireCrystal;
+
+impl CardBehavior for FireCrystal {
+    fn spell_cost_reduction(&self, g: &Game, _self_obj: ObjId, spell: ObjId) -> u8 {
+        if g.card(spell).colors.has(Color::Red) { 1 } else { 0 }
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if g.controller(other) == g.controller(self_obj)
+            && g.on_battlefield(other)
+            && g.is_creature(other)
+        {
+            Keywords::HASTE
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{R}{R}")
+            .tap()
+            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        let Some(original) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(original) {
+            return;
+        }
+        // A token copy copies the printed card (CR 707.2); the delayed
+        // "sacrifice it at the beginning of the next end step" rides a flag
+        // that the next end step turns into a real trigger (CR 603.7).
+        let card = g.objects.card[original.idx()];
+        let t = g.create_object(
+            card,
+            ctx.controller,
+            mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller),
+            true,
+        );
+        g.add_flag(t, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        g.add_flag(t, mtg_core::state::ObjFlags::SAC_AT_END_STEP);
+        mtg_core::rules::on_permanent_entered(g, t);
     }
 }
 
@@ -7367,6 +7420,74 @@ mod tests {
             },
         );
         assert_eq!(g.objects.damage[victim.idx()], 4, "two 2/2 Birds peck for four");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn fire_crystal_copy_lives_fast_and_dies_at_end_step() {
+        let set = fin();
+        let mut g = game(&set);
+        let crystal = put(&mut g, &set, "The Fire Crystal", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        // Libraries so draws never end the game mid-test.
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                g.create_object(m, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        // Team haste from the crystal.
+        assert!(mtg_core::rules::derived_keywords(&g, toad).has(Keywords::HASTE));
+        // Red discount: Suplex {1}{R} becomes {R}.
+        let suplex = set.db.find_by_name("Suplex").unwrap();
+        let spell = g.create_object(suplex, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let eff = mtg_core::rules::effective_cast_cost(&g, PlayerId::P0, spell, set.db.get(suplex).mana_cost);
+        assert_eq!(eff.generic, 0);
+
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == crystal && targets.as_slice() == [Target::Object(toad)]))
+            .expect("the copy ability is offered")
+            .clone();
+        apply_action(&mut g, &act);
+        mtg_core::rules::resolve_top(&mut g);
+
+        let token = g
+            .permanents_of(PlayerId::P0)
+            .find(|&o| o != toad && set.db.get(g.objects.card[o.idx()]).name == "Gigantoad")
+            .expect("the copy exists");
+        assert!(g.has_flag(token, mtg_core::state::ObjFlags::TOKEN));
+        assert!(
+            mtg_core::rules::can_attack(&g, token),
+            "sick but hasty: it can attack right away"
+        );
+
+        // Drive the turn to its end: the delayed trigger sacrifices the copy.
+        for _ in 0..200 {
+            if !g.on_battlefield(token) || g.turn > 1 {
+                break;
+            }
+            if !mtg_core::rules::advance_to_decision(&mut g, &c) {
+                break;
+            }
+            let actions = legal_actions(&g, &c);
+            let a = actions
+                .iter()
+                .find(|a| matches!(a, Action::PassPriority))
+                .unwrap_or(&actions[0])
+                .clone();
+            apply_action(&mut g, &a);
+            g.commit_frame();
+        }
+        assert!(!g.on_battlefield(token), "sacrificed at the end step");
+        assert!(g.on_battlefield(toad), "the original is untouched");
         g.assert_hash_consistent();
     }
 
