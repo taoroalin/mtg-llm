@@ -875,6 +875,12 @@ fn gen_activated(
             if spec.sorcery_only && !sorcery_speed {
                 continue;
             }
+            if spec.once_per_turn && g.used_this_turn(o) {
+                continue;
+            }
+            if spec.your_turn_only && p != g.active {
+                continue;
+            }
             if spec.tap_self {
                 if g.has_flag(o, ObjFlags::TAPPED) {
                     continue;
@@ -1352,11 +1358,19 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 rules::move_to_graveyard(g, *source);
             }
 
+            if spec.once_per_turn {
+                g.mark_used_this_turn(*source);
+            }
             // A mana ability resolves immediately, with no stack object and
             // no priority round (CR 605.3): the mana is simply in the pool.
-            if let Some(color) = spec.adds_mana {
+            if spec.adds_mana.is_some() || !spec.adds_mana_multi.is_empty() {
                 let mut pool = g.players[p.idx()].pool;
-                pool.add(color, 1);
+                if let Some(color) = spec.adds_mana {
+                    pool.add(color, 1);
+                }
+                for (color, n) in &spec.adds_mana_multi {
+                    pool.add(*color, *n);
+                }
                 g.set_pool(p, pool);
                 g.set_passes(0);
                 rules::state_based_actions(g);

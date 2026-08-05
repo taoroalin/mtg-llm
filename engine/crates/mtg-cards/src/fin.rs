@@ -1108,6 +1108,32 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Demon Wall",
         make: || Box::new(DemonWall),
     },
+    // "{0}: Add X mana in any combination of {U} and/or {R}, where X is
+    // Vivi's power. Activate only during your turn and only once each turn.
+    // / Whenever you cast a noncreature spell, put a +1/+1 counter on Vivi
+    // and it deals 1 damage to each opponent."
+    NamedBehavior {
+        name: "Vivi Ornitier",
+        make: || Box::new(Vivi),
+    },
+    // "Reach / The Allagan Eye — Whenever one or more other creatures and/or
+    // artifacts you control die, draw a card. Triggers only once each turn."
+    NamedBehavior {
+        name: "G'raha Tia",
+        make: || Box::new(GrahaTia),
+    },
+    // "Lifelink / At the beginning of your end step, each opponent mills X
+    // cards, where X is the amount of life you gained this turn."
+    NamedBehavior {
+        name: "Hope Estheim",
+        make: || Box::new(HopeEstheim),
+    },
+    // "Job select / +3/+0, Knight / Chaosbringer — Equip—Pay 3 life.
+    // Activate only once each turn."
+    NamedBehavior {
+        name: "Dark Knight's Greatsword",
+        make: || Box::new(DarkKnightsGreatsword::new()),
+    },
     // "When Sazh enters, you may search for a Bird or basic land card ... /
     // Whenever Sazh attacks, put a +1/+1 counter on target creature, then
     // double the number of +1/+1 counters on that creature."
@@ -2631,7 +2657,7 @@ impl CardBehavior for Ultros {
     fn trigger_instances(&self, kind: TriggerKind) -> u8 {
         if kind == TriggerKind::CastNoncreature { 2 } else { 1 }
     }
-    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, instance: u8, x: Option<u16>) -> bool {
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, instance: u8, _source: ObjId, x: Option<u16>) -> bool {
         if kind != TriggerKind::CastNoncreature {
             return true;
         }
@@ -3364,7 +3390,7 @@ impl CardBehavior for PrimaVista {
     fn triggers_on(&self, kind: TriggerKind) -> bool {
         kind == TriggerKind::CastNoncreature
     }
-    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, _source: ObjId, x: Option<u16>) -> bool {
         kind != TriggerKind::CastNoncreature || x.unwrap_or(0) >= 4
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
@@ -3967,7 +3993,7 @@ impl CardBehavior for Giott {
                 | TriggerKind::YourArtifactEnters
         )
     }
-    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, _source: ObjId, x: Option<u16>) -> bool {
         // The watched thing must actually be a Dwarf (creatures) or an
         // Equipment (artifacts); Giott's own arrival always counts.
         match kind {
@@ -4069,6 +4095,129 @@ impl CardBehavior for Beatrix {
             }
             _ => Resolution::Done,
         }
+    }
+}
+
+// ---------------------------------------------------------- per-turn state
+
+/// Vivi Ornitier: a once-a-turn burst of {U}/{R} in any split, sized by his
+/// power; noncreature spells grow him and singe the opponent.
+struct Vivi;
+
+impl CardBehavior for Vivi {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        let x = mtg_core::rules::derived_pt(g, source).0.max(0) as u8;
+        // One spec per split of X into {U} and {R}. X = 0 still yields the
+        // (0,0) spec — activating for nothing is legal, if pointless.
+        (0..=x)
+            .map(|u| {
+                AbilitySpec::new("")
+                    .once_per_turn()
+                    .your_turn()
+                    .mana_multi(vec![(Color::Blue, u), (Color::Red, x - u)])
+            })
+            .collect()
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+            g.lose_life(ctx.controller.opponent(), 1);
+        }
+    }
+}
+
+/// G'raha Tia: the Allagan Eye sees each turn's first casualty, once.
+struct GrahaTia;
+
+impl CardBehavior for GrahaTia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::SomethingDied
+    }
+    fn once_per_turn_trigger(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::SomethingDied
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        if kind != TriggerKind::SomethingDied {
+            return true;
+        }
+        let Some(v) = x else { return false };
+        let dead = ObjId(v);
+        let ty = g.card(dead).types;
+        dead != source
+            && g.objects.controller[dead.idx()] == g.objects.controller[source.idx()]
+            && (ty.has(TypeSet::CREATURE) || ty.has(TypeSet::ARTIFACT))
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::SomethingDied {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+    }
+}
+
+/// Hope Estheim: your end step converts the turn's life gain into opposing
+/// mill.
+struct HopeEstheim;
+
+impl CardBehavior for HopeEstheim {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EndStep || g.active != ctx.controller {
+            return;
+        }
+        let x = g.players[ctx.controller.idx()].life_gained_this_turn.max(0) as u32;
+        if x > 0 {
+            mtg_core::rules::mill_cards(g, ctx.controller.opponent(), x);
+        }
+    }
+}
+
+/// Dark Knight's Greatsword: the Equipment chassis, with an equip that costs
+/// blood instead of mana and works once a turn.
+struct DarkKnightsGreatsword(Equipment);
+
+impl DarkKnightsGreatsword {
+    fn new() -> Self {
+        DarkKnightsGreatsword(Equipment::job("{0}", (3, 0), "Knight"))
+    }
+}
+
+impl CardBehavior for DarkKnightsGreatsword {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("")
+            .pay_life(3)
+            .sorcery()
+            .once_per_turn()
+            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.0.resolve_activated(g, index, source, ctx)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        self.0.triggers_on(kind)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        self.0.resolve_trigger(g, kind, source, ctx)
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.0.static_pt_bonus(g, self_obj, other)
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        self.0.static_keyword_grant(g, self_obj, other)
+    }
+    fn granted_subtypes(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Vec<mtg_core::card::SubtypeId> {
+        self.0.granted_subtypes(g, self_obj, other)
     }
 }
 
@@ -4445,7 +4594,7 @@ impl CardBehavior for Gabranth {
     fn triggers_on(&self, kind: TriggerKind) -> bool {
         kind == TriggerKind::SomethingDied
     }
-    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, _source: ObjId, x: Option<u16>) -> bool {
         if kind != TriggerKind::SomethingDied {
             return true;
         }
@@ -4479,7 +4628,7 @@ impl CardBehavior for Sahagin {
     fn triggers_on(&self, kind: TriggerKind) -> bool {
         kind == TriggerKind::CastNoncreature
     }
-    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, _source: ObjId, x: Option<u16>) -> bool {
         kind != TriggerKind::CastNoncreature || x.unwrap_or(0) >= 4
     }
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
@@ -8141,7 +8290,7 @@ mod tests {
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
         // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Vivi Ornitier", 4)]).unwrap_err();
+        let err = crate::build_deck(&set.db, &[("Gilgamesh, Master-at-Arms", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -10349,6 +10498,75 @@ mod tests {
         // {2} with one land: unpayable — countered outright, no choice.
         assert!(mtg_core::rules::pending_choice(&g).is_none(), "no hollow decision");
         assert_eq!(g.zone_of(victim), ZoneKind::Graveyard, "swallowed");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn per_turn_state_gates_and_resets() {
+        let set = fin();
+
+        // Vivi: any-split mana burst, once a turn, own turn only.
+        let mut g = game(&set);
+        let vivi = put(&mut g, &set, "Vivi Ornitier", PlayerId::P0);
+        mtg_core::rules::put_plus_counters(&mut g, vivi, 2); // 0/3 -> power 2
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let splits: Vec<_> = legal_actions(&g, &c)
+            .iter()
+            .filter(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == vivi))
+            .cloned()
+            .collect();
+        assert_eq!(splits.len(), 3, "power two: UU, UR, RR");
+        let ur = splits
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { index: 1, .. }))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &ur);
+        let pool = g.players[PlayerId::P0.idx()].pool;
+        assert_eq!(pool.colored[Color::Blue as usize], 1);
+        assert_eq!(pool.colored[Color::Red as usize], 1);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == vivi)),
+            "once each turn"
+        );
+
+        // G'raha: first casualty draws, second does not; queue gate consumed
+        // even before resolution.
+        let mut g = game(&set);
+        let graha = put(&mut g, &set, "G'raha Tia", PlayerId::P0);
+        let a = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let b2 = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        let m = set.db.find_by_name("Mountain").unwrap();
+        for _ in 0..3 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        mtg_core::rules::destroy_permanent(&mut g, a);
+        mtg_core::rules::destroy_permanent(&mut g, b2);
+        assert_eq!(
+            g.zone(ZoneKind::PendingTrigger, PlayerId::P0).len(),
+            1,
+            "only the first death queued the Eye"
+        );
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "one draw");
+        let _ = graha;
+
+        // Hope: end step converts the turn's gains into mill.
+        let mut g = game(&set);
+        let hope = put(&mut g, &set, "Hope Estheim", PlayerId::P0);
+        for _ in 0..5 {
+            g.create_object(m, PlayerId::P1, ZoneKey::new(ZoneKind::Library, PlayerId::P1), false);
+        }
+        mtg_core::rules::gain_life(&mut g, PlayerId::P0, 3);
+        let id = set.db.find_by_name("Hope Estheim").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: hope, controller: PlayerId::P0, targets: vec![], x: 0 };
+        b.resolve_trigger(&mut g, TriggerKind::EndStep, hope, &ctx);
+        assert_eq!(g.library(PlayerId::P1).len(), 2, "milled three");
         g.assert_hash_consistent();
     }
 

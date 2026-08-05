@@ -545,6 +545,13 @@ pub struct AbilitySpec {
     /// ("{1}, {T}: Add one mana of any color" is five of these, one per
     /// color).
     pub adds_mana: Option<crate::mana::Color>,
+    /// Multi-mana variant ("add X in any combination of {U} and/or {R}" is
+    /// one spec per split). Non-empty implies a mana ability.
+    pub adds_mana_multi: Vec<(crate::mana::Color, u8)>,
+    /// "Activate only once each turn."
+    pub once_per_turn: bool,
+    /// "Activate only during your turn."
+    pub your_turn_only: bool,
 }
 
 impl AbilitySpec {
@@ -561,6 +568,9 @@ impl AbilitySpec {
             target_filters: Vec::new(),
             effects: Vec::new(),
             adds_mana: None,
+            adds_mana_multi: Vec::new(),
+            once_per_turn: false,
+            your_turn_only: false,
         }
     }
     pub fn tap(mut self) -> Self {
@@ -603,6 +613,18 @@ impl AbilitySpec {
     }
     pub fn mana(mut self, c: crate::mana::Color) -> Self {
         self.adds_mana = Some(c);
+        self
+    }
+    pub fn mana_multi(mut self, v: Vec<(crate::mana::Color, u8)>) -> Self {
+        self.adds_mana_multi = v;
+        self
+    }
+    pub fn once_per_turn(mut self) -> Self {
+        self.once_per_turn = true;
+        self
+    }
+    pub fn your_turn(mut self) -> Self {
+        self.your_turn_only = true;
         self
     }
 }
@@ -835,8 +857,21 @@ pub trait CardBehavior: Send + Sync {
     /// The intervening "if" (CR 603.4), checked with the event's payload as
     /// the trigger would fire. Returning false means this instance never
     /// goes on the stack at all.
-    fn trigger_fires(&self, _g: &Game, _kind: TriggerKind, _instance: u8, _x: Option<u16>) -> bool {
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        _source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
         true
+    }
+
+    /// "This ability triggers only once each turn" for `kind` — consumed at
+    /// queue time via the source's per-turn mark.
+    fn once_per_turn_trigger(&self, _kind: TriggerKind) -> bool {
+        false
     }
 
     /// Targets a triggered ability chooses as it goes on the stack (CR 603.3d).

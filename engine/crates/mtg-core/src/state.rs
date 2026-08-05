@@ -108,6 +108,7 @@ pub enum ObjField {
     StunCounters,
     CounterKeywords,
     Target2,
+    TurnMarks,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +119,7 @@ pub enum PlayerField {
     Poison,
     Lost,
     DrewFromEmpty,
+    LifeGainedThisTurn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +214,9 @@ pub struct PlayerState {
     pub lands_per_turn: u8,
     pub poison: u8,
     pub lost: bool,
+    /// Life gained this turn (CR 118 family: "the amount of life you gained
+    /// this turn"), after replacements. Reset at each turn's start.
+    pub life_gained_this_turn: i32,
     /// Set when a draw was attempted from an empty library; the loss is applied
     /// by state-based actions, not immediately (CR 104.3c).
     pub drew_from_empty: bool,
@@ -227,6 +232,7 @@ impl Default for PlayerState {
             poison: 0,
             lost: false,
             drew_from_empty: false,
+            life_gained_this_turn: 0,
         }
     }
 }
@@ -299,6 +305,9 @@ pub struct Objects {
     /// Keyword counters (CR 122.1f), stored as `Keywords` bits. Unlike
     /// `eot_keywords` these persist until removed.
     pub counter_keywords: Vec<u32>,
+    /// Per-turn bookkeeping bits ("activate only once each turn"), cleared
+    /// for every object at each turn's start.
+    pub turn_marks: Vec<u8>,
 }
 
 /// Packed `Target` encoding for the arena columns.
@@ -385,7 +394,9 @@ impl Objects {
         if e != (ObjId::NONE.0 as u64) << 8 {
             h ^= mix64(e ^ 0x1D8E_4E27_C47D_124F);
         }
-        let f = (self.stun_counters[i] as u64) | ((self.counter_keywords[i] as u64) << 8);
+        let f = (self.stun_counters[i] as u64)
+            | ((self.counter_keywords[i] as u64) << 8)
+            | ((self.turn_marks[i] as u64) << 40);
         if f != 0 {
             // Counters are rare; most objects pay nothing for this word.
             h ^= mix64(f ^ 0x7C3A_9D42_E1B5_66F7);
@@ -524,6 +535,7 @@ impl Game {
                     ObjField::StunCounters => self.objects.stun_counters[i] = old as u8,
                     ObjField::CounterKeywords => self.objects.counter_keywords[i] = old,
                     ObjField::Target2 => self.objects.target2[i] = old,
+                    ObjField::TurnMarks => self.objects.turn_marks[i] = old as u8,
                 }
             }
             TrailOp::Player { field, player, old } => {
@@ -534,6 +546,7 @@ impl Game {
                     PlayerField::Poison => p.poison = old as u8,
                     PlayerField::Lost => p.lost = old != 0,
                     PlayerField::DrewFromEmpty => p.drew_from_empty = old != 0,
+                    PlayerField::LifeGainedThisTurn => p.life_gained_this_turn = old,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -600,6 +613,7 @@ impl Game {
                 self.objects.stun_counters.truncate(n);
                 self.objects.counter_keywords.truncate(n);
                 self.objects.target2.truncate(n);
+                self.objects.turn_marks.truncate(n);
             }
         }
     }
@@ -637,6 +651,7 @@ impl Game {
             ObjField::StunCounters => self.objects.stun_counters[i] as u32,
             ObjField::CounterKeywords => self.objects.counter_keywords[i],
             ObjField::Target2 => self.objects.target2[i],
+            ObjField::TurnMarks => self.objects.turn_marks[i] as u32,
         };
         if old == new {
             return; // No-op writes must not grow the trail or perturb the hash.
@@ -672,6 +687,7 @@ impl Game {
             ObjField::StunCounters => o.stun_counters[i] = new as u8,
             ObjField::CounterKeywords => o.counter_keywords[i] = new,
             ObjField::Target2 => o.target2[i] = new,
+            ObjField::TurnMarks => o.turn_marks[i] = new as u8,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
     }
@@ -740,6 +756,7 @@ impl Game {
             PlayerField::Poison => p.poison as i32,
             PlayerField::Lost => p.lost as i32,
             PlayerField::DrewFromEmpty => p.drew_from_empty as i32,
+            PlayerField::LifeGainedThisTurn => p.life_gained_this_turn,
         };
         if old == new {
             return;
@@ -753,6 +770,7 @@ impl Game {
             PlayerField::Poison => p.poison = new as u8,
             PlayerField::Lost => p.lost = new != 0,
             PlayerField::DrewFromEmpty => p.drew_from_empty = new != 0,
+            PlayerField::LifeGainedThisTurn => p.life_gained_this_turn = new,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -782,6 +800,24 @@ impl Game {
     #[inline]
     pub fn set_drew_from_empty(&mut self, p: PlayerId, v: bool) {
         self.set_player(p, PlayerField::DrewFromEmpty, v as i32);
+    }
+    #[inline]
+    pub fn set_life_gained_this_turn(&mut self, p: PlayerId, v: i32) {
+        self.set_player(p, PlayerField::LifeGainedThisTurn, v);
+    }
+    #[inline]
+    pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
+        self.set_obj(obj, ObjField::TurnMarks, m as u32);
+    }
+    /// "Once each turn" consumed?
+    #[inline]
+    pub fn used_this_turn(&self, obj: ObjId) -> bool {
+        self.objects.turn_marks[obj.idx()] & 1 != 0
+    }
+    #[inline]
+    pub fn mark_used_this_turn(&mut self, obj: ObjId) {
+        let m = self.objects.turn_marks[obj.idx()];
+        self.set_turn_marks(obj, m | 1);
     }
 
     pub fn set_pool(&mut self, player: PlayerId, pool: ManaPool) {
@@ -967,6 +1003,7 @@ impl Game {
         o.stun_counters.push(0);
         o.counter_keywords.push(0);
         o.target2.push(TARGET_NONE);
+        o.turn_marks.push(0);
         self.trail.ops.push(TrailOp::ObjCreate);
 
         self.zones[slot].push(id);
@@ -1309,6 +1346,11 @@ impl Game {
                 PlayerField::DrewFromEmpty,
                 ps.drew_from_empty as i32,
             ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::LifeGainedThisTurn,
+                ps.life_gained_this_turn,
+            ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }
         h = h.wrapping_add(global_hash(GlobalField::Turn, self.turn as u32));
@@ -1369,7 +1411,7 @@ impl Game {
              &self.objects.ability_kind, &self.objects.ability_source,
              &self.objects.x_value, &self.objects.combat_order,
              (&self.objects.stun_counters, &self.objects.counter_keywords,
-              &self.objects.target2)),
+              &self.objects.target2, &self.objects.turn_marks)),
             self.zones,
             self.players.iter().map(|p| (p.life, p.pool, p.lands_played, p.lost)).collect::<Vec<_>>(),
             self.turn,

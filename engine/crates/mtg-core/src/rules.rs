@@ -138,6 +138,13 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
     if !b.triggers_on(kind) {
         return Vec::new();
     }
+    // "This ability triggers only once each turn": consumed at queue time —
+    // a second qualifying event the same turn creates nothing, even before
+    // the first copy resolves.
+    let once = b.once_per_turn_trigger(kind);
+    if once && g.used_this_turn(source) {
+        return Vec::new();
+    }
 
     // A card may have several triggered abilities for the same event (Ultros
     // has two cast triggers with different thresholds). Each instance is its
@@ -160,7 +167,7 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
         // The intervening "if" is checked as the trigger would fire
         // (CR 603.4): a condition that is false with the event's payload
         // means no ability exists at all.
-        if !b.trigger_fires(g, kind, instance, x) {
+        if !b.trigger_fires(g, kind, instance, source, x) {
             continue;
         }
         for _copy in 0..=extra {
@@ -193,6 +200,9 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
             }
             out.push(ability);
         }
+    }
+    if once && !out.is_empty() {
+        g.mark_used_this_turn(source);
     }
     out
 }
@@ -369,6 +379,10 @@ pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
         }
     }
     g.gain_life(p, amount);
+    if amount > 0 {
+        let cur = g.players[p.idx()].life_gained_this_turn;
+        g.set_life_gained_this_turn(p, cur + amount);
+    }
     if amount <= 0 || !g.profile.has_custom_behavior {
         return;
     }
@@ -1399,6 +1413,14 @@ fn begin_step(g: &mut Game) {
             }
         }
         Step::Untap => {
+            // Turn boundary: per-turn marks and life-gained counters reset
+            // for everyone, not just the active player.
+            for i in 0..g.objects.len() {
+                g.set_turn_marks(ObjId(i as u16), 0);
+            }
+            for p in [PlayerId::P0, PlayerId::P1] {
+                g.set_life_gained_this_turn(p, 0);
+            }
             let ap = g.active;
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
             for o in objs {
