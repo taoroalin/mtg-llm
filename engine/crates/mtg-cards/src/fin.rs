@@ -2481,6 +2481,36 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Chaos, the Endless",
         make: || Box::new(GarlandKnightOfCornelia),
     },
+    // "When Terra enters, mill five cards. Put up to one enchantment card
+    // milled this way into your hand. / Trance — {4}{R}{G}, {T}: Exile
+    // Terra, then return it transformed. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Terra, Magical Adept",
+        make: || Box::new(TerraMagicalAdept),
+    },
+    // "I, II, III — Create a token copy of target nonlegendary enchantment
+    // you control; haste; up to three lore counters if a Saga; sacrifice it
+    // at the beginning of your next end step. / IV — Add two of each color.
+    // Exile Esper Terra, then return it front face up."
+    NamedBehavior {
+        name: "Esper Terra",
+        make: || Box::new(EsperTerra),
+    },
+    // "Tiered. Until end of turn, target creature you control gains 'When
+    // this creature dies, return it to the battlefield tapped' and has the
+    // chosen base power and toughness: Galian Beast {0} 3/2, Death Gigas
+    // {1} 5/2, Hellmasker {3} 7/2."
+    NamedBehavior {
+        name: "Vincent's Limit Break",
+        make: || Box::new(VincentsLimitBreak),
+    },
+    // "I — Return each creature that isn't a Kraken, Leviathan, Merfolk,
+    // Octopus, or Serpent to its owner's hand. / II, III — Until end of
+    // turn, whenever one of those attacks, draw a card. / Ward {2}"
+    NamedBehavior {
+        name: "Summon: Leviathan",
+        make: || Box::new(SummonLeviathan),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -15086,6 +15116,300 @@ impl CardBehavior for GarlandKnightOfCornelia {
     }
 }
 
+// ----------------------------------------------- Terra, limit breaks, seas
+
+/// Terra, Magical Adept: an entry mill that fishes for enchantments, and
+/// the Trance ritual.
+struct TerraMagicalAdept;
+
+impl CardBehavior for TerraMagicalAdept {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let p = ctx.controller;
+        let before = g.zone(ZoneKind::Graveyard, p).len();
+        mtg_core::rules::mill_cards(g, p, 5);
+        let milled = g.zone(ZoneKind::Graveyard, p).len() - before;
+        let any_enchantment = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .rev()
+            .take(milled)
+            .any(|&o| g.card(o).types.has(TypeSet::ENCHANTMENT));
+        if !any_enchantment {
+            return Resolution::Done;
+        }
+        // The milled cards are the newest graveyard entries; the pick
+        // stage re-derives them by count.
+        Resolution::NeedsChoice { player: p, stage: milled as u16 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.objects.controller[source.idx()];
+        let mut picks: Vec<Pick> = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .rev()
+            .take(stage as usize)
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::ENCHANTMENT))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "up to one"
+        picks
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.zone_of(o) == ZoneKind::Graveyard {
+                let owner = g.objects.owner[o.idx()];
+                mtg_core::rules::leave_graveyard(
+                    g,
+                    o,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
+                );
+            }
+        }
+        Resolution::Done
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{R}{G}").tap().sorcery()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 {
+            dominant_flip(g, source);
+        }
+    }
+}
+
+/// Esper Terra: three chapters of enchantment echoes, then a rainbow
+/// burst and home.
+struct EsperTerra;
+
+impl CardBehavior for EsperTerra {
+    fn saga_chapters(&self) -> u8 {
+        4
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn trigger_targets(&self, g: &Game, kind: TriggerKind, source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Chapter && g.objects.x_value[source.idx()] <= 3 {
+            vec![TargetRequirement::new(TargetKind::Permanent).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::Chapter {
+            return true;
+        }
+        t.object().is_some_and(|o| {
+            g.card(o).types.has(TypeSet::ENCHANTMENT)
+                && !g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+        })
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        match ctx.x {
+            1..=3 => {
+                let Some(t) = ctx.target(0).object() else { return };
+                if !g.on_battlefield(t) {
+                    return;
+                }
+                let card = g.objects.card[t.idx()];
+                let copy = mtg_core::rules::token_copy(g, card, ctx.controller, false);
+                g.add_counter_keywords(copy, Keywords::HASTE);
+                g.add_flag(copy, mtg_core::state::ObjFlags::SAC_AT_END_STEP);
+                mtg_core::rules::on_permanent_entered(g, copy);
+                // "If it's a Saga, put up to three lore counters on it" —
+                // collapsed to all three, each queuing its crossed chapter.
+                if g.card(copy).supertypes.has(mtg_core::card::SuperTypes::SAGA) {
+                    for _ in 0..3 {
+                        ClashOfTheEikons::add_lore(g, copy);
+                    }
+                }
+            }
+            4 => {
+                let p = ctx.controller;
+                let mut pool = g.players[p.idx()].pool;
+                for c in mtg_core::mana::COLORS {
+                    pool.add(c, 2);
+                }
+                g.set_pool(p, pool);
+                warden_return(g, source);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Vincent's Limit Break: pick the beast — a chosen base body until end
+/// of turn, and a death that is only a nap.
+struct VincentsLimitBreak;
+
+impl VincentsLimitBreak {
+    const BODIES: [(u8, i16, i16); 3] = [(0, 3, 2), (1, 5, 2), (3, 7, 2)];
+}
+
+impl CardBehavior for VincentsLimitBreak {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        3
+    }
+    fn mode_cost(&self, _g: &Game, _source: ObjId, mode: u8) -> Option<mtg_core::mana::ManaCost> {
+        let mut c = mtg_core::mana::ManaCost::parse("{1}{B}").unwrap_or_default();
+        c.generic = c.generic.saturating_add(Self::BODIES[mode as usize].0);
+        Some(c)
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, _mode: u8) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature).yours()]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) {
+            return;
+        }
+        let mode = g.spell_mode(ctx.source) as usize;
+        let (_, bp, bt) = Self::BODIES[mode];
+        // "Has the chosen base power and toughness" until end of turn:
+        // pinned via the until-end-of-turn pump relative to the current
+        // base — exact while nothing else sets its base this turn.
+        let cur_p = g.objects.base_power[t.idx()];
+        let cur_t = g.objects.base_toughness[t.idx()];
+        let eot_p = g.objects.eot_power[t.idx()];
+        let eot_t = g.objects.eot_toughness[t.idx()];
+        g.pump_until_eot(t, bp - cur_p - eot_p, bt - cur_t - eot_t);
+        // The granted dies-rider rides a floating death watcher, expiring
+        // at cleanup with the rest of the grant.
+        let card = g.objects.card[ctx.source.idx()];
+        mtg_core::rules::arm_death_watcher(g, card, ctx.controller, t);
+        mtg_core::rules::state_based_actions(g);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Reflexive
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Reflexive {
+            return;
+        }
+        // "When this creature dies, return it to the battlefield tapped."
+        // The consumed watcher (ability_source) still holds the watched id.
+        let watcher = g.objects.ability_source[ctx.source.idx()];
+        let dead = ObjId(g.objects.x_value[watcher.idx()]);
+        let _ = source;
+        if g.zone_of(dead) != ZoneKind::Graveyard {
+            return;
+        }
+        let owner = g.objects.owner[dead.idx()];
+        mtg_core::rules::leave_graveyard(
+            g,
+            dead,
+            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+        );
+        g.set_controller(dead, owner);
+        g.add_flag(dead, mtg_core::state::ObjFlags::TAPPED);
+        g.add_flag(dead, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(dead, ts);
+        mtg_core::rules::on_permanent_entered(g, dead);
+    }
+}
+
+/// Summon: Leviathan: the tide goes out on everyone who doesn't belong to
+/// the sea, and while the song lasts, the sea's attacks draw cards.
+struct SummonLeviathan;
+
+impl SummonLeviathan {
+    fn of_the_sea(g: &Game, o: ObjId) -> bool {
+        ["Kraken", "Leviathan", "Merfolk", "Octopus", "Serpent"]
+            .iter()
+            .any(|t| has_subtype(g, o, t))
+    }
+}
+
+impl CardBehavior for SummonLeviathan {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::Chapter | TriggerKind::Attacks)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::Chapter => match ctx.x {
+                1 => {
+                    let landlubbers: Vec<ObjId> = g
+                        .battlefield()
+                        .iter()
+                        .copied()
+                        .filter(|&o| g.is_creature(o) && !Self::of_the_sea(g, o))
+                        .collect();
+                    for o in landlubbers {
+                        let owner = g.objects.owner[o.idx()];
+                        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                    }
+                }
+                2 | 3 => {
+                    // Arm the song until end of turn.
+                    if g.on_battlefield(source) {
+                        g.grant_keywords_until_eot(source, Keywords::TRIBE_ATTACK_DRAW);
+                    }
+                }
+                _ => {}
+            },
+            TriggerKind::Attacks => {
+                // Leviathan's own attack under the song also draws.
+                if mtg_core::rules::derived_keywords(g, source).has(Keywords::TRIBE_ATTACK_DRAW)
+                    && Self::of_the_sea(g, source)
+                {
+                    mtg_core::rules::draw_card(g, ctx.controller);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn attacks_watcher(&self, g: &Game, self_obj: ObjId, attacker: ObjId) -> bool {
+        // "Whenever a <sea tribe> creature attacks" while the song lasts —
+        // other attackers route through the third-party watcher.
+        attacker != self_obj
+            && mtg_core::rules::derived_keywords(g, self_obj).has(Keywords::TRIBE_ATTACK_DRAW)
+            && g.controller(attacker) == g.controller(self_obj)
+            && Self::of_the_sea(g, attacker)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        // Third-party attack watches arrive as Attacks triggers with the
+        // attacker in the payload; the default path calls resolve_trigger.
+        if kind == TriggerKind::Attacks && ctx.x != 0 && ObjId(ctx.x as u16) != source {
+            if mtg_core::rules::derived_keywords(g, source).has(Keywords::TRIBE_ATTACK_DRAW) {
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+            return Resolution::Done;
+        }
+        self.resolve_trigger(g, kind, source, ctx);
+        Resolution::Done
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -23596,6 +23920,141 @@ mod tests {
         assert_eq!(g.zone_of(garland), ZoneKind::Library);
         assert_eq!(g.objects.pos[garland.idx()], 0, "the bottom");
         assert_eq!(g.card(garland).name, "Garland, Knight of Cornelia", "front face");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn terra_fishes_and_esper_terra_echoes() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let echo_src = put(&mut g, &set, "A Realm Reborn", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let bait = lib_card(&mut g, &set, "Ride the Shoopuf", PlayerId::P0); // enchantment on top
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P1);
+        }
+        let terra = enter(&mut g, &set, "Terra, Magical Adept", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, bait);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(bait), ZoneKind::Hand, "fished from the mill");
+
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        g.clear_flag(terra, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let c = ConstraintSet::new();
+        let trance = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == terra))
+            .expect("Trance")
+            .clone();
+        apply_action(&mut g, &trance);
+        // Chapter I auto-targets the only nonlegendary enchantment.
+        resolve_stack(&mut g);
+        assert_eq!(g.card(terra).name, "Esper Terra");
+        let _ = echo_src;
+        let copies = g
+            .permanents_of(PlayerId::P0)
+            .filter(|&o| g.card(o).name == "A Realm Reborn")
+            .count();
+        assert_eq!(copies, 2, "the echo stands beside the original");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn limit_break_makes_a_beast_that_naps() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let spell = g.create_object(
+            set.db.find_by_name("Vincent's Limit Break").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        // Hellmasker: mode 2, {1}{B} plus {3}.
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 2, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(cactuar)]))
+            .expect("Hellmasker tier")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(mtg_core::rules::derived_pt(&g, cactuar), (7, 2), "the chosen body");
+
+        // It dies this turn: only a nap.
+        mtg_core::rules::destroy_permanent(&mut g, cactuar);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(cactuar), "back up");
+        assert!(g.has_flag(cactuar, mtg_core::state::ObjFlags::TAPPED), "tapped");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn leviathan_sends_the_tide_out_and_sings() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let levi = put(&mut g, &set, "Summon: Leviathan", PlayerId::P0);
+        let lubber = put(&mut g, &set, "Cactuar", PlayerId::P1);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        mtg_core::rules::queue_trigger(&mut g, levi, TriggerKind::Chapter, Some(1));
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(lubber), ZoneKind::Hand, "the tide went out");
+        assert!(g.on_battlefield(levi), "the Leviathan stays");
+
+        // Chapter II arms the song; its own attack draws.
+        mtg_core::rules::queue_trigger(&mut g, levi, TriggerKind::Chapter, Some(2));
+        resolve_stack(&mut g);
+        let before = g.hand(PlayerId::P0).len();
+        mtg_core::rules::queue_trigger(&mut g, levi, TriggerKind::Attacks, None);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), before + 1, "the song pays");
         g.assert_hash_consistent();
     }
 

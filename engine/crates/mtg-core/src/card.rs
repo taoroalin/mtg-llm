@@ -135,6 +135,10 @@ keywords! {
     // Likewise a marker, not a printed keyword: "can't be blocked this
     // turn", granted until end of turn.
     UNBLOCKABLE   = 22, "Can't be blocked";
+    // Marker: "until end of turn, whenever a <tribe> creature attacks, draw
+    // a card" is armed by granting this to the watcher until end of turn
+    // (Summon: Leviathan's chapters II/III).
+    TRIBE_ATTACK_DRAW = 23, "Tribal attack draw";
 }
 
 impl Keywords {
