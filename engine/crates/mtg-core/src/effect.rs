@@ -107,10 +107,14 @@ pub enum TriggerKind {
     /// Beginning of the watcher's controller's precombat main phase
     /// ("your first main phase" — Sidequest: Raise a Chocobo).
     FirstMain = 26,
+    /// An opponent of the watcher's controller lost life. `ResolveCtx::x`
+    /// is the amount; fired via `rules::lose_life` (Kefka, Ruler of Ruin's
+    /// "whenever an opponent loses life during your turn").
+    OpponentLostLife = 27,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 26] = [
+    pub const ALL: [TriggerKind; 27] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -137,6 +141,7 @@ impl TriggerKind {
         TriggerKind::LeftGraveyard,
         TriggerKind::EndCombat,
         TriggerKind::FirstMain,
+        TriggerKind::OpponentLostLife,
     ];
 
     #[inline(always)]
@@ -168,6 +173,7 @@ impl TriggerKind {
             24 => Some(TriggerKind::LeftGraveyard),
             25 => Some(TriggerKind::EndCombat),
             26 => Some(TriggerKind::FirstMain),
+            27 => Some(TriggerKind::OpponentLostLife),
             _ => None,
         }
     }
@@ -200,6 +206,7 @@ impl TriggerKind {
             TriggerKind::LeftGraveyard => "cards left the graveyard",
             TriggerKind::EndCombat => "at end of combat",
             TriggerKind::FirstMain => "at the first main phase",
+            TriggerKind::OpponentLostLife => "an opponent lost life",
         }
     }
 }
@@ -473,7 +480,7 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                     }
                 }
                 if let Some(p) = vp {
-                    g.lose_life(p, amt);
+                    crate::rules::lose_life(g, p, amt);
                     dealt += amt;
                 }
             }
@@ -491,7 +498,7 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
         }
         Effect::LoseLife { amount, to } => {
             for p in resolve_scope_players(ctx, *to) {
-                g.lose_life(p, *amount);
+                crate::rules::lose_life(g, p, *amount);
             }
         }
         Effect::DrawCards { count, who } => {
@@ -911,6 +918,13 @@ pub trait CardBehavior: Send + Sync {
         _source: ObjId,
         _ctx: &ResolveCtx,
     ) {
+    }
+
+    /// "If a <filter> you control would deal damage to a permanent or
+    /// player, it deals double that damage instead" (Trance Kuja's Flare
+    /// Star). Consulted in the damage replacement chain for every source.
+    fn doubles_damage_from(&self, _g: &Game, _self_obj: ObjId, _source: ObjId) -> bool {
+        false
     }
 
     /// A behavior-side state check run in the state-based-action loop

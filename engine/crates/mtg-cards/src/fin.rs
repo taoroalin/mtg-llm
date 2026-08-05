@@ -2425,6 +2425,62 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Phoenix, Warden of Fire",
         make: || Box::new(PhoenixWardenOfFire),
     },
+    // "At the beginning of your end step, create a tapped 0/1 black Wizard
+    // creature token ... Then if you control four or more Wizards,
+    // transform Kuja."
+    NamedBehavior {
+        name: "Kuja, Genome Sorcerer",
+        make: || Box::new(KujaGenomeSorcerer),
+    },
+    // "Flare Star — If a Wizard you control would deal damage to a
+    // permanent or player, it deals double that damage instead."
+    NamedBehavior {
+        name: "Trance Kuja, Fate Defied",
+        make: || Box::new(TranceKujaFateDefied),
+    },
+    // "Whenever Kefka enters or attacks, each player discards a card. Then
+    // you draw a card for each card type among cards discarded this way. /
+    // {8}: Each opponent sacrifices a permanent of their choice. Transform
+    // Kefka. Activate only as a sorcery."
+    NamedBehavior {
+        name: "Kefka, Court Mage",
+        make: || Box::new(KefkaCourtMage),
+    },
+    // "Whenever an opponent loses life during your turn, you draw that many
+    // cards."
+    NamedBehavior {
+        name: "Kefka, Ruler of Ruin",
+        make: || Box::new(KefkaRulerOfRuin),
+    },
+    // "Whenever Sephiroth enters or attacks, you may sacrifice another
+    // creature. If you do, draw a card. / Whenever another creature dies,
+    // target opponent loses 1 life and you gain 1 life. If this is the
+    // fourth time this ability has resolved this turn, transform."
+    NamedBehavior {
+        name: "Sephiroth, Fabled SOLDIER",
+        make: || Box::new(SephirothFabledSoldier),
+    },
+    // "Super Nova — As this transforms, you get an emblem with 'Whenever a
+    // creature dies, target opponent loses 1 life and you gain 1 life.' /
+    // Whenever Sephiroth attacks, you may sacrifice any number of other
+    // creatures. If you do, draw that many cards."
+    NamedBehavior {
+        name: "Sephiroth, One-Winged Angel",
+        make: || Box::new(SephirothFabledSoldier),
+    },
+    // "Whenever you cast a noncreature spell, surveil 1. / {3}{B}{B}{R}{R}:
+    // Return this card from your graveyard to the battlefield transformed.
+    // Activate only as a sorcery."
+    NamedBehavior {
+        name: "Garland, Knight of Cornelia",
+        make: || Box::new(GarlandKnightOfCornelia),
+    },
+    // "Flying / When Chaos dies, put it on the bottom of its owner's
+    // library."
+    NamedBehavior {
+        name: "Chaos, the Endless",
+        make: || Box::new(GarlandKnightOfCornelia),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -2584,7 +2640,7 @@ impl CardBehavior for JudgmentBolt {
         let controller = g.controller(victim);
         let x = count_equipment(g, ctx.controller) as i32;
         apply_effect(g, ctx, &Effect::DealDamage { amount: 5, to: Scope::Target(0) });
-        g.lose_life(controller, x);
+        mtg_core::rules::lose_life(g, controller, x);
     }
 }
 
@@ -2838,7 +2894,7 @@ impl CardBehavior for BarretWallace {
         if equipped > 0 {
             // The defending player is the non-active player in a two-player
             // game; Barret attacks on his controller's turn.
-            g.lose_life(ctx.controller.opponent(), equipped as i32);
+            mtg_core::rules::lose_life(g, ctx.controller.opponent(), equipped as i32);
         }
     }
 }
@@ -2934,7 +2990,7 @@ impl CardBehavior for DarkConfidant {
         };
         let mv = g.card(top).mana_cost.mana_value() as i32;
         mtg_core::rules::draw_card(g, ctx.controller);
-        g.lose_life(ctx.controller, mv);
+        mtg_core::rules::lose_life(g, ctx.controller, mv);
     }
 }
 
@@ -3469,7 +3525,7 @@ struct Malboro;
 
 impl Malboro {
     fn aftermath(g: &mut Game, victim: PlayerId) {
-        g.lose_life(victim, 2);
+        mtg_core::rules::lose_life(g, victim, 2);
         for _ in 0..3 {
             let Some(&top) = g.library(victim).last() else { break };
             g.move_to_zone(top, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, victim));
@@ -5369,7 +5425,7 @@ impl CardBehavior for NamazuTrader {
     ) -> Resolution {
         match kind {
             TriggerKind::EntersBattlefield => {
-                g.lose_life(ctx.controller, 1);
+                mtg_core::rules::lose_life(g, ctx.controller, 1);
                 apply_effect(
                     g,
                     ctx,
@@ -5621,7 +5677,7 @@ impl CardBehavior for Golbez {
                     mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
                 );
                 if Self::artifacts(g, ctx.controller) >= 8 {
-                    g.lose_life(ctx.controller.opponent(), power);
+                    mtg_core::rules::lose_life(g, ctx.controller.opponent(), power);
                 }
                 Resolution::Done
             }
@@ -5790,7 +5846,7 @@ impl CardBehavior for Vivi {
     fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
         if kind == TriggerKind::CastNoncreature && g.on_battlefield(source) {
             mtg_core::rules::put_plus_counters(g, source, 1);
-            g.lose_life(ctx.controller.opponent(), 1);
+            mtg_core::rules::lose_life(g, ctx.controller.opponent(), 1);
         }
     }
 }
@@ -9045,7 +9101,7 @@ impl CardBehavior for SeymourFlux {
     }
     fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
         if matches!(pick, Pick::Index(0)) {
-            g.lose_life(ctx.controller, 1);
+            mtg_core::rules::lose_life(g, ctx.controller, 1);
             mtg_core::rules::draw_card(g, ctx.controller);
             let src = g.objects.ability_source[ctx.source.idx()];
             if g.on_battlefield(src) {
@@ -9616,7 +9672,7 @@ impl CardBehavior for NinjasBlades {
             let mv = g.card(o).mana_cost.mana_value() as i32;
             discard(g, o);
             // Two players: the damaged player is the opponent.
-            g.lose_life(ctx.controller.opponent(), mv);
+            mtg_core::rules::lose_life(g, ctx.controller.opponent(), mv);
             mtg_core::rules::state_based_actions(g);
         }
         Resolution::Done
@@ -11905,7 +11961,7 @@ impl CardBehavior for KainTraitorousDragoon {
             let t = mtg_core::rules::token_copy(g, card, ctx.controller, true);
             mtg_core::rules::on_permanent_entered(g, t);
         }
-        g.lose_life(ctx.controller, amt);
+        mtg_core::rules::lose_life(g, ctx.controller, amt);
         mtg_core::rules::state_based_actions(g);
     }
 }
@@ -13344,7 +13400,7 @@ impl CardBehavior for FangFearlessLCie {
             return;
         }
         mtg_core::rules::draw_card(g, ctx.controller);
-        g.lose_life(ctx.controller, 1);
+        mtg_core::rules::lose_life(g, ctx.controller, 1);
         mtg_core::rules::state_based_actions(g);
     }
 }
@@ -14619,6 +14675,414 @@ impl CardBehavior for PhoenixWardenOfFire {
                 Resolution::Done
             }
         }
+    }
+}
+
+// ---------------------------------------------------------- villain pairs
+
+/// Kuja, Genome Sorcerer: a nightly Wizard, and at four the trance takes
+/// hold.
+struct KujaGenomeSorcerer;
+
+impl CardBehavior for KujaGenomeSorcerer {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EndStep || g.active != ctx.controller || !g.on_battlefield(source)
+        {
+            return;
+        }
+        apply_effect(
+            g,
+            ctx,
+            &Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You },
+        );
+        let wizards = g
+            .creatures_of(ctx.controller)
+            .filter(|&o| has_subtype(g, o, "Wizard"))
+            .count();
+        if wizards >= 4 {
+            mtg_core::rules::transform(g, source);
+        }
+    }
+}
+
+/// Trance Kuja, Fate Defied: Flare Star — your Wizards hit twice as hard.
+struct TranceKujaFateDefied;
+
+impl CardBehavior for TranceKujaFateDefied {
+    fn doubles_damage_from(&self, g: &Game, self_obj: ObjId, source: ObjId) -> bool {
+        g.on_battlefield(source)
+            && g.controller(source) == g.controller(self_obj)
+            && has_subtype(g, source, "Wizard")
+    }
+}
+
+/// Kefka, Court Mage: a discard-and-profit court trick on entry and
+/// attack, and an {8} coup that ruins everyone else's board on the way to
+/// godhood.
+struct KefkaCourtMage;
+
+impl KefkaCourtMage {
+    /// Stage 1: controller's discard. Stage 2: opponent's (the first
+    /// discard's card types ride the trigger object's eot_toughness).
+    /// Stage 3: the {8} sacrifice pick, by the opponent.
+    const COUP: u16 = 3;
+}
+
+impl CardBehavior for KefkaCourtMage {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let me = ctx.controller;
+        if !g.hand(me).is_empty() {
+            return Resolution::NeedsChoice { player: me, stage: 1 };
+        }
+        if !g.hand(me.opponent()).is_empty() {
+            return Resolution::NeedsChoice { player: me.opponent(), stage: 2 };
+        }
+        Resolution::Done
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let me = g.objects.controller[source.idx()];
+        match stage {
+            1 => g.hand(me).iter().copied().map(Pick::Object).collect(),
+            2 => g.hand(me.opponent()).iter().copied().map(Pick::Object).collect(),
+            _ => g
+                .permanents_of(me.opponent())
+                .map(Pick::Object)
+                .collect(),
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let me = ctx.controller;
+        match stage {
+            1 => {
+                let mut types = TypeSet(0);
+                if let Pick::Object(o) = pick {
+                    if g.zone_of(o) == ZoneKind::Hand {
+                        types = g.card(o).types;
+                        let owner = g.objects.owner[o.idx()];
+                        g.move_to_zone(
+                            o,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner),
+                        );
+                    }
+                }
+                g.set_eot_toughness(ctx.source, types.0 as i16);
+                if !g.hand(me.opponent()).is_empty() {
+                    return Resolution::NeedsChoice { player: me.opponent(), stage: 2 };
+                }
+                let n = types.0.count_ones();
+                for _ in 0..n {
+                    mtg_core::rules::draw_card(g, me);
+                }
+                Resolution::Done
+            }
+            2 => {
+                let mut types = TypeSet(g.objects.eot_toughness[ctx.source.idx()] as u16);
+                if let Pick::Object(o) = pick {
+                    if g.zone_of(o) == ZoneKind::Hand {
+                        types = types.union(g.card(o).types);
+                        let owner = g.objects.owner[o.idx()];
+                        g.move_to_zone(
+                            o,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner),
+                        );
+                    }
+                }
+                let n = types.0.count_ones();
+                for _ in 0..n {
+                    mtg_core::rules::draw_card(g, me);
+                }
+                Resolution::Done
+            }
+            _ => {
+                // The coup: their sacrifice, then godhood.
+                if let Pick::Object(o) = pick {
+                    if g.on_battlefield(o) {
+                        mtg_core::rules::sacrifice_permanent(g, o);
+                    }
+                }
+                let kefka = g.objects.ability_source[ctx.source.idx()];
+                if g.on_battlefield(kefka) {
+                    mtg_core::rules::transform(g, kefka);
+                }
+                Resolution::Done
+            }
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{8}").sorcery()]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if index != 0 {
+            return Resolution::Done;
+        }
+        let opp = ctx.controller.opponent();
+        if g.permanents_of(opp).next().is_none() {
+            if g.on_battlefield(source) {
+                mtg_core::rules::transform(g, source);
+            }
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: opp, stage: Self::COUP }
+    }
+}
+
+/// Kefka, Ruler of Ruin: every drop of an opponent's blood on your turn
+/// is a card.
+struct KefkaRulerOfRuin;
+
+impl CardBehavior for KefkaRulerOfRuin {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::OpponentLostLife
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // "During your turn" — intervening if (CR 603.4).
+        kind != TriggerKind::OpponentLostLife || g.active == g.controller(source)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::OpponentLostLife {
+            return;
+        }
+        let me = g.objects.controller[source.idx()];
+        if g.active != me {
+            return;
+        }
+        for _ in 0..ctx.x {
+            mtg_core::rules::draw_card(g, me);
+        }
+    }
+}
+
+/// Sephiroth, Fabled SOLDIER // One-Winged Angel: one struct, both faces.
+/// The soldier feeds on deaths and, at the fourth toll of the bell in one
+/// turn, ascends — leaving a Super Nova emblem behind.
+struct SephirothFabledSoldier;
+
+impl SephirothFabledSoldier {
+    /// Per-turn resolution counter in x_value, turn-tagged so stale counts
+    /// from earlier turns read as zero: (turn & 0xFF) << 8 | count.
+    fn bump_toll(g: &mut Game, o: ObjId) -> u16 {
+        let tag = (g.turn as u16 & 0xFF) << 8;
+        let v = g.objects.x_value[o.idx()];
+        let count = if v & 0xFF00 == tag { (v & 0xFF) + 1 } else { 1 };
+        g.set_x_value(o, tag | count.min(0xFF));
+        count
+    }
+}
+
+impl CardBehavior for SephirothFabledSoldier {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield
+                | TriggerKind::Attacks
+                | TriggerKind::SomethingDied
+                | TriggerKind::Reflexive
+        )
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        match kind {
+            // "Whenever ANOTHER creature dies" — front face only.
+            TriggerKind::SomethingDied => {
+                g.card(source).transforms_into.is_some()
+                    && x.is_some_and(|id| {
+                        let dead = ObjId(id);
+                        dead != source && g.card(dead).types.has(TypeSet::CREATURE)
+                    })
+            }
+            _ => true,
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let me = ctx.controller;
+        match kind {
+            TriggerKind::EntersBattlefield | TriggerKind::Attacks => {
+                // "You may sacrifice another creature. If you do, draw" —
+                // the angel's attack version sacrifices any number instead.
+                let winged = g.card(source).transforms_into.is_none();
+                let any = g.creatures_of(me).any(|o| o != source);
+                if !any {
+                    return Resolution::Done;
+                }
+                let _ = winged;
+                Resolution::NeedsChoice { player: me, stage: 1 }
+            }
+            TriggerKind::SomethingDied => {
+                // "Target opponent loses 1 life and you gain 1 life." In two
+                // players the target is forced; collapsed to resolution.
+                mtg_core::rules::lose_life(g, me.opponent(), 1);
+                mtg_core::rules::gain_life(g, me, 1);
+                mtg_core::rules::state_based_actions(g);
+                if g.on_battlefield(source) && g.card(source).transforms_into.is_some() {
+                    let toll = Self::bump_toll(g, source);
+                    if toll == 4 {
+                        // Super Nova: the ascension mints the emblem.
+                        mtg_core::rules::transform(g, source);
+                        let angel = g.objects.card[source.idx()];
+                        mtg_core::rules::arm_emblem(g, angel, me);
+                    }
+                }
+                Resolution::Done
+            }
+            TriggerKind::Reflexive => {
+                // The emblem: a creature died. Same drain as the soldier's.
+                mtg_core::rules::lose_life(g, me.opponent(), 1);
+                mtg_core::rules::gain_life(g, me, 1);
+                mtg_core::rules::state_based_actions(g);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let src = g.objects.ability_source[source.idx()];
+        let anchor = if src.is_some() { src } else { source };
+        let me = g.objects.controller[source.idx()];
+        let mut picks: Vec<Pick> = g
+            .creatures_of(me)
+            .filter(|&o| o != anchor)
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let me = ctx.controller;
+        let seph = g.objects.ability_source[ctx.source.idx()];
+        match pick {
+            Pick::Object(o) if g.on_battlefield(o) => {
+                mtg_core::rules::sacrifice_permanent(g, o);
+                mtg_core::rules::draw_card(g, me);
+                // The angel keeps feeding ("any number"); the soldier stops
+                // at one.
+                let winged =
+                    g.on_battlefield(seph) && g.card(seph).transforms_into.is_none();
+                if winged && g.creatures_of(me).any(|c| c != seph) {
+                    return Resolution::NeedsChoice { player: me, stage: stage + 1 };
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
+/// Garland, Knight of Cornelia // Chaos, the Endless: one struct, both
+/// faces. Garland surveils on your noncreature spells and climbs out of
+/// the grave as Chaos; Chaos's death is only ever a return to the deck.
+struct GarlandKnightOfCornelia;
+
+impl CardBehavior for GarlandKnightOfCornelia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::CastNoncreature | TriggerKind::Dies)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::CastNoncreature => {
+                if g.library(ctx.controller).is_empty() || !g.on_battlefield(source) {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::Dies => {
+                // "When CHAOS dies, put it on the bottom of its owner's
+                // library" — died-as stamp tells the faces apart.
+                let died_as = g.objects.eot_toughness[ctx.source.idx()] as u16;
+                let chaos = g.db.find_by_name("Chaos, the Endless");
+                if Some(died_as) != chaos || g.zone_of(source) != ZoneKind::Graveyard {
+                    return Resolution::Done;
+                }
+                let owner = g.objects.owner[source.idx()];
+                g.move_to_zone_bottom(
+                    source,
+                    mtg_core::ids::ZoneKey::new(ZoneKind::Library, owner),
+                );
+                mtg_core::rules::on_left_graveyard(g, owner);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        surveil1_options(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        surveil1_apply(g, ctx.controller, pick);
+        Resolution::Done
+    }
+    fn graveyard_abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        // Only the front face climbs back out.
+        if g.card(source).transforms_into.is_some() {
+            vec![AbilitySpec::new("{3}{B}{B}{R}{R}").sorcery()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_graveyard_activated(
+        &self,
+        g: &mut Game,
+        index: usize,
+        source: ObjId,
+        _ctx: &ResolveCtx,
+    ) {
+        if index != 0 || g.zone_of(source) != ZoneKind::Graveyard {
+            return;
+        }
+        let owner = g.objects.owner[source.idx()];
+        mtg_core::rules::leave_graveyard(
+            g,
+            source,
+            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner),
+        );
+        g.set_controller(source, owner);
+        mtg_core::rules::transform(g, source);
+        g.add_flag(source, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(source, ts);
+        mtg_core::rules::on_permanent_entered(g, source);
     }
 }
 
@@ -16309,8 +16773,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("deck {name} failed: {e}"));
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
-        // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Sephiroth, Fabled SOLDIER", 4)]).unwrap_err();
+        // The gate itself: an unimplemented FIN card must refuse. Vanille
+        // is the stable pick — her meld pairing is deliberately out of
+        // scope, so she stays unverified.
+        let err = crate::build_deck(&set.db, &[("Vanille, Cheerful l'Cie", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -18122,7 +18588,7 @@ mod tests {
         let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0); // 4/4
         g.set_attached_to(sword, toad);
         assert_eq!(mtg_core::rules::derived_pt(&g, toad), (20, 20), "life total");
-        g.lose_life(PlayerId::P0, 5);
+        mtg_core::rules::lose_life(&mut g, PlayerId::P0, 5);
         assert_eq!(mtg_core::rules::derived_pt(&g, toad), (15, 15), "tracks life");
         mtg_core::rules::put_plus_counters(&mut g, toad, 1);
         assert_eq!(mtg_core::rules::derived_pt(&g, toad), (16, 16), "counters on top");
@@ -22949,6 +23415,187 @@ mod tests {
         resolve_stack(&mut g);
         assert!(g.on_battlefield(dead), "reborn");
         assert_eq!(g.card(joshua).name, "Joshua, Phoenix's Dominant", "home again");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn kuja_gathers_wizards_and_trances() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::EndStep);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let kuja = put(&mut g, &set, "Kuja, Genome Sorcerer", PlayerId::P0);
+        put(&mut g, &set, "Wizard", PlayerId::P0);
+        put(&mut g, &set, "Wizard", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // His nightly token is the fourth Wizard (he is one himself).
+        mtg_core::rules::queue_trigger(&mut g, kuja, TriggerKind::EndStep, None);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(kuja).name, "Trance Kuja, Fate Defied");
+
+        // Flare Star: a Wizard's damage is doubled in the funnel.
+        let (_, vp, amt) =
+            mtg_core::rules::replace_damage(&g, kuja, None, Some(PlayerId::P1), 3);
+        assert_eq!((vp, amt), (Some(PlayerId::P1), 6), "double that damage instead");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn kefka_courts_ruin() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let kefka = put(&mut g, &set, "Kefka, Court Mage", PlayerId::P0);
+        put(&mut g, &set, "Cactuar", PlayerId::P1);
+        for _ in 0..8 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let my_card = g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let their_card = g.create_object(
+            set.db.find_by_name("Elixir").unwrap(),
+            PlayerId::P1,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P1),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // The court trick: land + artifact discarded = two types, two cards.
+        mtg_core::rules::queue_trigger(&mut g, kefka, TriggerKind::EntersBattlefield, None);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, my_card);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, their_card);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "two card types, two draws");
+
+        // The {8} coup: their sacrifice, his godhood.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let coup = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == kefka))
+            .expect("the coup")
+            .clone();
+        apply_action(&mut g, &coup);
+        resolve_stack_until_choice(&mut g);
+        let their_pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("their sacrifice, their choice")
+            .clone();
+        apply_action(&mut g, &their_pick);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(kefka).name, "Kefka, Ruler of Ruin");
+        assert_eq!(g.creatures_of(PlayerId::P1).count(), 0, "the court is ruined");
+
+        // Ruin's dividend: their life loss on your turn is your card flow.
+        let before = g.hand(PlayerId::P0).len();
+        mtg_core::rules::lose_life(&mut g, PlayerId::P1, 2);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), before + 2, "draw that many");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sephiroth_ascends_on_the_fourth_toll() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let seph = put(&mut g, &set, "Sephiroth, Fabled SOLDIER", PlayerId::P0);
+        let fodder: Vec<ObjId> =
+            (0..5).map(|_| put(&mut g, &set, "Cactuar", PlayerId::P0)).collect();
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        // Four deaths, four drains, and the fourth completes him.
+        for &f in &fodder[..4] {
+            mtg_core::rules::destroy_permanent(&mut g, f);
+            resolve_stack(&mut g);
+        }
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 16, "four drains");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 24);
+        assert_eq!(g.card(seph).name, "Sephiroth, One-Winged Angel");
+
+        // Super Nova: the emblem keeps the bell tolling after ascension.
+        mtg_core::rules::destroy_permanent(&mut g, fodder[4]);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 15, "the emblem drains on");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn garland_returns_as_chaos_and_chaos_never_stays_dead() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let garland = g.create_object(
+            set.db.find_by_name("Garland, Knight of Cornelia").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        for _ in 0..4 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        for _ in 0..3 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let c = ConstraintSet::new();
+        let rise = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == garland))
+            .expect("the grave opens")
+            .clone();
+        apply_action(&mut g, &rise);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(garland));
+        assert_eq!(g.card(garland).name, "Chaos, the Endless");
+
+        // Chaos dies: the bottom of the library, never the grave.
+        mtg_core::rules::destroy_permanent(&mut g, garland);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(garland), ZoneKind::Library);
+        assert_eq!(g.objects.pos[garland.idx()], 0, "the bottom");
+        assert_eq!(g.card(garland).name, "Garland, Knight of Cornelia", "front face");
         g.assert_hash_consistent();
     }
 

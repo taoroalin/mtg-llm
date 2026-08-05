@@ -282,6 +282,7 @@ fn gen_graveyard_activated(
     g: &Game,
     c: &ConstraintSet,
     p: PlayerId,
+    sorcery_speed: bool,
     options: &[ManaOption],
     restricted: &[ObjId],
     pool: &crate::mana::ManaPool,
@@ -297,6 +298,9 @@ fn gen_graveyard_activated(
             continue;
         };
         for (index, spec) in b.graveyard_abilities(g, o).into_iter().enumerate() {
+            if spec.sorcery_only && !sorcery_speed {
+                continue;
+            }
             let options: std::borrow::Cow<[ManaOption]> = if restricted.is_empty() {
                 std::borrow::Cow::Borrowed(options)
             } else {
@@ -1079,7 +1083,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     }
 
     gen_hand_activated(g, c, p, &options, &restricted, &pool, &mut out);
-    gen_graveyard_activated(g, c, p, &options, &restricted, &pool, &mut out);
+    gen_graveyard_activated(g, c, p, sorcery_speed, &options, &restricted, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &restricted, &pool, &mut out);
     gen_crew(g, c, p, &mut out);
@@ -1804,7 +1808,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             debug_assert!(paid, "move generator produced an unpayable activation");
             g.set_pool(p, pool);
             if spec.life > 0 {
-                g.lose_life(p, spec.life);
+                rules::lose_life(g, p, spec.life);
             }
             if spec.tap_self {
                 g.add_flag(*source, ObjFlags::TAPPED);
@@ -2112,7 +2116,7 @@ pub fn perform_cast(
         let g2 = grave_cast_grant_for(g, p, card)
             .expect("a graveyard cast with neither flashback nor a grant");
         if g2.extra_life > 0 {
-            g.lose_life(p, g2.extra_life);
+            rules::lose_life(g, p, g2.extra_life);
         }
         if g2.finality {
             let m = g.objects.turn_marks[card.idx()];

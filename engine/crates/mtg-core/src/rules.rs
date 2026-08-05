@@ -178,21 +178,27 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         }
         // Floating "when <watched> dies" watchers (Galuf's Final Act):
         // consumed into a Reflexive pending trigger carrying the dead
-        // creature's last-known power.
+        // creature's last-known power. Emblems (Sephiroth's Super Nova)
+        // fire on every creature death and never expire.
+        let was_creature_death = g.card(o).types.has(crate::card::TypeSet::CREATURE);
         for p in [PlayerId::P0, PlayerId::P1] {
             let fired: Vec<ObjId> = g
                 .zone(ZoneKind::Command, p)
                 .iter()
                 .copied()
                 .filter(|&w| {
-                    g.objects.ability_kind[w.idx()] == DEATH_WATCH_KIND
-                        && g.objects.x_value[w.idx()] == o.0
+                    let k = g.objects.ability_kind[w.idx()];
+                    (k == DEATH_WATCH_KIND && g.objects.x_value[w.idx()] == o.0)
+                        || (k == EMBLEM_KIND && was_creature_death)
                 })
                 .collect();
             for w in fired {
+                let consumed = g.objects.ability_kind[w.idx()] == DEATH_WATCH_KIND;
                 queue_trigger(g, w, TriggerKind::Reflexive, Some(last_power as u16));
-                let owner = g.objects.owner[w.idx()];
-                g.move_to_zone(w, ZoneKey::new(ZoneKind::Exile, owner));
+                if consumed {
+                    let owner = g.objects.owner[w.idx()];
+                    g.move_to_zone(w, ZoneKey::new(ZoneKind::Exile, owner));
+                }
             }
         }
     }
@@ -454,6 +460,28 @@ pub fn arm_cast_watcher(
 /// A spell was cast: every armed watcher of its caster whose filter matches
 /// consumes itself and becomes a pending trigger above the spell. Called for
 /// *every* cast, creature or not.
+/// Life loss with watchers: "whenever an opponent loses life" (Kefka,
+/// Ruler of Ruin) fires to the other player's permanents. Every rules-level
+/// life loss — combat damage, burn, effects — routes through here; direct
+/// `g.lose_life` remains only for internals with no event semantics.
+pub fn lose_life(g: &mut Game, p: PlayerId, n: i32) {
+    if n <= 0 {
+        return;
+    }
+    g.lose_life(p, n);
+    if g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.permanents_of(p.opponent()).collect();
+        for w in watchers {
+            queue_trigger(
+                g,
+                w,
+                TriggerKind::OpponentLostLife,
+                Some(n.clamp(0, u16::MAX as i32) as u16),
+            );
+        }
+    }
+}
+
 /// "Whenever one or more cards leave your graveyard" (Fang): fired once
 /// per event, to permanents controlled by the graveyard's owner. Every
 /// graveyard-exit path calls this — casts from the graveyard, returns to
@@ -803,6 +831,17 @@ pub fn replace_damage(
     if doubled {
         amt *= 2;
     }
+    // Source-side doublers ("if a Wizard you control would deal damage ...
+    // it deals double that damage instead" — Trance Kuja). At most one such
+    // effect exists in the pool, so a single doubling is exact.
+    let source_doubled = g.battlefield().iter().any(|&w| {
+        g.behaviors
+            .get(g.card(w).behavior)
+            .is_some_and(|b| b.doubles_damage_from(g, w, source))
+    });
+    if source_doubled {
+        amt *= 2;
+    }
     (vo, vp, amt)
 }
 
@@ -1018,6 +1057,23 @@ pub const CREW_KIND: u8 = 199;
 /// the command zone (Galuf's Final Act). Never on the stack: firing turns
 /// it into a normal `Reflexive` pending trigger of its card's behavior.
 pub const DEATH_WATCH_KIND: u8 = 193;
+
+/// `ability_kind` for an emblem in the command zone (Sephiroth's Super
+/// Nova). Like a death watcher but permanent — never expires — and fires
+/// on every creature death, dispatching a `Reflexive` trigger to its
+/// card's behavior with the dead object's id as payload.
+pub const EMBLEM_KIND: u8 = 192;
+
+/// "You get an emblem with ..." (CR 114): a permanent command-zone object
+/// whose card's behavior interprets the fired Reflexive triggers.
+pub fn arm_emblem(g: &mut Game, card: crate::ids::CardId, controller: PlayerId) -> ObjId {
+    let w =
+        g.create_object(card, controller, ZoneKey::new(ZoneKind::Command, controller), true);
+    g.add_flag(w, ObjFlags::IS_ABILITY);
+    g.set_ability_kind(w, EMBLEM_KIND);
+    g.set_ability_source(w, w);
+    w
+}
 
 /// `ability_kind` for a delayed "sacrifice it at the beginning of the next
 /// end step" trigger (CR 603.7). A real stack object: players can respond.
@@ -1392,7 +1448,7 @@ pub fn apply_pick(g: &mut Game, obj: ObjId, pick: crate::effect::Pick) {
                     let payer = g.controller(spell);
                     let x = g.objects.x_value[obj.idx()];
                     if x >= 1000 {
-                        g.lose_life(payer, (x - 1000) as i32);
+                        lose_life(g, payer, (x - 1000) as i32);
                     } else {
                         let options = crate::movegen::mana_options(g, payer);
                         let mut cost = crate::mana::ManaCost::FREE;
@@ -2078,7 +2134,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 }
             }
             if let Some(p) = vp {
-                g.lose_life(p, amt);
+                lose_life(g, p, amt);
                 dealt += amt;
                 // "If a player was dealt 6 or more combat damage this turn"
                 // (Sidequest: Play Blitzball) — tracked per victim.
