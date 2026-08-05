@@ -2217,6 +2217,36 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Zack Fair",
         make: || Box::new(ZackFair),
     },
+    // "Until end of turn, target creature gets +1/+0 and gains 'When this
+    // creature dies, put a number of +1/+1 counters equal to its power on
+    // up to one target creature.'"
+    NamedBehavior {
+        name: "Galuf's Final Act",
+        make: || Box::new(GalufsFinalAct),
+    },
+    // "{T}: Add {C}. / {5}, {T}: Mill two cards. Then you may sacrifice
+    // this land. When you do, return another target permanent card from
+    // your graveyard to your hand."
+    NamedBehavior {
+        name: "Eden, Seat of the Sanctum",
+        make: || Box::new(EdenSeatOfTheSanctum),
+    },
+    // "Landfall — Whenever a land you control enters, you may discard a
+    // card. If you do, draw a card. / Summon — {X}, {T}: Return target Saga
+    // card with mana value X from your graveyard to the battlefield with a
+    // finality counter on it. It gains haste until end of turn. Activate
+    // only as a sorcery."
+    NamedBehavior {
+        name: "Rydia, Summoner of Mist",
+        make: || Box::new(RydiaSummonerOfMist),
+    },
+    // "Choose one or more — Target creature you control fights target
+    // creature an opponent controls.; Remove a lore counter from target
+    // Saga you control.; Put a lore counter on target Saga you control."
+    NamedBehavior {
+        name: "Clash of the Eikons",
+        make: || Box::new(ClashOfTheEikons),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -12735,6 +12765,331 @@ impl CardBehavior for ZackFair {
     }
 }
 
+// ---------------------- death watchers, saga tricks, one-or-more modality
+
+/// Galuf's Final Act: a parting gift — the marked creature's death this
+/// turn passes its power on as counters.
+struct GalufsFinalAct;
+
+impl CardBehavior for GalufsFinalAct {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) {
+            return; // sole target gone: the spell fizzles (CR 608.2b)
+        }
+        g.pump_until_eot(t, 1, 0);
+        // The granted dies-trigger lives as a floating command-zone watcher
+        // keyed to the marked creature; it expires at cleanup with the
+        // until-end-of-turn grant.
+        let card = g.objects.card[ctx.source.idx()];
+        mtg_core::rules::arm_death_watcher(g, card, ctx.controller, t);
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Reflexive
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Reflexive {
+            // "... on up to one target creature."
+            vec![TargetRequirement::new(TargetKind::Creature).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Reflexive {
+            return;
+        }
+        let Some(t) = ctx.target(0).object() else { return };
+        if g.on_battlefield(t) && ctx.x > 0 {
+            // Payload: the dead creature's last-known power.
+            mtg_core::rules::put_plus_counters(g, t, ctx.x.min(i16::MAX as u32) as i16);
+        }
+    }
+}
+
+/// Eden, Seat of the Sanctum: mills for the archive, and can give itself
+/// up to pull a permanent back. The {T}: Add {C} is data.
+struct EdenSeatOfTheSanctum;
+
+impl CardBehavior for EdenSeatOfTheSanctum {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{5}").tap()]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        index: usize,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if index != 0 {
+            return Resolution::Done;
+        }
+        mtg_core::rules::mill_cards(g, ctx.controller, 2);
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Decline, Pick::Index(1)] // "you may sacrifice this land"
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if pick != Pick::Index(1) {
+            return Resolution::Done;
+        }
+        let land = g.objects.ability_source[ctx.source.idx()];
+        if !g.on_battlefield(land) {
+            return Resolution::Done;
+        }
+        mtg_core::rules::sacrifice_permanent(g, land);
+        // "When you do, return another target permanent card from your
+        // graveyard to your hand" — reflexive, targeted on the stack.
+        mtg_core::rules::queue_trigger(g, ctx.source, TriggerKind::Reflexive, None);
+        Resolution::Done
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Reflexive
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Reflexive {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::Reflexive {
+            return true;
+        }
+        let Some(o) = t.object() else { return false };
+        // "Another ... permanent card": not the sacrificed Eden itself.
+        let eden = g.objects.ability_source[source.idx()];
+        o != eden && g.card(o).types.is_permanent()
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Reflexive {
+            return;
+        }
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) == ZoneKind::Graveyard {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+        }
+    }
+}
+
+/// Rydia, Summoner of Mist: landfall loot, and a Summon that raises Sagas
+/// from the graveyard at their exact price.
+struct RydiaSummonerOfMist;
+
+/// "Target Saga card with mana value K from your graveyard" — one static
+/// filter per K (target filters are plain fn pointers).
+macro_rules! saga_mv_filter {
+    ($name:ident, $k:expr) => {
+        fn $name(g: &Game, _src: ObjId, o: ObjId) -> bool {
+            has_subtype(g, o, "Saga") && g.card(o).mana_cost.mana_value() == $k
+        }
+    };
+}
+saga_mv_filter!(saga_mv1, 1);
+saga_mv_filter!(saga_mv2, 2);
+saga_mv_filter!(saga_mv3, 3);
+saga_mv_filter!(saga_mv4, 4);
+saga_mv_filter!(saga_mv5, 5);
+saga_mv_filter!(saga_mv6, 6);
+
+impl CardBehavior for RydiaSummonerOfMist {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourLandEnters
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::YourLandEnters || g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g.hand(p).iter().copied().map(Pick::Object).collect();
+        picks.push(Pick::Decline); // "you may discard"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.zone_of(o) == ZoneKind::Hand {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+        }
+        Resolution::Done
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        // Summon — {X}, {T}, sorcery: one spec per X the Sagas of this set
+        // actually cost; a spec with no matching graveyard Saga produces no
+        // target combination and so no action.
+        let filters = [saga_mv1, saga_mv2, saga_mv3, saga_mv4, saga_mv5, saga_mv6];
+        (0..6u8)
+            .map(|i| {
+                let mut s = AbilitySpec::new("").tap().sorcery().target_filtered(
+                    TargetRequirement::new(TargetKind::CardInGraveyard).yours(),
+                    filters[i as usize],
+                );
+                s.mana.generic = i + 1;
+                s
+            })
+            .collect()
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        let Some(o) = ctx.target(0).object() else { return };
+        let mv = index as u8 + 1;
+        if g.zone_of(o) != ZoneKind::Graveyard
+            || !has_subtype(g, o, "Saga")
+            || g.card(o).mana_cost.mana_value() != mv
+        {
+            return; // left the graveyard (or a stale pairing): fizzle
+        }
+        let owner = g.objects.owner[o.idx()];
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        g.set_controller(o, ctx.controller);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(o, ts);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        g.add_counter_keywords(o, Keywords::EXILES_WHEN_DYING); // finality
+        g.grant_keywords_until_eot(o, Keywords::HASTE);
+        mtg_core::rules::on_permanent_entered(g, o);
+    }
+}
+
+/// Clash of the Eikons: choose one or more — a fight, a lore rewind, a
+/// lore push. Mode index i encodes the chosen subset as bitmask i+1.
+struct ClashOfTheEikons;
+
+impl ClashOfTheEikons {
+    fn is_your_saga(g: &Game, caster: PlayerId, o: ObjId) -> bool {
+        g.on_battlefield(o) && g.controller(o) == caster && has_subtype(g, o, "Saga")
+    }
+    fn saga_req() -> TargetRequirement {
+        TargetRequirement::new(TargetKind::Permanent).yours()
+    }
+    fn add_lore(g: &mut Game, saga: ObjId) {
+        let lore = g.objects.x_value[saga.idx()] + 1;
+        g.set_x_value(saga, lore);
+        // Adding lore counters by effect DOES trigger chapter abilities
+        // (only removal is exempt, per the card's own reminder text).
+        let chapters = g
+            .behaviors
+            .clone()
+            .get(g.card(saga).behavior)
+            .map_or(0, |b| b.saga_chapters());
+        if lore <= chapters as u16 {
+            mtg_core::rules::queue_trigger(g, saga, TriggerKind::Chapter, Some(lore));
+        }
+    }
+}
+
+impl CardBehavior for ClashOfTheEikons {
+    fn modes(&self, _g: &Game, _source: ObjId) -> u8 {
+        7 // every non-empty subset of the three lines, as bitmask mode+1
+    }
+    fn mode_targets(&self, _g: &Game, _source: ObjId, mode: u8) -> Vec<TargetRequirement> {
+        let bits = mode + 1;
+        let mut reqs = Vec::new();
+        if bits & 1 != 0 {
+            reqs.push(TargetRequirement::new(TargetKind::Creature).yours());
+            reqs.push(TargetRequirement::new(TargetKind::Creature).opponent());
+        }
+        if bits & 2 != 0 {
+            reqs.push(Self::saga_req());
+        }
+        if bits & 4 != 0 {
+            reqs.push(Self::saga_req());
+        }
+        reqs
+    }
+    fn mode_target_legal(&self, g: &Game, source: ObjId, mode: u8, idx: usize, t: Target) -> bool {
+        let bits = mode + 1;
+        let saga_slots = if bits & 1 != 0 { 2 } else { 0 };
+        if idx < saga_slots {
+            return true; // the fight pair is fully typed by its requirements
+        }
+        let caster = g.objects.controller[source.idx()];
+        t.object().is_some_and(|o| Self::is_your_saga(g, caster, o))
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let bits = g.spell_mode(ctx.source) + 1;
+        let mut slot = 0usize;
+        if bits & 1 != 0 {
+            let (a, b) = (ctx.target(0).object(), ctx.target(1).object());
+            slot = 2;
+            if let (Some(mine), Some(theirs)) = (a, b) {
+                if g.on_battlefield(mine) && g.on_battlefield(theirs) {
+                    // A fight (CR 701.12): each deals damage equal to its
+                    // power to the other, through the replacement funnel.
+                    let pm = mtg_core::rules::derived_pt(g, mine).0.max(0) as i32;
+                    let pt = mtg_core::rules::derived_pt(g, theirs).0.max(0) as i32;
+                    let (vo, _, amt) =
+                        mtg_core::rules::replace_damage(g, mine, Some(theirs), None, pm);
+                    if let Some(v) = vo {
+                        if g.on_battlefield(v) && amt > 0 {
+                            g.add_damage(v, amt as u16);
+                            mtg_core::rules::on_damage_dealt(g, v);
+                        }
+                    }
+                    let (vo, _, amt) =
+                        mtg_core::rules::replace_damage(g, theirs, Some(mine), None, pt);
+                    if let Some(v) = vo {
+                        if g.on_battlefield(v) && amt > 0 {
+                            g.add_damage(v, amt as u16);
+                            mtg_core::rules::on_damage_dealt(g, v);
+                        }
+                    }
+                    mtg_core::rules::state_based_actions(g);
+                }
+            }
+        }
+        if bits & 2 != 0 {
+            if let Some(saga) = ctx.target(slot as u8).object() {
+                if Self::is_your_saga(g, ctx.controller, saga) {
+                    let lore = g.objects.x_value[saga.idx()];
+                    if lore > 0 {
+                        g.set_x_value(saga, lore - 1);
+                    }
+                }
+            }
+            slot += 1;
+        }
+        if bits & 4 != 0 {
+            // The fourth target of the all-three cast rides x_value as id+1
+            // (the overflow slot); otherwise it sits in a normal column.
+            let target = if slot >= 3 {
+                (ctx.x > 0).then(|| ObjId(ctx.x as u16 - 1))
+            } else {
+                ctx.target(slot as u8).object()
+            };
+            if let Some(saga) = target {
+                if Self::is_your_saga(g, ctx.controller, saga) {
+                    Self::add_lore(g, saga);
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -20195,6 +20550,218 @@ mod tests {
             mtg_core::rules::derived_keywords(&g, cactuar).has(Keywords::INDESTRUCTIBLE),
             "and a shield until end of turn"
         );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn galufs_final_act_passes_power_on() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let spell = g.create_object(
+            set.db.find_by_name("Galuf's Final Act").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(cactuar)]))
+            .expect("castable at the Cactuar")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(mtg_core::rules::derived_pt(&g, cactuar).0, 4, "+1/+0");
+
+        // He falls this turn: his 4 power lands on the toad.
+        mtg_core::rules::destroy_permanent(&mut g, cactuar);
+        settle(&mut g);
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the parting gift picks a bearer")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[toad.idx()], 4, "power at death, as counters");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn eden_mills_and_ransoms_itself() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let eden = put(&mut g, &set, "Eden, Seat of the Sanctum", PlayerId::P0);
+        for _ in 0..5 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let toad = g.create_object(
+            set.db.find_by_name("Gigantoad").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == eden))
+            .expect("the archive")
+            .clone();
+        apply_action(&mut g, &act);
+        resolve_stack_until_choice(&mut g);
+        let sac = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("the option to give itself up")
+            .clone();
+        apply_action(&mut g, &sac);
+        settle(&mut g);
+        assert_eq!(g.zone_of(eden), ZoneKind::Graveyard, "sacrificed");
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the ransom can pick the toad, never Eden itself")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Hand, "ransomed back");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn rydia_loots_on_landfall_and_summons_sagas() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let rydia = put(&mut g, &set, "Rydia, Summoner of Mist", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..6 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let fodder = g.create_object(
+            set.db.find_by_name("Cactuar").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        // Landfall: discard the Cactuar, draw a card.
+        enter(&mut g, &set, "Forest", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, fodder);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(fodder), ZoneKind::Graveyard, "looted away");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "and replaced");
+
+        // Summon: a mana-value-3 Saga rises with finality and haste.
+        let saga = g.create_object(
+            set.db.find_by_name("Summon: Fenrir").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let summon = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == rydia && targets.as_slice() == [Target::Object(saga)]))
+            .expect("Summon at X=3")
+            .clone();
+        apply_action(&mut g, &summon);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(saga));
+        assert!(
+            Keywords(g.objects.counter_keywords[saga.idx()]).has(Keywords::EXILES_WHEN_DYING),
+            "finality counter"
+        );
+        assert!(
+            mtg_core::rules::derived_keywords(&g, saga).has(Keywords::HASTE),
+            "haste until end of turn"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn clash_of_the_eikons_takes_all_three() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P1);
+        let saga1 = put(&mut g, &set, "Summon: Fenrir", PlayerId::P0);
+        let saga2 = put(&mut g, &set, "Summon: Fenrir", PlayerId::P0);
+        g.set_x_value(saga1, 2); // two lore
+        g.set_x_value(saga2, 1); // one lore
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let spell = g.create_object(
+            set.db.find_by_name("Clash of the Eikons").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        // Mode index 6 = all three lines: fight, rewind saga1, push saga2.
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode: 6, targets, .. }
+                if *card == spell
+                    && targets.as_slice()
+                        == [
+                            Target::Object(toad),
+                            Target::Object(cactuar),
+                            Target::Object(saga1),
+                            Target::Object(saga2),
+                        ]))
+            .expect("the all-three cast, four targets")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(cactuar), ZoneKind::Graveyard, "lost the fight to a 4/4");
+        assert_eq!(g.objects.damage[toad.idx()], 3, "took the 3/3's swing");
+        assert_eq!(g.objects.x_value[saga1.idx()], 1, "one lore removed, no chapter");
+        assert_eq!(g.objects.x_value[saga2.idx()], 2, "one lore added");
         g.assert_hash_consistent();
     }
 

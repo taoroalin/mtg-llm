@@ -164,6 +164,25 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
                 g.set_eot_toughness(t, last_subtype_override as i16);
             }
         }
+        // Floating "when <watched> dies" watchers (Galuf's Final Act):
+        // consumed into a Reflexive pending trigger carrying the dead
+        // creature's last-known power.
+        for p in [PlayerId::P0, PlayerId::P1] {
+            let fired: Vec<ObjId> = g
+                .zone(ZoneKind::Command, p)
+                .iter()
+                .copied()
+                .filter(|&w| {
+                    g.objects.ability_kind[w.idx()] == DEATH_WATCH_KIND
+                        && g.objects.x_value[w.idx()] == o.0
+                })
+                .collect();
+            for w in fired {
+                queue_trigger(g, w, TriggerKind::Reflexive, Some(last_power as u16));
+                let owner = g.objects.owner[w.idx()];
+                g.move_to_zone(w, ZoneKey::new(ZoneKind::Exile, owner));
+            }
+        }
     }
 }
 
@@ -423,6 +442,26 @@ pub fn arm_cast_watcher(
 /// A spell was cast: every armed watcher of its caster whose filter matches
 /// consumes itself and becomes a pending trigger above the spell. Called for
 /// *every* cast, creature or not.
+/// Arm a floating "when <watched> dies this turn" watcher (Galuf's Final
+/// Act's granted dies-trigger). Lives in the command zone; when the watched
+/// object dies, `move_to_graveyard` turns it into a `Reflexive` pending
+/// trigger of `card`'s behavior (payload: last-known power), and cleanup
+/// expires it with the turn.
+pub fn arm_death_watcher(
+    g: &mut Game,
+    card: crate::ids::CardId,
+    controller: PlayerId,
+    watched: ObjId,
+) -> ObjId {
+    let w =
+        g.create_object(card, controller, ZoneKey::new(ZoneKind::Command, controller), true);
+    g.add_flag(w, ObjFlags::IS_ABILITY);
+    g.set_ability_kind(w, DEATH_WATCH_KIND);
+    g.set_ability_source(w, w);
+    g.set_x_value(w, watched.0);
+    w
+}
+
 pub fn fire_cast_watchers(g: &mut Game, caster: PlayerId, spell: ObjId) {
     if !g.profile.has_custom_behavior {
         return;
@@ -937,6 +976,11 @@ pub const GRAVE_ACTIVATED_BASE: u8 = 240;
 /// `ability_kind` for a crew ability on the stack (CR 702.121b). Sits below
 /// ACTIVATED_BASE but above every kind-and-instance encoding.
 pub const CREW_KIND: u8 = 199;
+
+/// `ability_kind` for a floating "when <watched> dies this turn" watcher in
+/// the command zone (Galuf's Final Act). Never on the stack: firing turns
+/// it into a normal `Reflexive` pending trigger of its card's behavior.
+pub const DEATH_WATCH_KIND: u8 = 193;
 
 /// `ability_kind` for a delayed "sacrifice it at the beginning of the next
 /// end step" trigger (CR 603.7). A real stack object: players can respond.
@@ -2365,12 +2409,14 @@ fn begin_step(g: &mut Game) {
                 g.clear_flag(o, ObjFlags::DEALT_DEATHTOUCH);
             }
             g.clear_eot_effects();
-            // Floating "when you next cast ... this turn" watchers expire
-            // with the turn (CR 603.7a): ceased like resolved abilities.
+            // Floating "when you next cast ... this turn" watchers and
+            // "when <it> dies this turn" death watchers expire with the
+            // turn (CR 603.7a): ceased like resolved abilities.
             for p in [PlayerId::P0, PlayerId::P1] {
                 let watchers: Vec<ObjId> = g.zone(ZoneKind::Command, p).to_vec();
                 for w in watchers {
-                    if g.objects.ability_kind[w.idx()] == CAST_WATCH_KIND {
+                    let k = g.objects.ability_kind[w.idx()];
+                    if k == CAST_WATCH_KIND || k == DEATH_WATCH_KIND {
                         let owner = g.objects.owner[w.idx()];
                         g.move_to_zone(w, ZoneKey::new(ZoneKind::Exile, owner));
                     }

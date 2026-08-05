@@ -2178,6 +2178,16 @@ pub fn perform_cast(
     // this spell was cast from a graveyard" riders can see it.
     g.set_ability_kind(card, mode);
     g.set_x_value(card, x as u16);
+    // Overflow target slot: the columns hold three targets; a spell with
+    // no X in its cost carries a fourth object target as id+1 in x_value
+    // (Clash of the Eikons' all-three-modes cast). Ward triggers do not see
+    // the overflow target — acceptable for FIN, where the fourth target is
+    // always a Saga.
+    if targets.len() > 3 && x == 0 {
+        if let Some(o) = targets[3].object() {
+            g.set_x_value(card, o.0 + 1);
+        }
+    }
     if from_graveyard || grant.is_some_and(|gr| gr.exile_after) {
         g.add_flag(card, ObjFlags::FLASHBACK);
     }
