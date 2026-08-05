@@ -2110,6 +2110,41 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "A Realm Reborn",
         make: || Box::new(ARealmReborn),
     },
+    // "Whenever you scry or surveil, draw a card."
+    NamedBehavior {
+        name: "Matoya, Archon Elder",
+        make: || Box::new(MatoyaArchonElder),
+    },
+    // "Indestructible / When Zodiark enters, each player sacrifices half the
+    // non-God creatures they control of their choice, rounded down. /
+    // Whenever a player sacrifices another creature, put a +1/+1 counter on
+    // Zodiark."
+    NamedBehavior {
+        name: "Zodiark, Umbral God",
+        make: || Box::new(ZodiarkUmbralGod),
+    },
+    // "When Gaius van Baelsar enters, choose one — Each player sacrifices a
+    // creature token of their choice; a nontoken creature of their choice;
+    // an enchantment of their choice."
+    NamedBehavior {
+        name: "Gaius van Baelsar",
+        make: || Box::new(GaiusVanBaelsar),
+    },
+    // "Search your library for a basic land card or Town card, put it onto
+    // the battlefield tapped, then shuffle. When you search your library
+    // this way, put a +1/+1 counter on target creature you control."
+    NamedBehavior {
+        name: "Prishe's Wanderings",
+        make: || Box::new(PrishesWanderings),
+    },
+    // "When this creature enters, draw a card. / At the beginning of combat
+    // on your turn, if you control an Equipment, you may pay {1}. When you
+    // do, attach target Equipment you control to target creature you
+    // control."
+    NamedBehavior {
+        name: "Weapons Vendor",
+        make: || Box::new(WeaponsVendor),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -3075,7 +3110,7 @@ impl CardBehavior for VaynesTreachery {
         Some(g.permanents_of(caster).filter(|&o| is_creature_or_artifact(g, o)).collect())
     }
     fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
-        mtg_core::rules::move_to_graveyard(g, obj); // a sacrifice: dies triggers fire
+        mtg_core::rules::sacrifice_permanent(g, obj); // a sacrifice: dies triggers fire
     }
     fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
         let n: i16 = if g.spell_mode(ctx.source) == 1 { -6 } else { -2 };
@@ -5080,7 +5115,10 @@ impl CardBehavior for NamazuTrader {
                 if !g.on_battlefield(o) {
                     return Resolution::Done;
                 }
-                mtg_core::rules::move_to_graveyard(g, o);
+                mtg_core::rules::sacrifice_permanent(g, o);
+                // "If you do, surveil 2" — the event happens now, even with
+                // an empty library (Matoya still sees it).
+                mtg_core::rules::on_scry_or_surveil(g, p);
                 if g.library(p).is_empty() {
                     return Resolution::Done;
                 }
@@ -5190,7 +5228,7 @@ impl CardBehavior for LouisoixsSacrifice {
         )
     }
     fn pay_extra_cost(&self, g: &mut Game, _source: ObjId, _mode: u8, obj: ObjId) {
-        mtg_core::rules::move_to_graveyard(g, obj);
+        mtg_core::rules::sacrifice_permanent(g, obj);
     }
     fn mode_target_legal(&self, g: &Game, _source: ObjId, _mode: u8, _idx: usize, t: Target) -> bool {
         match t.object() {
@@ -7262,7 +7300,7 @@ impl CardBehavior for CorneredByBlackMages {
     }
     fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
         if let Pick::Object(o) = pick {
-            mtg_core::rules::move_to_graveyard(g, o);
+            mtg_core::rules::sacrifice_permanent(g, o);
         }
         Self::token(g, ctx);
         Resolution::Done
@@ -7359,7 +7397,7 @@ impl CardBehavior for SummonAnima {
     }
     fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
         if let Pick::Object(o) = pick {
-            mtg_core::rules::move_to_graveyard(g, o);
+            mtg_core::rules::sacrifice_permanent(g, o);
         }
         Resolution::Done
     }
@@ -7427,6 +7465,8 @@ fn surveil1_apply(g: &mut Game, controller: PlayerId, pick: Pick) {
     if pick == Pick::Index(1) {
         mtg_core::rules::mill_card(g, controller);
     }
+    // One surveil event completed — "whenever you scry or surveil" (Matoya).
+    mtg_core::rules::on_scry_or_surveil(g, controller);
 }
 
 /// Il Mheg Pixie: attack-triggered surveil 1.
@@ -8097,7 +8137,7 @@ impl CardBehavior for Tellah {
         }
         if ctx.x >= 8 && g.on_battlefield(source) {
             // Sacrifice bypasses indestructible (it is not destruction).
-            mtg_core::rules::move_to_graveyard(g, source);
+            mtg_core::rules::sacrifice_permanent(g, source);
             apply_effect(
                 g,
                 ctx,
@@ -10314,7 +10354,8 @@ impl CardBehavior for SleepMagic {
             }
             TriggerKind::TookDamage => {
                 if g.on_battlefield(source) {
-                    mtg_core::rules::move_to_graveyard(g, source);
+                    // "... sacrifice Sleep Magic."
+                    mtg_core::rules::sacrifice_permanent(g, source);
                 }
             }
             _ => {}
@@ -11337,7 +11378,7 @@ impl CardBehavior for RenoAndRude {
     fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
         if let Pick::Object(fodder) = pick {
             if g.on_battlefield(fodder) {
-                mtg_core::rules::move_to_graveyard(g, fodder);
+                mtg_core::rules::sacrifice_permanent(g, fodder);
                 if let Some(loot) = g.stack_targets(ctx.source).first().and_then(|t| t.object()) {
                     if g.zone_of(loot) == ZoneKind::Exile {
                         mtg_core::rules::mark_playable_from_exile_with(
@@ -11632,6 +11673,392 @@ impl CardBehavior for ARealmReborn {
     }
 }
 
+// ------------------------------------- sacrifice watchers and edict choices
+
+/// Matoya, Archon Elder: "Whenever you scry or surveil, draw a card."
+struct MatoyaArchonElder;
+
+impl CardBehavior for MatoyaArchonElder {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouSurveil
+    }
+    fn resolve_trigger(&self, g: &mut Game, _kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        mtg_core::rules::draw_card(g, ctx.controller);
+    }
+}
+
+/// Zodiark, Umbral God: an entry tithe of half of each player's non-God
+/// creatures (their choice), and he grows on every sacrificed creature.
+struct ZodiarkUmbralGod;
+
+impl ZodiarkUmbralGod {
+    /// Opponent's picks are staged at 100+remaining; the controller's at
+    /// plain remaining. Chooser order collapses "each player" to
+    /// controller-then-opponent; the counts are fixed up front and one
+    /// player's picks cannot change the other's board, so the collapse is
+    /// exact up to trigger-order interleaving.
+    const OPP: u16 = 100;
+
+    fn fodder(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        g.creatures_of(p).filter(|&o| !has_subtype(g, o, "God")).collect()
+    }
+}
+
+impl CardBehavior for ZodiarkUmbralGod {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::CreatureSacrificed)
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        // "... sacrifices *another* creature."
+        kind != TriggerKind::CreatureSacrificed || x != Some(source.0)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::CreatureSacrificed => {
+                if g.on_battlefield(source) {
+                    mtg_core::rules::put_plus_counters(g, source, 1);
+                }
+                Resolution::Done
+            }
+            TriggerKind::EntersBattlefield => {
+                let me = ctx.controller;
+                let mine = (Self::fodder(g, me).len() / 2) as u16;
+                if mine > 0 {
+                    return Resolution::NeedsChoice { player: me, stage: mine };
+                }
+                let theirs = (Self::fodder(g, me.opponent()).len() / 2) as u16;
+                if theirs > 0 {
+                    return Resolution::NeedsChoice {
+                        player: me.opponent(),
+                        stage: Self::OPP + theirs,
+                    };
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let me = g.controller(source);
+        let chooser = if stage >= Self::OPP { me.opponent() } else { me };
+        Self::fodder(g, chooser).into_iter().map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let me = ctx.controller;
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                mtg_core::rules::sacrifice_permanent(g, o);
+            }
+        }
+        let (chooser, left) = if stage >= Self::OPP {
+            (me.opponent(), stage - Self::OPP - 1)
+        } else {
+            (me, stage - 1)
+        };
+        if left > 0 {
+            let s = if chooser == me { left } else { Self::OPP + left };
+            return Resolution::NeedsChoice { player: chooser, stage: s };
+        }
+        if chooser == me {
+            let theirs = (Self::fodder(g, me.opponent()).len() / 2) as u16;
+            if theirs > 0 {
+                return Resolution::NeedsChoice {
+                    player: me.opponent(),
+                    stage: Self::OPP + theirs,
+                };
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Gaius van Baelsar: an entry edict, mode chosen by his controller — each
+/// player sacrifices a creature token, a nontoken creature, or an
+/// enchantment of their choice.
+struct GaiusVanBaelsar;
+
+impl GaiusVanBaelsar {
+    /// Stage 0: the controller picks the mode. Stages 10+mode / 20+mode:
+    /// controller's, then opponent's sacrifice pick. "Each player" is
+    /// APNAP-simultaneous on paper; the collapse to
+    /// controller-then-opponent sequential picks is documented — one
+    /// player's pick cannot change what the other may pick here.
+    const MINE: u16 = 10;
+    const THEIRS: u16 = 20;
+
+    fn qualifies(g: &Game, o: ObjId, mode: u16) -> bool {
+        match mode {
+            0 => g.is_creature(o) && g.has_flag(o, mtg_core::state::ObjFlags::TOKEN),
+            1 => g.is_creature(o) && !g.has_flag(o, mtg_core::state::ObjFlags::TOKEN),
+            _ => g.card(o).types.has(TypeSet::ENCHANTMENT),
+        }
+    }
+    fn candidates(g: &Game, p: PlayerId, mode: u16) -> Vec<ObjId> {
+        g.permanents_of(p).filter(|&o| Self::qualifies(g, o, mode)).collect()
+    }
+    fn next_after(g: &Game, me: PlayerId, done_mine: bool, mode: u16) -> Resolution {
+        if !done_mine && !Self::candidates(g, me, mode).is_empty() {
+            return Resolution::NeedsChoice { player: me, stage: Self::MINE + mode };
+        }
+        if !Self::candidates(g, me.opponent(), mode).is_empty() {
+            return Resolution::NeedsChoice {
+                player: me.opponent(),
+                stage: Self::THEIRS + mode,
+            };
+        }
+        Resolution::Done
+    }
+}
+
+impl CardBehavior for GaiusVanBaelsar {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let _ = g;
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let me = g.controller(source);
+        if stage == 0 {
+            // The mode is the controller's choice even when a mode has no
+            // candidates ("choose one" is unconstrained).
+            return vec![Pick::Index(0), Pick::Index(1), Pick::Index(2)];
+        }
+        let (chooser, mode) = if stage >= Self::THEIRS {
+            (me.opponent(), stage - Self::THEIRS)
+        } else {
+            (me, stage - Self::MINE)
+        };
+        Self::candidates(g, chooser, mode).into_iter().map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let me = ctx.controller;
+        if stage == 0 {
+            let Pick::Index(mode) = pick else { return Resolution::Done };
+            return Self::next_after(g, me, false, mode as u16);
+        }
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                mtg_core::rules::sacrifice_permanent(g, o);
+            }
+        }
+        if stage >= Self::THEIRS {
+            return Resolution::Done;
+        }
+        Self::next_after(g, me, true, stage - Self::MINE)
+    }
+}
+
+/// Prishe's Wanderings: tutor a basic or Town onto the battlefield tapped,
+/// with a reflexive +1/+1 counter for having searched at all.
+struct PrishesWanderings;
+
+impl PrishesWanderings {
+    fn matches(g: &Game, o: ObjId) -> bool {
+        let card = g.card(o);
+        (card.types.has(TypeSet::LAND) && card.supertypes.has(mtg_core::card::SuperTypes::BASIC))
+            || has_subtype(g, o, "Town")
+    }
+}
+
+impl CardBehavior for PrishesWanderings {
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let _ = g;
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .zone(ZoneKind::Library, p)
+            .iter()
+            .copied()
+            .filter(|&o| Self::matches(g, o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // a search may fail to find
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+            g.set_controller(o, p);
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            let ts = g.next_timestamp();
+            g.set_obj_timestamp(o, ts);
+            mtg_core::rules::on_permanent_entered(g, o);
+        }
+        mtg_core::rules::shuffle_library(g, p);
+        // "When you search your library this way ..." — reflexive, fired
+        // whether or not the search found anything (the search happened).
+        mtg_core::rules::queue_trigger(g, ctx.source, TriggerKind::Reflexive, None);
+        Resolution::Done
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Reflexive
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Reflexive {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Reflexive {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                mtg_core::rules::put_plus_counters(g, t, 1);
+            }
+        }
+    }
+}
+
+/// Weapons Vendor: an entry cantrip, and a combat-time fitting service —
+/// pay {1} as the trigger resolves, and when you do, move an Equipment onto
+/// a creature.
+struct WeaponsVendor;
+
+impl WeaponsVendor {
+    fn payments(g: &Game, p: PlayerId) -> Vec<mtg_core::mana::Payment> {
+        let options = mtg_core::movegen::mana_options(g, p);
+        let cost = mtg_core::mana::ManaCost::parse("{1}").unwrap_or_default();
+        mtg_core::mana::ManaSolver::payments(&options, &cost, 8)
+    }
+    fn controls_equipment(g: &Game, p: PlayerId) -> bool {
+        g.permanents_of(p).any(|o| has_subtype(g, o, "Equipment"))
+    }
+}
+
+impl CardBehavior for WeaponsVendor {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield | TriggerKind::BeginCombat | TriggerKind::Reflexive
+        )
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // Intervening "if you control an Equipment" (also re-checked on
+        // resolution per CR 603.4).
+        kind != TriggerKind::BeginCombat || Self::controls_equipment(g, g.controller(source))
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+                Resolution::Done
+            }
+            TriggerKind::BeginCombat => {
+                if !Self::controls_equipment(g, ctx.controller)
+                    || Self::payments(g, ctx.controller).is_empty()
+                {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::Reflexive => {
+                let (Some(eq), Some(cr)) = (ctx.target(0).object(), ctx.target(1).object())
+                else {
+                    return Resolution::Done;
+                };
+                if g.on_battlefield(eq) && g.on_battlefield(cr) {
+                    g.set_attached_to(eq, cr);
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        // Pick::Index(0) declines; Index(i) commits payment i-1 of the
+        // recomputed enumeration — sound because the game is frozen while
+        // the resolution is suspended.
+        let n = Self::payments(g, g.controller(source)).len();
+        (0..=n).map(|i| Pick::Index(i as u8)).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let Pick::Index(i) = pick else { return Resolution::Done };
+        if i == 0 {
+            return Resolution::Done; // "you may" — kept the coin
+        }
+        let payments = Self::payments(g, p);
+        let Some(payment) = payments.get(i as usize - 1) else {
+            return Resolution::Done;
+        };
+        let mut pool = g.players[p.idx()].pool;
+        mtg_core::movegen::pay_taps(g, payment, &mut pool);
+        let cost = mtg_core::mana::ManaCost::parse("{1}").unwrap_or_default();
+        let paid = pool.try_spend(&cost);
+        debug_assert!(paid, "offered an unpayable fitting fee");
+        g.set_pool(p, pool);
+        // "When you do, attach target Equipment you control to target
+        // creature you control" — the reflexive trigger picks its targets
+        // as it goes on the stack.
+        let vendor = g.objects.ability_source[ctx.source.idx()];
+        mtg_core::rules::queue_trigger(g, vendor, TriggerKind::Reflexive, None);
+        Resolution::Done
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Reflexive {
+            vec![
+                TargetRequirement::new(TargetKind::Artifact).yours(),
+                TargetRequirement::new(TargetKind::Creature).yours(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::Reflexive || idx != 0 {
+            return true;
+        }
+        t.object().is_some_and(|o| has_subtype(g, o, "Equipment"))
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -11914,6 +12341,7 @@ mod tests {
         // And the vast majority is still honestly unimplemented.
         assert!(!c.unimplemented.is_empty());
         eprintln!("FIN coverage: {}/{} verified", c.verified, c.total);
+        eprintln!("unimplemented: {:?}", c.unimplemented);
     }
 
     #[test]
@@ -18479,6 +18907,185 @@ mod tests {
         resolve_stack(&mut g);
         assert!(g.on_battlefield(cactuar));
         assert!(g.has_flag(elixir, mtg_core::state::ObjFlags::TAPPED));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn matoya_draws_on_every_surveil() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "Matoya, Archon Elder", PlayerId::P0);
+        let pandora = put(&mut g, &set, "Lunatic Pandora", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let c = ConstraintSet::new();
+        let surveil = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 0, .. } if *source == pandora))
+            .expect("surveil on tap")
+            .clone();
+        apply_action(&mut g, &surveil);
+        resolve_stack_until_choice(&mut g);
+        let keep = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("keep-on-top pick")
+            .clone();
+        apply_action(&mut g, &keep);
+        resolve_stack(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "Matoya converts the surveil into a card");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn zodiark_takes_his_tithe_and_grows() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let my_cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Cactuar", PlayerId::P1);
+        }
+        // A parked land drop keeps the driver from rolling into the next
+        // turn once the last trigger resolves.
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let zodiark = enter(&mut g, &set, "Zodiark, Umbral God", PlayerId::P0);
+        // Half of my two (rounded down: one), half of their three (one).
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, toad);
+        resolve_stack_until_choice(&mut g);
+        let their_pick = legal_actions(&g, &ConstraintSet::new())
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+            .expect("the opponent owes a creature")
+            .clone();
+        apply_action(&mut g, &their_pick);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(toad), ZoneKind::Graveyard);
+        assert!(g.on_battlefield(my_cactuar), "only half, rounded down");
+        assert_eq!(g.creatures_of(PlayerId::P0).count(), 2, "Zodiark + Cactuar remain");
+        assert_eq!(g.creatures_of(PlayerId::P1).count(), 2);
+        // Both edict sacrifices were "a player sacrifices another creature".
+        assert_eq!(g.objects.plus_counters[zodiark.idx()], 2);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn gaius_edict_hits_each_player() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let mine = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let theirs = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let gaius = enter(&mut g, &set, "Gaius van Baelsar", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        // Mode 1: each player sacrifices a nontoken creature. Gaius himself
+        // is a legal pick for his controller; the test gives the cheaper coin.
+        let c = ConstraintSet::new();
+        let mode = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("nontoken mode")
+            .clone();
+        apply_action(&mut g, &mode);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, mine);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, theirs);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(mine));
+        assert!(!g.on_battlefield(theirs));
+        assert!(g.on_battlefield(gaius), "he keeps his own head");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn prishe_tutors_a_town_and_pins_a_counter() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let town = lib_card(&mut g, &set, "Treno, Dark City", PlayerId::P0);
+        let spell = g.create_object(
+            set.db.find_by_name("Prishe's Wanderings").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, town);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(town), "Towns are fair game");
+        assert!(g.has_flag(town, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(
+            g.objects.plus_counters[cactuar.idx()],
+            1,
+            "the reflexive search reward lands"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn weapons_vendor_fits_a_blade_for_one() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::BeginCombat);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let vendor = put(&mut g, &set, "Weapons Vendor", PlayerId::P0);
+        let blade = put(&mut g, &set, "Excalibur II", PlayerId::P0);
+        let cactuar = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        let forest = put(&mut g, &set, "Forest", PlayerId::P0);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            vendor,
+            TriggerKind::BeginCombat,
+            None,
+        );
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+            .expect("a fitting fee is on offer")
+            .clone();
+        apply_action(&mut g, &pay);
+        resolve_stack(&mut g);
+        assert!(g.has_flag(forest, mtg_core::state::ObjFlags::TAPPED), "the {{1}} was paid");
+        assert_eq!(
+            g.objects.attached_to[blade.idx()],
+            cactuar,
+            "the blade finds its wielder"
+        );
         g.assert_hash_consistent();
     }
 

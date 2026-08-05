@@ -147,6 +147,38 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     }
 }
 
+/// Sacrifice a permanent: the normal death path plus "whenever a player
+/// sacrifices a creature" watchers (Zodiark). Every true sacrifice routes
+/// here — activation costs, delayed sacrifices, saga completion (CR 714.4),
+/// edicts. Destruction and state-based deaths do not: sacrificing is its
+/// own game action (CR 701.17).
+pub fn sacrifice_permanent(g: &mut Game, o: ObjId) {
+    let was_creature = g.on_battlefield(o) && g.is_creature(o);
+    let id = o.0;
+    move_to_graveyard(g, o);
+    if was_creature && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.battlefield().to_vec();
+        for w in watchers {
+            queue_trigger(g, w, TriggerKind::CreatureSacrificed, Some(id));
+        }
+    }
+}
+
+/// "Whenever you scry or surveil" (Matoya): fired once per scry/surveil
+/// event, for watchers the surveiling player controls. Queued when the
+/// event begins; since pending triggers only resolve after the current
+/// resolution finishes, the watcher's effect still lands after the
+/// scry/surveil completes (its reminder-text ordering).
+pub fn on_scry_or_surveil(g: &mut Game, p: PlayerId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.permanents_of(p).collect();
+    for w in watchers {
+        queue_trigger(g, w, TriggerKind::YouSurveil, None);
+    }
+}
+
 // ------------------------------------------------------- triggered abilities
 
 /// Create a triggered ability object if `source` has a trigger for `kind`.
@@ -1325,7 +1357,7 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
         if g.on_battlefield(source) {
             g.clear_flag(source, ObjFlags::SAC_AT_END_STEP);
             g.clear_flag(source, ObjFlags::SAC_AT_UPKEEP);
-            move_to_graveyard(g, source);
+            sacrifice_permanent(g, source);
         }
         crate::effect::Resolution::Done
     } else if raw_kind == CAST_WATCH_KIND {
@@ -1566,7 +1598,7 @@ pub fn state_based_actions(g: &mut Game) -> bool {
                         )
                 });
                 if !chapter_pending {
-                    move_to_graveyard(g, saga);
+                    sacrifice_permanent(g, saga);
                     changed = true;
                 }
             }

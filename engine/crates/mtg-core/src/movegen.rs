@@ -1109,7 +1109,7 @@ pub fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPoo
             }
         }
         if cd.sacrifice_on_tap {
-            rules::move_to_graveyard(g, *src);
+            rules::sacrifice_permanent(g, *src);
         }
     }
 }
@@ -1684,10 +1684,10 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 g.add_flag(*source, ObjFlags::TAPPED);
             }
             for sac in sacrifice {
-                rules::move_to_graveyard(g, *sac);
+                rules::sacrifice_permanent(g, *sac);
             }
             if spec.sacrifice_self {
-                rules::move_to_graveyard(g, *source);
+                rules::sacrifice_permanent(g, *source);
             }
 
             if spec.exile_self {

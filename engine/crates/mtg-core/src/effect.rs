@@ -79,10 +79,23 @@ pub enum TriggerKind {
     /// The watcher's controller cast a spell they don't own (Vaan's
     /// "whenever you cast a spell you don't own").
     YouCastUnowned = 18,
+    /// The watcher's controller scried or surveiled — fired once per
+    /// scry/surveil event via `rules::on_scry_or_surveil` (Matoya).
+    YouSurveil = 19,
+    /// A player sacrificed a creature. `ResolveCtx::x` carries the
+    /// sacrificed object's id; the watcher decides whether it cares
+    /// (Zodiark's "whenever a player sacrifices another creature"). Fired
+    /// to every battlefield watcher via `rules::sacrifice_permanent`.
+    CreatureSacrificed = 20,
+    /// A reflexive trigger ("When you do ...", "When you search your
+    /// library this way ..."), queued explicitly by the behavior that owns
+    /// it mid-resolution. `ResolveCtx::x` is a behavior-defined payload;
+    /// targets come from `trigger_targets` as usual.
+    Reflexive = 21,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 18] = [
+    pub const ALL: [TriggerKind; 21] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -101,6 +114,9 @@ impl TriggerKind {
         TriggerKind::LosesControl,
         TriggerKind::TookDamage,
         TriggerKind::YouCastUnowned,
+        TriggerKind::YouSurveil,
+        TriggerKind::CreatureSacrificed,
+        TriggerKind::Reflexive,
     ];
 
     #[inline(always)]
@@ -124,6 +140,9 @@ impl TriggerKind {
             16 => Some(TriggerKind::LosesControl),
             17 => Some(TriggerKind::TookDamage),
             18 => Some(TriggerKind::YouCastUnowned),
+            19 => Some(TriggerKind::YouSurveil),
+            20 => Some(TriggerKind::CreatureSacrificed),
+            21 => Some(TriggerKind::Reflexive),
             _ => None,
         }
     }
@@ -148,6 +167,9 @@ impl TriggerKind {
             TriggerKind::LosesControl => "an opponent gained control from you",
             TriggerKind::TookDamage => "took damage",
             TriggerKind::YouCastUnowned => "cast a spell you don't own",
+            TriggerKind::YouSurveil => "scried or surveiled",
+            TriggerKind::CreatureSacrificed => "a creature was sacrificed",
+            TriggerKind::Reflexive => "when you do",
         }
     }
 }
