@@ -299,7 +299,7 @@ pub fn resolve_scope(g: &Game, ctx: &ResolveCtx, scope: Scope) -> Vec<ObjId> {
             .battlefield()
             .iter()
             .copied()
-            .filter(|o| g.card(*o).types.has(TypeSet::CREATURE))
+            .filter(|o| g.is_creature(*o))
             .collect(),
         Scope::CreaturesYouControl => g.creatures_of(you).collect(),
         Scope::CreaturesOpponentControls => g.creatures_of(you.opponent()).collect(),
@@ -696,6 +696,13 @@ pub trait CardBehavior: Send + Sync {
     /// Data-driven description, if this card is expressible that way.
     fn script(&self) -> Option<&SpellScript> {
         None
+    }
+
+    /// Crew N (CR 702.121): nonzero marks this card as a Vehicle whose crew
+    /// ability move generation should offer. Crewing taps your creatures with
+    /// total power N and animates the Vehicle until end of turn.
+    fn crew_cost(&self) -> u8 {
+        0
     }
 
     /// Adjustments applied as this permanent enters the battlefield —

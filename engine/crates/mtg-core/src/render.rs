@@ -69,7 +69,7 @@ pub fn render_state(g: &Game, viewer: PlayerId) -> String {
 fn render_permanent(g: &Game, o: ObjId) -> String {
     let c = g.card(o);
     let mut s = c.name.clone();
-    if c.types.has(TypeSet::CREATURE) {
+    if g.is_creature(o) {
         let (p, t) = crate::rules::derived_pt(g, o);
         s.push_str(&format!(" {p}/{t}"));
         let dmg = g.objects.damage[o.idx()];
@@ -80,7 +80,7 @@ fn render_permanent(g: &Game, o: ObjId) -> String {
     if g.has_flag(o, ObjFlags::TAPPED) {
         s.push_str(" [T]");
     }
-    if g.has_flag(o, ObjFlags::SUMMONING_SICK) && c.types.has(TypeSet::CREATURE) {
+    if g.has_flag(o, ObjFlags::SUMMONING_SICK) && g.is_creature(o) {
         s.push_str(" [sick]");
     }
     if g.has_flag(o, ObjFlags::ATTACKING) {
@@ -106,6 +106,10 @@ pub fn render_action(g: &Game, a: &Action) -> String {
         Action::PlayLand(o) => format!("play {}", g.card(*o).name),
         Action::ActivateFromHand { card, .. } => {
             format!("cycle {}", g.card(*card).name)
+        }
+        Action::Crew { vehicle, crew } => {
+            let names: Vec<String> = crew.iter().map(|&o| g.card(o).name.clone()).collect();
+            format!("crew {} with {}", g.card(*vehicle).name, names.join(", "))
         }
         Action::CastSpell { card, targets, mode, x, cost_object, .. } => {
             let mut s = format!("cast {}", g.card(*card).name);

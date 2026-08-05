@@ -995,6 +995,56 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ultros, Obnoxious Octopus",
         make: || Box::new(Ultros),
     },
+    // "When this Vehicle enters, create a 1/1 colorless Hero creature token. /
+    // Crew 1"
+    NamedBehavior {
+        name: "Magitek Armor",
+        make: || Box::new(MagitekArmor),
+    },
+    // "Flying / Crew 1" (the transformed face of Sidequest: Card Collection).
+    NamedBehavior {
+        name: "Magicked Card",
+        make: || Box::new(MagickedCard),
+    },
+    // "When this enchantment enters, draw three cards, then discard two
+    // cards. / At the beginning of your end step, if eight or more cards are
+    // in your graveyard, transform this enchantment."
+    NamedBehavior {
+        name: "Sidequest: Card Collection",
+        make: || Box::new(SidequestCardCollection),
+    },
+    // "Flying / Whenever Balamb Garden attacks, draw a card. / Crew 1"
+    NamedBehavior {
+        name: "Balamb Garden, Airborne",
+        make: || Box::new(BalambGardenAirborne),
+    },
+    // "This land enters tapped. / {T}: Add {G} or {U}. / {5}{G}{U}, {T}:
+    // Transform this land. This ability costs {1} less to activate for each
+    // other Town you control."
+    NamedBehavior {
+        name: "Balamb Garden, SeeD Academy",
+        make: || Box::new(BalambGardenSeeD),
+    },
+    // "Flying / Whenever this Vehicle attacks, draw a card, then discard a
+    // card. / Crew 2"
+    NamedBehavior {
+        name: "Adventurer's Airship",
+        make: || Box::new(AdventurersAirship),
+    },
+    // "Flying / Whenever you cast a noncreature spell, if at least four mana
+    // was spent to cast it, The Prima Vista becomes an artifact creature
+    // until end of turn. / Crew 2"
+    NamedBehavior {
+        name: "The Prima Vista",
+        make: || Box::new(PrimaVista),
+    },
+    // "Trample / Sacrifice another artifact or creature: Put a +1/+1 counter
+    // on this Vehicle. It becomes a Spirit artifact creature in addition to
+    // its other types until end of turn."
+    NamedBehavior {
+        name: "Phantom Train",
+        make: || Box::new(PhantomTrain),
+    },
     // "{T}: Add {C}. / {1}, {T}: Add one mana of any color. / Cycling {2}"
     NamedBehavior {
         name: "Capital City",
@@ -2345,6 +2395,220 @@ impl CardBehavior for Cid {
         }
         let n = Self::artificer_count(g, p);
         (n, n)
+    }
+}
+
+// ------------------------------------------------------------------ vehicles
+
+/// Magitek Armor: ETB Hero token; Crew 1.
+struct MagitekArmor;
+
+impl CardBehavior for MagitekArmor {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::EntersBattlefield {
+            apply_effect(g, ctx, &Effect::CreateToken { card_name: "Hero", count: 1, who: Scope::You });
+        }
+    }
+}
+
+/// Magicked Card: the transformed face of Sidequest: Card Collection.
+/// Flying is data; all the code is Crew 1.
+struct MagickedCard;
+
+impl CardBehavior for MagickedCard {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+}
+
+/// Balamb Garden, Airborne: attacks -> draw; Crew 1.
+struct BalambGardenAirborne;
+
+impl CardBehavior for BalambGardenAirborne {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::Attacks {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+    }
+}
+
+/// Balamb Garden, SeeD Academy: the land face. The transform activation costs
+/// {1} less per *other* Town, computed against the live board.
+struct BalambGardenSeeD;
+
+impl CardBehavior for BalambGardenSeeD {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        let ctrl = g.controller(source);
+        let towns = g
+            .permanents_of(ctrl)
+            .filter(|&o| o != source && has_subtype(g, o, "Town"))
+            .count();
+        let cost = format!("{{{}}}{{G}}{{U}}", 5usize.saturating_sub(towns));
+        vec![AbilitySpec::new(&cost).tap()]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 && g.on_battlefield(source) {
+            mtg_core::rules::transform(g, source);
+        }
+    }
+}
+
+/// Adventurer's Airship: attacks -> draw then discard (the discard is a real
+/// pick); Crew 2.
+struct AdventurersAirship;
+
+impl CardBehavior for AdventurersAirship {
+    fn crew_cost(&self) -> u8 {
+        2
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Attacks {
+            return Resolution::Done;
+        }
+        mtg_core::rules::draw_card(g, ctx.controller);
+        if g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// The Prima Vista: animates itself off a big noncreature spell — the same
+/// until-end-of-turn animation crewing grants; Crew 2.
+struct PrimaVista;
+
+impl CardBehavior for PrimaVista {
+    fn crew_cost(&self) -> u8 {
+        2
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+        kind != TriggerKind::CastNoncreature || x.unwrap_or(0) >= 4
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && ctx.x >= 4 && g.on_battlefield(source) {
+            g.add_flag(source, mtg_core::state::ObjFlags::ANIMATED);
+        }
+    }
+}
+
+/// Phantom Train: no crew at all — it animates by eating another artifact or
+/// creature, and rides the rails as a Spirit while animated.
+struct PhantomTrain;
+
+impl CardBehavior for PhantomTrain {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("").sac_other(is_creature_or_artifact)]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if index == 0 && g.on_battlefield(source) {
+            g.add_plus_counters(source, 1);
+            g.add_flag(source, mtg_core::state::ObjFlags::ANIMATED);
+        }
+    }
+    fn granted_subtypes(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        other: ObjId,
+    ) -> Vec<mtg_core::card::SubtypeId> {
+        // "... becomes a Spirit artifact creature in addition to its other
+        // types until end of turn": the subtype lasts exactly as long as the
+        // animation flag.
+        if self_obj == other && g.has_flag(self_obj, mtg_core::state::ObjFlags::ANIMATED) {
+            g.db.find_subtype("Spirit").into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Sidequest: Card Collection: ETB draw three, discard two (two real picks);
+/// at your end step with eight or more cards in your graveyard, transform
+/// into Magicked Card.
+struct SidequestCardCollection;
+
+impl CardBehavior for SidequestCardCollection {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::EndStep)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                for _ in 0..3 {
+                    mtg_core::rules::draw_card(g, ctx.controller);
+                }
+                if g.hand(ctx.controller).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::EndStep => {
+                // "At the beginning of *your* end step, if eight or more
+                // cards are in your graveyard" — condition re-checked at
+                // resolution (CR 603.4).
+                if g.active == ctx.controller
+                    && g.zone(mtg_core::ids::ZoneKind::Graveyard, ctx.controller).len() >= 8
+                    && g.on_battlefield(source)
+                {
+                    mtg_core::rules::transform(g, source);
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        // Two discards: stage 0 chains into stage 1.
+        if stage == 0 && !g.hand(ctx.controller).is_empty() {
+            Resolution::NeedsChoice { player: ctx.controller, stage: 1 }
+        } else {
+            Resolution::Done
+        }
     }
 }
 
@@ -6242,6 +6506,189 @@ mod tests {
         assert_eq!(mtg_core::rules::derived_pt(&g, giant), (8, 8), "6/6 + 2");
         assert_eq!(mtg_core::rules::derived_pt(&g, hero), (3, 3), "1/1 Hero + 2");
         assert_eq!(mtg_core::rules::derived_pt(&g, cid), (4, 4), "Cid is neither");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn crew_animates_a_vehicle_for_the_turn() {
+        let set = fin();
+        let mut g = game(&set);
+        let armor = put(&mut g, &set, "Magitek Armor", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        // Uncrewed: an artifact, not a creature — cannot attack, not a
+        // creature target.
+        assert!(!g.is_creature(armor));
+        assert!(!mtg_core::rules::can_attack(&g, armor));
+
+        let c = ConstraintSet::new();
+        let crew = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::Crew { vehicle, crew } if *vehicle == armor && crew.as_slice() == [toad]))
+            .expect("crewing with the 4/4 is offered")
+            .clone();
+        apply_action(&mut g, &crew);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "crew tapped as cost");
+        assert!(!g.is_creature(armor), "not yet: the crew ability is on the stack");
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.is_creature(armor), "animated");
+        assert_eq!(mtg_core::rules::derived_pt(&g, armor), (4, 4));
+        assert!(mtg_core::rules::can_attack(&g, armor));
+
+        // The animation is until end of turn.
+        g.clear_eot_effects();
+        assert!(!g.is_creature(armor), "back to being a hunk of magitek");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn crew_two_takes_a_pair_of_small_creatures() {
+        let set = fin();
+        let mut g = game(&set);
+        let ship = put(&mut g, &set, "Adventurer's Airship", PlayerId::P0);
+        let hero_id = set.db.find_by_name("Hero").unwrap();
+        let h1 = g.create_object(hero_id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+        let h2 = g.create_object(hero_id, PlayerId::P0, ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0), true);
+        g.clear_flag(h1, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        g.clear_flag(h2, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Crew { crew, .. } if crew.len() == 1)),
+            "no single 1/1 can crew 2"
+        );
+        let crew = actions
+            .iter()
+            .find(|a| matches!(a, Action::Crew { vehicle, crew } if *vehicle == ship && crew.len() == 2))
+            .expect("two Heroes together crew it")
+            .clone();
+        apply_action(&mut g, &crew);
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.is_creature(ship));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn prima_vista_animates_itself_off_a_big_spell() {
+        let set = fin();
+        let mut g = game(&set);
+        let ship = put(&mut g, &set, "The Prima Vista", PlayerId::P0);
+        assert!(
+            mtg_core::rules::queue_trigger(&mut g, ship, TriggerKind::CastNoncreature, Some(3))
+                .is_empty(),
+            "three mana: the trigger does not exist"
+        );
+        mtg_core::rules::queue_trigger(&mut g, ship, TriggerKind::CastNoncreature, Some(5));
+        resolve_stack(&mut g);
+        assert!(g.is_creature(ship), "the opera house takes the stage");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn phantom_train_eats_a_body_and_becomes_a_spirit() {
+        let set = fin();
+        let mut g = game(&set);
+        let train = put(&mut g, &set, "Phantom Train", PlayerId::P0);
+        let fodder = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, sacrifice: Some(s), .. }
+                if *source == train && *s == fodder))
+            .expect("the sacrifice activation is offered")
+            .clone();
+        apply_action(&mut g, &act);
+        assert!(!g.on_battlefield(fodder), "cost paid on activation");
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.is_creature(train));
+        assert_eq!(g.objects.plus_counters[train.idx()], 1);
+        assert!(has_subtype(&g, train, "Spirit"), "a Spirit while animated");
+        assert_eq!(mtg_core::rules::derived_pt(&g, train), (5, 5), "4/4 + counter");
+
+        g.clear_eot_effects();
+        assert!(!has_subtype(&g, train, "Spirit"), "the haunting ends at cleanup");
+        assert_eq!(g.objects.plus_counters[train.idx()], 1, "the counter does not");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn seed_academy_transforms_at_a_town_discount() {
+        let set = fin();
+        let mut g = game(&set);
+        let academy = put(&mut g, &set, "Balamb Garden, SeeD Academy", PlayerId::P0);
+        put(&mut g, &set, "Treno, Dark City", PlayerId::P0);
+        put(&mut g, &set, "Treno, Dark City", PlayerId::P0);
+        // Full price {5}{G}{U}; two other Towns bring it to {3}{G}{U}.
+        let id = set.db.find_by_name("Balamb Garden, SeeD Academy").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        assert_eq!(b.abilities(&g, academy)[0].mana.generic, 3);
+
+        for _ in 0..2 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        put(&mut g, &set, "Swamp", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == academy))
+            .expect("the transform activation is affordable")
+            .clone();
+        apply_action(&mut g, &act);
+        mtg_core::rules::resolve_top(&mut g);
+        assert_eq!(g.card(academy).name, "Balamb Garden, Airborne", "transformed");
+        assert!(g.has_flag(academy, mtg_core::state::ObjFlags::TAPPED), "the {{T}} cost holds");
+        assert!(!g.is_creature(academy), "a Vehicle, not yet crewed");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sidequest_card_collection_loots_then_transforms() {
+        let set = fin();
+        let mut g = game(&set);
+        let swamp_id = set.db.find_by_name("Swamp").unwrap();
+        for _ in 0..5 {
+            g.create_object(swamp_id, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+        let quest = put(&mut g, &set, "Sidequest: Card Collection", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, quest);
+        settle(&mut g);
+        assert_eq!(g.hand(PlayerId::P0).len(), 3, "drew three");
+
+        // Two discards, each a real pick.
+        let c = ConstraintSet::new();
+        for expected_hand in [2usize, 1] {
+            let pick = legal_actions(&g, &c)
+                .iter()
+                .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(_), .. }))
+                .expect("a discard pick")
+                .clone();
+            apply_action(&mut g, &pick);
+            settle(&mut g);
+            assert_eq!(g.hand(PlayerId::P0).len(), expected_hand);
+        }
+
+        // End step with eight or more cards in the graveyard: transform.
+        for _ in 0..6 {
+            g.create_object(swamp_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        }
+        let id = set.db.find_by_name("Sidequest: Card Collection").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx { source: quest, controller: PlayerId::P0, targets: vec![], x: 0 };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::EndStep, quest, &ctx);
+        assert!(matches!(r, Resolution::Done));
+        assert_eq!(g.card(quest).name, "Magicked Card");
         g.assert_hash_consistent();
     }
 

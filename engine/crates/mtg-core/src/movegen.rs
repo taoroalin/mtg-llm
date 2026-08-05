@@ -48,6 +48,9 @@ pub enum Action {
         index: u8,
         payment: Payment,
     },
+    /// Crew a Vehicle (CR 702.121): tap `crew` (total power >= crew cost);
+    /// the ability goes on the stack and animates the Vehicle on resolution.
+    Crew { vehicle: ObjId, crew: Vec<ObjId> },
     /// Tap a permanent for mana. Only generated when mana could not simply be
     /// folded into a cast (the search never taps lands "just because").
     TapForMana(ObjId),
@@ -153,7 +156,7 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
         // A land that entered this turn can still tap for mana; summoning
         // sickness only restricts abilities with the tap symbol on creatures
         // (CR 302.6).
-        if c.types.has(TypeSet::CREATURE) && g.has_flag(o, ObjFlags::SUMMONING_SICK) {
+        if g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK) {
             continue;
         }
         out.push(ManaOption {
@@ -194,12 +197,11 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
                 }
             }
             push_permanent_targets(g, &mut out, want_controller, |g, o| {
-                let t = g.card(o).types;
-                t.has(TypeSet::CREATURE) || t.has(TypeSet::PLANESWALKER)
+                g.is_creature(o) || g.card(o).types.has(TypeSet::PLANESWALKER)
             });
         }
         TargetKind::Creature => push_permanent_targets(g, &mut out, want_controller, |g, o| {
-            g.card(o).types.has(TypeSet::CREATURE)
+            g.is_creature(o)
         }),
         TargetKind::Permanent => push_permanent_targets(g, &mut out, want_controller, |_, _| true),
         TargetKind::NonlandPermanent => {
@@ -221,8 +223,7 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
         }
         TargetKind::ArtifactOrCreature => {
             push_permanent_targets(g, &mut out, want_controller, |g, o| {
-                let t = g.card(o).types;
-                t.has(TypeSet::ARTIFACT) || t.has(TypeSet::CREATURE)
+                g.card(o).types.has(TypeSet::ARTIFACT) || g.is_creature(o)
             })
         }
         TargetKind::Land => push_permanent_targets(g, &mut out, want_controller, |g, o| {
@@ -622,8 +623,68 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     gen_hand_activated(g, c, p, &options, &pool, &mut out);
 
     gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
+    gen_crew(g, c, p, &mut out);
 
     out
+}
+
+/// Generate crew activations (CR 702.121c: any time the controller has
+/// priority). Only *minimal* crews are offered — tapping more creatures than
+/// needed is strictly dominated, the same Pareto rule the mana solver uses.
+fn gen_crew(g: &Game, c: &ConstraintSet, p: PlayerId, out: &mut Vec<Action>) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let vehicles: Vec<ObjId> = g.permanents_of(p).collect();
+    for (_, group) in group_by_class(g, &vehicles) {
+        let v = group[0];
+        let Some(b) = g.behaviors.get(g.card(v).behavior) else { continue };
+        let n = b.crew_cost() as i16;
+        if n == 0 || g.has_flag(v, ObjFlags::ANIMATED) {
+            continue;
+        }
+        // Untapped creatures — including other animated Vehicles.
+        let crews: Vec<ObjId> = g
+            .creatures_of(p)
+            .filter(|&o| !g.has_flag(o, ObjFlags::TAPPED))
+            .collect();
+        let groups = group_by_class(g, &crews);
+        // Singles first: one action per class whose power suffices.
+        let mut any_single = false;
+        for (_, members) in &groups {
+            let m = members[0];
+            if rules::derived_pt(g, m).0 >= n {
+                out.push(Action::Crew { vehicle: v, crew: vec![m] });
+                any_single = true;
+            }
+        }
+        if any_single {
+            continue; // Pairs would tap a second creature for nothing.
+        }
+        // Pairs, allowing two members of one class.
+        let mut candidates: Vec<ObjId> = Vec::new();
+        for (_, members) in &groups {
+            candidates.extend(members.iter().take(2));
+        }
+        let mut found_pair = false;
+        for i in 0..candidates.len() {
+            for j in (i + 1)..candidates.len() {
+                let (a, b2) = (candidates[i], candidates[j]);
+                if rules::derived_pt(g, a).0 + rules::derived_pt(g, b2).0 >= n {
+                    out.push(Action::Crew { vehicle: v, crew: vec![a, b2] });
+                    found_pair = true;
+                }
+            }
+        }
+        // Larger crews than two exist in principle; if the total power could
+        // reach the cost but pairs cannot, the omission is counted.
+        if !found_pair {
+            let total: i16 = crews.iter().map(|&o| rules::derived_pt(g, o).0.max(0)).sum();
+            if total >= n {
+                c.note_pruned(1);
+            }
+        }
+    }
 }
 
 /// Ceiling on enumerated X values. High enough that any reachable board can
@@ -707,9 +768,7 @@ fn gen_activated(
                     continue;
                 }
                 // {T} costs on creatures respect summoning sickness (CR 302.6).
-                if g.card(o).types.has(TypeSet::CREATURE)
-                    && g.has_flag(o, ObjFlags::SUMMONING_SICK)
-                {
+                if g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK) {
                     continue;
                 }
             }
@@ -1049,6 +1108,10 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if g.card(*o).enters_tapped {
                 g.add_flag(*o, ObjFlags::TAPPED);
             }
+            // Lands carry the marker too: one that transforms into a Vehicle
+            // the turn it was played has not been controlled since the turn
+            // began (CR 302.6). Mana production never consults the flag.
+            g.add_flag(*o, ObjFlags::SUMMONING_SICK);
             let n = g.players[p.idx()].lands_played;
             g.set_lands_played(p, n + 1);
             let ts = g.next_timestamp();
@@ -1210,6 +1273,20 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.add_flag(ability, ObjFlags::IS_ABILITY);
             g.set_ability_kind(ability, rules::HAND_ACTIVATED_BASE + *index);
             g.set_ability_source(ability, *card);
+            g.set_passes(0);
+            g.set_priority(p);
+        }
+        Action::Crew { vehicle, crew } => {
+            // Tapping the crew is the cost, paid on activation (CR 601.2h via
+            // 602.2b); the animation happens on resolution.
+            for &o in crew {
+                g.add_flag(o, ObjFlags::TAPPED);
+            }
+            let card = g.objects.card[vehicle.idx()];
+            let ability = g.create_object(card, p, ZoneKey::new(ZoneKind::Stack, p), true);
+            g.add_flag(ability, ObjFlags::IS_ABILITY);
+            g.set_ability_kind(ability, rules::CREW_KIND);
+            g.set_ability_source(ability, *vehicle);
             g.set_passes(0);
             g.set_priority(p);
         }

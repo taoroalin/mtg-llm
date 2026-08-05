@@ -115,7 +115,9 @@ fn parse_line(line: &str, db: &mut CardDb) -> Result<(CardData, Option<String>),
     card.subtypes = subtypes;
     card.oracle = oracle.to_string();
 
-    if types.has(TypeSet::CREATURE) {
+    // Anything with a printed P/T box gets it — creatures, and Vehicles,
+    // whose P/T applies whenever they are animated (CR 208.3).
+    if types.has(TypeSet::CREATURE) || !pt.is_empty() {
         let (p, t) = parse_pt(pt)?;
         card.power = p;
         card.toughness = t;

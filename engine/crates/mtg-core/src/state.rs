@@ -60,6 +60,11 @@ bitflags_lite! {
         /// declined) is indistinguishable from "not chosen yet" in the target
         /// columns themselves.
         const TARGETS_CHOSEN   = 1 << 11;
+        /// "Becomes an artifact creature until end of turn" — a crewed
+        /// Vehicle (CR 702.121) or an animated permanent. Cleared by cleanup
+        /// with the other until-end-of-turn state, and stripped on leaving
+        /// the battlefield.
+        const ANIMATED         = 1 << 12;
     }
 }
 
@@ -1088,8 +1093,16 @@ impl Game {
     }
 
     pub fn creatures_of(&self, p: PlayerId) -> impl Iterator<Item = ObjId> + '_ {
-        self.permanents_of(p)
-            .filter(move |o| self.card(*o).types.has(TypeSet::CREATURE))
+        self.permanents_of(p).filter(move |o| self.is_creature(*o))
+    }
+
+    /// Whether an object is a creature *right now*: printed creature type, or
+    /// animated for the turn (a crewed Vehicle). The battlefield check makes
+    /// this safe to ask of any object — animation is battlefield state.
+    #[inline]
+    pub fn is_creature(&self, o: ObjId) -> bool {
+        self.card(o).types.has(TypeSet::CREATURE)
+            || (self.has_flag(o, ObjFlags::ANIMATED) && self.on_battlefield(o))
     }
 
     /// Derived power/toughness.
@@ -1178,6 +1191,7 @@ impl Game {
             self.set_obj(o, ObjField::EotPower, 0);
             self.set_obj(o, ObjField::EotToughness, 0);
             self.set_obj(o, ObjField::EotKeywords, 0);
+            self.clear_flag(o, ObjFlags::ANIMATED);
         }
     }
 

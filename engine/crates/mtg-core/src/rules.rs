@@ -409,6 +409,11 @@ pub const ACTIVATED_BASE: u8 = 100;
 /// `kind - HAND_ACTIVATED_BASE`" — cycling and friends (CR 702.29).
 pub const HAND_ACTIVATED_BASE: u8 = 200;
 
+/// `ability_kind` for a crew ability on the stack (CR 702.121b). Sits below
+/// ACTIVATED_BASE but above every kind-and-instance encoding (instances are
+/// capped at six, so trigger encodings stay under 96).
+pub const CREW_KIND: u8 = 99;
+
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
 fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
     ResolveCtx {
@@ -488,7 +493,14 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     let behavior = g.db.get(card).behavior;
     let ctx = ctx_for(g, ability);
 
-    let r = if raw_kind >= HAND_ACTIVATED_BASE {
+    let r = if raw_kind == CREW_KIND {
+        // Crew resolving: the Vehicle becomes an artifact creature for the
+        // turn — if it is still around (CR 702.121b).
+        if g.on_battlefield(source) {
+            g.add_flag(source, ObjFlags::ANIMATED);
+        }
+        crate::effect::Resolution::Done
+    } else if raw_kind >= HAND_ACTIVATED_BASE {
         let index = (raw_kind - HAND_ACTIVATED_BASE) as usize;
         match g.behaviors.clone().get(behavior) {
             Some(b) => b.resolve_hand_activated_staged(g, index, source, &ctx),
@@ -604,7 +616,7 @@ pub fn state_based_actions(g: &mut Game) -> bool {
         // the battlefield is not mutated mid-scan.
         let mut dying: Vec<ObjId> = Vec::new();
         for &o in g.battlefield() {
-            if !g.card(o).types.has(TypeSet::CREATURE) {
+            if !g.is_creature(o) {
                 continue;
             }
             let (_, t) = derived_pt(g, o);
@@ -708,7 +720,11 @@ pub fn state_based_actions(g: &mut Game) -> bool {
             .copied()
             .filter(|&o| {
                 let a = g.objects.attached_to[o.idx()];
-                a.is_some() && !g.on_battlefield(a) && !g.has_flag(o, ObjFlags::BLOCKING)
+                // Gone, or no longer a creature (a Vehicle whose animation
+                // ended, CR 704.5q) — either way the attachment is illegal.
+                a.is_some()
+                    && !g.has_flag(o, ObjFlags::BLOCKING)
+                    && (!g.on_battlefield(a) || !g.is_creature(a))
             })
             .collect()
         };
@@ -763,7 +779,7 @@ pub fn can_block(g: &Game, blocker: ObjId, attacker: ObjId) -> bool {
 /// Whether a creature can be declared as an attacker.
 pub fn can_attack(g: &Game, o: ObjId) -> bool {
     g.on_battlefield(o)
-        && g.card(o).types.has(TypeSet::CREATURE)
+        && g.is_creature(o)
         && !g.has_flag(o, ObjFlags::TAPPED)
         && !derived_keywords(g, o).has(Keywords::DEFENDER)
         && (!g.has_flag(o, ObjFlags::SUMMONING_SICK)
@@ -1017,9 +1033,11 @@ pub fn resolve_top(g: &mut Game) {
         g.set_x_value(top, 0);
         g.move_to_zone(top, ZoneKey::new(ZoneKind::Battlefield, owner));
         g.set_controller(top, controller);
-        if g.card(top).types.has(TypeSet::CREATURE) {
-            g.add_flag(top, ObjFlags::SUMMONING_SICK);
-        }
+        // Every permanent gets the marker: a Vehicle that entered this turn
+        // and is crewed later today is a creature that has not been under its
+        // controller's control since the turn began (CR 302.6). Non-creatures
+        // never consult the flag, so it is free for them.
+        g.add_flag(top, ObjFlags::SUMMONING_SICK);
         if g.card(top).enters_tapped {
             g.add_flag(top, ObjFlags::TAPPED);
         }
