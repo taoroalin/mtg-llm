@@ -1007,6 +1007,9 @@ fn gen_activated(
             if spec.your_turn_only && p != g.active {
                 continue;
             }
+            if spec.available.is_some_and(|f| !f(g, o)) {
+                continue;
+            }
             if spec.tap_self {
                 if g.has_flag(o, ObjFlags::TAPPED) {
                     continue;

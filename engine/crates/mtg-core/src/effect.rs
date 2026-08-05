@@ -576,6 +576,10 @@ pub struct AbilitySpec {
     pub once_per_turn: bool,
     /// "Activate only during your turn."
     pub your_turn_only: bool,
+    /// "Activate only if <game condition>" — an arbitrary availability gate
+    /// checked at activation time (Blitzball's "only if an opponent was
+    /// dealt combat damage by a legendary creature this turn").
+    pub available: Option<fn(&Game, ObjId) -> bool>,
 }
 
 impl AbilitySpec {
@@ -596,6 +600,7 @@ impl AbilitySpec {
             adds_mana_multi: Vec::new(),
             once_per_turn: false,
             your_turn_only: false,
+            available: None,
         }
     }
     pub fn tap(mut self) -> Self {
@@ -617,6 +622,10 @@ impl AbilitySpec {
     pub fn sac_others(mut self, f: fn(&Game, ObjId) -> bool, n: u8) -> Self {
         self.sacrifice_other = Some(f);
         self.sacrifice_other_n = n;
+        self
+    }
+    pub fn only_if(mut self, f: fn(&Game, ObjId) -> bool) -> Self {
+        self.available = Some(f);
         self
     }
     pub fn pay_life(mut self, n: i32) -> Self {

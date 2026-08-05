@@ -120,6 +120,11 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         treasure.verified = true;
         db.add(treasure);
 
+        // No printed FIN card carries the Ninja subtype — it only exists as
+        // Ninja's Blades' grant — so intern it here or the grant resolves to
+        // nothing.
+        db.intern_subtype("Ninja");
+
         // Angelo: Rinoa's legendary 1/1 green-white Dog token.
         let mut angelo = mtg_core::card::CardData::creature("Angelo", "", 1, 1);
         angelo.supertypes = mtg_core::card::SuperTypes::LEGENDARY;
@@ -1770,6 +1775,54 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Squall, SeeD Mercenary",
         make: || Box::new(SquallSeedMercenary),
+    },
+    // "{T}: Add X mana in any combination of {U} and/or {R}, where X is Vivi
+    // Ornitier's power. / Whenever you cast a noncreature spell, put a +1/+1
+    // counter on Vivi Ornitier and it deals 1 damage to each opponent."
+    NamedBehavior {
+        name: "A-Vivi Ornitier",
+        make: || Box::new(AVivi),
+    },
+    // "{T}: Add one mana of any color. / GOOOOAAAALLL! — {T}, Sacrifice this
+    // artifact: Draw two cards. Activate only if an opponent was dealt
+    // combat damage by a legendary creature this turn." (the mana is data)
+    NamedBehavior {
+        name: "Blitzball",
+        make: || Box::new(Blitzball),
+    },
+    // "Job select / Equipped creature gets +1/+1, is a Ninja in addition to
+    // its other types, and has 'Whenever this creature deals combat damage
+    // to a player, draw a card, then discard a card. That player loses life
+    // equal to the discarded card's mana value.' / Mutsunokami — Equip {2}"
+    NamedBehavior {
+        name: "Ninja's Blades",
+        make: || Box::new(NinjasBlades { inner: Equipment::job("{2}", (1, 1), "Ninja") }),
+    },
+    // "Job select / Equipped creature is a Shaman in addition to its other
+    // types and has 'Whenever this creature attacks, you may put a creature
+    // card from your hand onto the battlefield. If that card is an
+    // enchantment card, it enters tapped and attacking.' / Abraxas —
+    // Equip {3}"
+    NamedBehavior {
+        name: "Summoner's Grimoire",
+        make: || Box::new(SummonersGrimoire { inner: Equipment::job("{3}", (0, 0), "Shaman") }),
+    },
+    // "Lifelink / Whenever Garnet attacks, you may remove a lore counter
+    // from each of any number of Sagas you control. Put a +1/+1 counter on
+    // Garnet for each lore counter removed this way."
+    NamedBehavior {
+        name: "Garnet, Princess of Alexandria",
+        make: || Box::new(GarnetPrincessOfAlexandria),
+    },
+    // "Whenever one or more Birds you control attack, look at that many
+    // cards from the top of your library. You may put one of them into your
+    // hand. Then put any number of land cards from among them onto the
+    // battlefield tapped and the rest into your graveyard. / Landfall —
+    // Whenever a land you control enters, Choco gets +1/+0 until end of
+    // turn."
+    NamedBehavior {
+        name: "Choco, Seeker of Paradise",
+        make: || Box::new(ChocoSeekerOfParadise),
     },
 ];
 
@@ -8810,6 +8863,376 @@ impl CardBehavior for SquallSeedMercenary {
     }
 }
 
+// ----------------------------------------------------- straggler sweep no. 2
+
+/// A-Vivi Ornitier: the Alchemy rebalance — the mana burst taps instead of
+/// being once-a-turn, and the cast trigger pings as real damage.
+struct AVivi;
+
+impl CardBehavior for AVivi {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        let x = mtg_core::rules::derived_pt(g, source).0.max(0) as u8;
+        (0..=x)
+            .map(|u| AbilitySpec::new("").tap().mana_multi(vec![(Color::Blue, u), (Color::Red, x - u)]))
+            .collect()
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CastNoncreature && g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+            apply_effect(g, ctx, &Effect::DealDamage { amount: 1, to: Scope::Opponent });
+        }
+    }
+}
+
+/// Blitzball: mana rock (data) with a victory-lap cash-out.
+struct Blitzball;
+
+fn opponent_took_legendary_damage(g: &Game, o: ObjId) -> bool {
+    g.players[g.controller(o).opponent().idx()].legendary_damaged_this_turn
+}
+
+impl CardBehavior for Blitzball {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("").tap().sac_self().only_if(opponent_took_legendary_damage)]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        mtg_core::rules::draw_card(g, ctx.controller);
+        mtg_core::rules::draw_card(g, ctx.controller);
+    }
+}
+
+/// Ninja's Blades: the Job cycle's Ninja — the bearer's connects loot, and
+/// the victim pays the discarded card's mana value in life.
+struct NinjasBlades {
+    inner: Equipment,
+}
+
+impl CardBehavior for NinjasBlades {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.inner.static_pt_bonus(g, self_obj, other)
+    }
+    fn granted_subtypes(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        other: ObjId,
+    ) -> Vec<mtg_core::card::SubtypeId> {
+        self.inner.granted_subtypes(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        self.inner.triggers_on(kind) || kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return true;
+        }
+        // Granted to the bearer: only its own connects count.
+        x == Some(g.objects.attached_to[source.idx()].0)
+            && g.objects.attached_to[source.idx()].is_some()
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            self.inner.resolve_trigger(g, kind, source, ctx);
+            return Resolution::Done;
+        }
+        mtg_core::rules::draw_card(g, ctx.controller);
+        if g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let mv = g.card(o).mana_cost.mana_value() as i32;
+            discard(g, o);
+            // Two players: the damaged player is the opponent.
+            g.lose_life(ctx.controller.opponent(), mv);
+            mtg_core::rules::state_based_actions(g);
+        }
+        Resolution::Done
+    }
+}
+
+/// Summoner's Grimoire: the Job cycle's Shaman — the bearer's attacks
+/// unload a creature from hand, sagas arriving tapped and attacking.
+struct SummonersGrimoire {
+    inner: Equipment,
+}
+
+impl CardBehavior for SummonersGrimoire {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn granted_subtypes(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        other: ObjId,
+    ) -> Vec<mtg_core::card::SubtypeId> {
+        self.inner.granted_subtypes(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        self.inner.triggers_on(kind) || kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Attacks {
+            self.inner.resolve_trigger(g, kind, source, ctx);
+            return Resolution::Done;
+        }
+        let any = g.hand(ctx.controller).iter().any(|&o| g.card(o).types.has(TypeSet::CREATURE));
+        if !any {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .hand(p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::CREATURE))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller));
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            if g.card(o).types.has(TypeSet::ENCHANTMENT) {
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                g.add_flag(o, mtg_core::state::ObjFlags::ATTACKING);
+            }
+            mtg_core::rules::on_permanent_entered(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// Garnet, Princess of Alexandria: attacking trades her Sagas' lore for
+/// counters, each Saga at most once (a turn-mark scratch bit remembers who
+/// already paid this resolution).
+struct GarnetPrincessOfAlexandria;
+
+/// Per-resolution scratch bit, sibling of Gilgamesh's MARK_PLACED.
+const MARK_TOUCHED: u8 = 1 << 5;
+
+impl GarnetPrincessOfAlexandria {
+    fn eligible(g: &Game, p: PlayerId) -> Vec<ObjId> {
+        g.permanents_of(p)
+            .filter(|&o| {
+                has_subtype(g, o, "Saga")
+                    && g.objects.x_value[o.idx()] >= 1
+                    && g.objects.turn_marks[o.idx()] & MARK_TOUCHED == 0
+            })
+            .collect()
+    }
+    fn clear_marks(g: &mut Game, p: PlayerId) {
+        let touched: Vec<ObjId> = g
+            .permanents_of(p)
+            .filter(|&o| g.objects.turn_marks[o.idx()] & MARK_TOUCHED != 0)
+            .collect();
+        for o in touched {
+            let m = g.objects.turn_marks[o.idx()];
+            g.set_turn_marks(o, m & !MARK_TOUCHED);
+        }
+    }
+}
+
+impl CardBehavior for GarnetPrincessOfAlexandria {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if Self::eligible(g, ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let mut picks: Vec<Pick> =
+            Self::eligible(g, g.controller(source)).into_iter().map(Pick::Object).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if let Pick::Object(saga) = pick {
+            // Removing lore does not rewind chapters (the card says so).
+            let lore = g.objects.x_value[saga.idx()];
+            g.set_x_value(saga, lore.saturating_sub(1));
+            let m = g.objects.turn_marks[saga.idx()];
+            g.set_turn_marks(saga, m | MARK_TOUCHED);
+            let garnet = g.objects.ability_source[ctx.source.idx()];
+            if g.on_battlefield(garnet) {
+                mtg_core::rules::put_plus_counters(g, garnet, 1);
+            }
+            if !Self::eligible(g, p).is_empty() {
+                return Resolution::NeedsChoice { player: p, stage: 0 };
+            }
+        }
+        Self::clear_marks(g, p);
+        Resolution::Done
+    }
+}
+
+/// Choco, Seeker of Paradise: bird raids dig as deep as the flock, keep one
+/// card, ramp the lands, and pitch the rest. Stage encoding: below 100 the
+/// hand pick's window; 100 + k the land-deploy phase with k cards left.
+struct ChocoSeekerOfParadise;
+
+impl ChocoSeekerOfParadise {
+    const DEPLOY_BASE: u16 = 100;
+
+    fn dump(g: &mut Game, p: PlayerId, k: usize) {
+        for o in top_n(g, p, k) {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+        }
+    }
+    fn deploy_stage(g: &mut Game, p: PlayerId, k: usize) -> Resolution {
+        let lands =
+            top_n(g, p, k).iter().any(|&o| g.card(o).types.has(TypeSet::LAND));
+        if k == 0 || !lands {
+            Self::dump(g, p, k);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: p, stage: Self::DEPLOY_BASE + k as u16 }
+    }
+}
+
+impl CardBehavior for ChocoSeekerOfParadise {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YouAttack | TriggerKind::YourLandEnters)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        _source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::YouAttack
+            || g.battlefield().iter().any(|&o| {
+                g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING) && has_subtype(g, o, "Bird")
+            })
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::YourLandEnters => {
+                if g.on_battlefield(source) {
+                    g.pump_until_eot(source, 1, 0);
+                }
+                Resolution::Done
+            }
+            TriggerKind::YouAttack => {
+                let birds = g
+                    .battlefield()
+                    .iter()
+                    .filter(|&&o| {
+                        g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING)
+                            && has_subtype(g, o, "Bird")
+                    })
+                    .count();
+                let w = g.library(ctx.controller).len().min(birds);
+                if w == 0 {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: w as u16 }
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        if stage >= Self::DEPLOY_BASE {
+            let k = (stage - Self::DEPLOY_BASE) as usize;
+            let mut picks: Vec<Pick> = top_n(g, p, k)
+                .into_iter()
+                .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+                .map(Pick::Object)
+                .collect();
+            picks.push(Pick::Decline);
+            return picks;
+        }
+        // The hand pick is "you may put one of them into your hand".
+        let mut picks: Vec<Pick> =
+            top_n(g, p, stage as usize).into_iter().map(Pick::Object).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        if stage >= Self::DEPLOY_BASE {
+            let k = (stage - Self::DEPLOY_BASE) as usize;
+            if let Pick::Object(o) = pick {
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, p));
+                g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                mtg_core::rules::on_permanent_entered(g, o);
+                return Self::deploy_stage(g, p, k - 1);
+            }
+            Self::dump(g, p, k);
+            return Resolution::Done;
+        }
+        let mut w = stage as usize;
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+            w -= 1;
+        }
+        Self::deploy_stage(g, p, w)
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -13894,6 +14317,177 @@ mod tests {
         resolve_stack(&mut g);
         assert!(g.on_battlefield(corpse), "reanimated");
         assert_eq!(g.zone_of(too_big), ZoneKind::Graveyard, "mana value four stays put");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn a_vivi_scales_his_burst_and_pings_on_casts() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let vivi = put(&mut g, &set, "A-Vivi Ornitier", PlayerId::P0);
+        let vivi_card = set.db.find_by_name("A-Vivi Ornitier").unwrap();
+        let b = set.behaviors.get(set.db.get(vivi_card).behavior).unwrap();
+        let base = mtg_core::rules::derived_pt(&g, vivi).0.max(0) as usize;
+        assert_eq!(b.abilities(&g, vivi).len(), base + 1, "one split per point of power");
+
+        mtg_core::rules::queue_trigger(&mut g, vivi, TriggerKind::CastNoncreature, Some(2));
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[vivi.idx()], 1, "the cast fed him");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 19, "and burned the opponent");
+        assert_eq!(
+            b.abilities(&g, vivi).len(),
+            base + 2,
+            "the burst grew with his power"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn blitzball_cashes_out_only_after_a_legendary_goal() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ball = put(&mut g, &set, "Blitzball", PlayerId::P0);
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let c = ConstraintSet::new();
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == ball)),
+            "no goal, no cash-out"
+        );
+        g.set_legendary_damaged_this_turn(PlayerId::P1, true);
+        let goal = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == ball))
+            .expect("the gate opens after a legendary connects")
+            .clone();
+        apply_action(&mut g, &goal);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(ball), "sacrificed");
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "drew two");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ninjas_blades_job_select_and_bearer_loot() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        // A playable land keeps a decision parked so the driver stays in
+        // this turn.
+        let land_id = set.db.find_by_name("Forest").unwrap();
+        g.create_object(land_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let blades = enter(&mut g, &set, "Ninja's Blades", PlayerId::P0);
+        resolve_stack(&mut g);
+        let hero = g.objects.attached_to[blades.idx()];
+        assert!(hero.is_some() && g.card(hero).name == "Hero", "Job select made a Hero");
+        assert!(has_subtype(&g, hero, "Ninja"), "and the Hero moonlights as a Ninja");
+
+        // The bearer connects: draw, discard, and the victim pays the mana
+        // value of what was pitched.
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap(); // mv 4
+        let pitched =
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            blades,
+            TriggerKind::CombatDamageToPlayer,
+            Some(hero.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, pitched);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 16, "paid the toad's mana value");
+        assert_eq!(g.zone_of(pitched), ZoneKind::Graveyard);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn summoners_grimoire_unloads_on_attack() {
+        let set = fin();
+        let mut g = game(&set);
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let grimoire = put(&mut g, &set, "Summoner's Grimoire", PlayerId::P0);
+        g.set_attached_to(grimoire, bearer);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+        let saga_id = set.db.find_by_name("Summon: Choco/Mog").unwrap();
+        let saga =
+            g.create_object(saga_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer]));
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, saga);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(saga), "the Saga hit the battlefield");
+        assert!(g.has_flag(saga, mtg_core::state::ObjFlags::TAPPED), "tapped");
+        assert!(g.has_flag(saga, mtg_core::state::ObjFlags::ATTACKING), "and attacking");
+        assert_eq!(g.objects.x_value[saga.idx()], 1, "with its first lore counter");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn garnet_trades_lore_for_counters() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let garnet = put(&mut g, &set, "Garnet, Princess of Alexandria", PlayerId::P0);
+        let saga = enter(&mut g, &set, "Summon: Choco/Mog", PlayerId::P0);
+        resolve_stack(&mut g); // chapter I resolves
+        assert_eq!(g.objects.x_value[saga.idx()], 1);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![garnet]));
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, saga);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.x_value[saga.idx()], 0, "a lore counter came off");
+        assert_eq!(g.objects.plus_counters[garnet.idx()], 1, "and became a +1/+1 counter");
+        assert_eq!(g.objects.turn_marks[saga.idx()] & (1 << 5), 0, "scratch bit cleared");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn choco_raids_as_deep_as_the_flock() {
+        let set = fin();
+        let mut g = game(&set);
+        let choco = put(&mut g, &set, "Choco, Seeker of Paradise", PlayerId::P0);
+        let bird = put(&mut g, &set, "Bird", PlayerId::P0);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+        let forest = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let keeper = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0); // top
+        let before = mtg_core::rules::derived_pt(&g, choco).0;
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![choco, bird]));
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, keeper); // two birds: look at two, keep the toad
+        choose(&mut g, forest); // deploy the land tapped
+        resolve_stack(&mut g);
+        assert!(g.hand(PlayerId::P0).contains(&keeper));
+        assert!(g.on_battlefield(forest) && g.has_flag(forest, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(
+            mtg_core::rules::derived_pt(&g, choco).0,
+            before + 1,
+            "his own landfall pumped the raid"
+        );
         g.assert_hash_consistent();
     }
 }

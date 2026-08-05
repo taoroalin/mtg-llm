@@ -1485,6 +1485,13 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
         }
         if let Some(p) = h.player {
             g.lose_life(p, h.amount as i32);
+            // "An opponent was dealt combat damage by a legendary creature
+            // this turn" (Blitzball) — remembered on the damaged player.
+            if h.amount > 0
+                && g.card(h.source).supertypes.has(crate::card::SuperTypes::LEGENDARY)
+            {
+                g.set_legendary_damaged_this_turn(p, true);
+            }
             // "Whenever a creature you control deals combat damage to a
             // player" watchers, with the dealer's identity for "this
             // creature"-scoped versions on equipment.
@@ -1637,6 +1644,7 @@ fn begin_step(g: &mut Game) {
             for p in [PlayerId::P0, PlayerId::P1] {
                 g.set_life_gained_this_turn(p, 0);
                 g.set_flipped_coins_this_turn(p, false);
+                g.set_legendary_damaged_this_turn(p, false);
             }
             g.set_creatures_died_this_turn(0);
             let ap = g.active;
