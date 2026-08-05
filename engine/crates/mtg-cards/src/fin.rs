@@ -1024,6 +1024,21 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "The Fire Crystal",
         make: || Box::new(FireCrystal),
     },
+    // "Black spells ... {1} less. / If a nontoken creature an opponent
+    // controls would die, instead exile it and you gain 2 life. / {4}{B}{B},
+    // {T}: Put target creature card exiled with The Darkness Crystal onto
+    // the battlefield tapped under your control with two additional +1/+1
+    // counters on it."
+    NamedBehavior {
+        name: "The Darkness Crystal",
+        make: || Box::new(DarknessCrystal),
+    },
+    // "Affinity for artifacts / Flying / When this creature enters,
+    // surveil 2."
+    NamedBehavior {
+        name: "Valkyrie Aerial Unit",
+        make: || Box::new(ValkyrieAerialUnit),
+    },
     // "Affinity for Birds / When Bartz and Boko enters, each other Bird you
     // control deals damage equal to its power to target creature an opponent
     // controls."
@@ -1772,7 +1787,7 @@ impl CardBehavior for Coeurl {
     fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
         vec![AbilitySpec::new("{1}{W}")
             .tap()
-            .target_filtered(TargetRequirement::new(TargetKind::Creature), |g, o| {
+            .target_filtered(TargetRequirement::new(TargetKind::Creature), |g, _src, o| {
                 !g.card(o).types.has(TypeSet::ENCHANTMENT)
             })
             .effect(Effect::Tap { what: Scope::Target(0) })]
@@ -2729,6 +2744,145 @@ impl CardBehavior for WaterCrystal {
     }
 }
 
+/// The Darkness Crystal: black discount; opposing nontoken creatures don't
+/// die, they get taken (exiled with the crystal, 2 life); and the crystal can
+/// later put a taken creature onto your battlefield.
+struct DarknessCrystal;
+
+impl CardBehavior for DarknessCrystal {
+    fn spell_cost_reduction(&self, g: &Game, _self_obj: ObjId, spell: ObjId) -> u8 {
+        if g.card(spell).colors.has(Color::Black) { 1 } else { 0 }
+    }
+    fn replace_death(&self, g: &mut Game, self_obj: ObjId, dying: ObjId) -> bool {
+        let me = g.controller(self_obj);
+        if g.controller(dying) == me
+            || g.has_flag(dying, mtg_core::state::ObjFlags::TOKEN)
+            || !g.is_creature(dying)
+        {
+            return false;
+        }
+        let owner = g.objects.owner[dying.idx()];
+        g.move_to_zone(dying, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Exile, owner));
+        // Tracked *after* the zone-change strip: "exiled with The Darkness
+        // Crystal" is an association with this particular crystal object.
+        g.set_attached_to(dying, self_obj);
+        mtg_core::rules::gain_life(g, me, 2);
+        true
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{4}{B}{B}").tap().target_filtered(
+            TargetRequirement::new(TargetKind::CardInExile),
+            |g, src, o| g.objects.attached_to[o.idx()] == src && is_creature_card(g, o),
+        )]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 {
+            return;
+        }
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) != mtg_core::ids::ZoneKind::Exile {
+            return; // left exile before resolution; fizzle
+        }
+        g.set_attached_to(o, mtg_core::ids::ObjId::NONE);
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Battlefield, ctx.controller));
+        g.set_controller(o, ctx.controller);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(o, ts);
+        mtg_core::rules::put_plus_counters(g, o, 2);
+        mtg_core::rules::on_permanent_entered(g, o);
+    }
+}
+
+/// Valkyrie Aerial Unit: affinity for artifacts; ETB surveil 2, decomposed
+/// into exact picks — the fate of each of the top two cards, then their
+/// order if both stay.
+struct ValkyrieAerialUnit;
+
+impl ValkyrieAerialUnit {
+    const DECIDE_A: u16 = 0;
+    const DECIDE_B_AFTER_KEEP: u16 = 1;
+    const DECIDE_B_AFTER_MILL: u16 = 2;
+    const ORDER_BOTH: u16 = 3;
+}
+
+impl CardBehavior for ValkyrieAerialUnit {
+    fn self_cost_reduction(&self, g: &Game, spell: ObjId) -> u8 {
+        g.permanents_of(g.controller(spell))
+            .filter(|&o| g.card(o).types.has(TypeSet::ARTIFACT))
+            .count()
+            .min(u8::MAX as usize) as u8
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield || g.library(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: Self::DECIDE_A }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        // Every stage is a binary pick: Index(0) = keep/keep-order,
+        // Index(1) = graveyard/swap.
+        vec![Pick::Index(0), Pick::Index(1)]
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let yard = pick == Pick::Index(1);
+        match stage {
+            Self::DECIDE_A => {
+                let had_second = g.library(p).len() >= 2;
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                if !had_second {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice {
+                    player: p,
+                    stage: if yard { Self::DECIDE_B_AFTER_MILL } else { Self::DECIDE_B_AFTER_KEEP },
+                }
+            }
+            Self::DECIDE_B_AFTER_MILL => {
+                // A went to the yard, so B is now the top card.
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                Resolution::Done
+            }
+            Self::DECIDE_B_AFTER_KEEP => {
+                let n = g.library(p).len();
+                let b = g.library(p)[n - 2];
+                if yard {
+                    let owner = g.objects.owner[b.idx()];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Graveyard, owner));
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: p, stage: Self::ORDER_BOTH }
+            }
+            Self::ORDER_BOTH => {
+                if yard {
+                    // Swap the top two: re-appending the second card puts it
+                    // on top (the library is stored bottom-first).
+                    let n = g.library(p).len();
+                    let b = g.library(p)[n - 2];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(mtg_core::ids::ZoneKind::Library, p));
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
 /// Bartz and Boko: affinity for Birds, and a flock-sized ETB volley.
 struct BartzAndBoko;
 
@@ -3202,11 +3356,11 @@ impl CardBehavior for PhoenixDown {
         vec![
             AbilitySpec::new("{1}{W}").tap().exile_self_cost().target_filtered(
                 TargetRequirement::new(TargetKind::CardInGraveyard).yours(),
-                phoenix_down_returnable,
+                |g, _src, o| phoenix_down_returnable(g, o),
             ),
             AbilitySpec::new("{1}{W}").tap().exile_self_cost().target_filtered(
                 TargetRequirement::new(TargetKind::Creature),
-                is_skeleton_spirit_or_zombie,
+                |g, _src, o| is_skeleton_spirit_or_zombie(g, o),
             ),
         ]
     }
@@ -7489,6 +7643,114 @@ mod tests {
         assert!(!g.on_battlefield(token), "sacrificed at the end step");
         assert!(g.on_battlefield(toad), "the original is untouched");
         g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn darkness_crystal_takes_what_would_die() {
+        let set = fin();
+        let mut g = game(&set);
+        let crystal = put(&mut g, &set, "The Darkness Crystal", PlayerId::P0);
+        let victim = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let own = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        let life = g.players[PlayerId::P0.idx()].life;
+
+        mtg_core::rules::destroy_permanent(&mut g, victim);
+        assert_eq!(g.zone_of(victim), ZoneKind::Exile, "taken, not dead");
+        assert_eq!(g.objects.attached_to[victim.idx()], crystal, "tracked");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, life + 2);
+
+        // Your own creatures still just die.
+        mtg_core::rules::destroy_permanent(&mut g, own);
+        assert_eq!(g.zone_of(own), ZoneKind::Graveyard);
+
+        // The recovery ability targets exactly the tracked card.
+        for _ in 0..6 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let act = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == crystal && targets.as_slice() == [Target::Object(victim)]))
+            .expect("the taken creature is recoverable")
+            .clone();
+        apply_action(&mut g, &act);
+        mtg_core::rules::resolve_top(&mut g);
+        assert!(g.on_battlefield(victim));
+        assert_eq!(g.controller(victim), PlayerId::P0, "under your control");
+        assert!(g.has_flag(victim, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.plus_counters[victim.idx()], 2, "two counters");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn valkyrie_surveils_two_with_exact_picks() {
+        let set = fin();
+        // Path one: yard both.
+        let mut g = game(&set);
+        let m = set.db.find_by_name("Mountain").unwrap();
+        let f = set.db.find_by_name("Forest").unwrap();
+        g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false); // bottom
+        let b_card = g.create_object(f, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let a_card = g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false); // top
+        let valk = put(&mut g, &set, "Valkyrie Aerial Unit", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, valk);
+        settle(&mut g);
+
+        let c = ConstraintSet::new();
+        let yard = |g: &Game, c: &ConstraintSet| {
+            legal_actions(g, c)
+                .iter()
+                .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(1), .. }))
+                .unwrap()
+                .clone()
+        };
+        let a1 = yard(&g, &c);
+        apply_action(&mut g, &a1); // A to the yard
+        settle(&mut g);
+        let a2 = yard(&g, &c);
+        apply_action(&mut g, &a2); // B to the yard
+        assert_eq!(g.zone_of(a_card), ZoneKind::Graveyard);
+        assert_eq!(g.zone_of(b_card), ZoneKind::Graveyard);
+        assert_eq!(g.library(PlayerId::P0).len(), 1);
+        g.assert_hash_consistent();
+
+        // Path two: keep both, swapped — B ends up on top.
+        let mut g = game(&set);
+        g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let b2 = g.create_object(f, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        let valk = put(&mut g, &set, "Valkyrie Aerial Unit", PlayerId::P0);
+        mtg_core::rules::on_permanent_entered(&mut g, valk);
+        settle(&mut g);
+        let keep = |g: &Game, c: &ConstraintSet| {
+            legal_actions(g, c)
+                .iter()
+                .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+                .unwrap()
+                .clone()
+        };
+        let k1 = keep(&g, &c);
+        apply_action(&mut g, &k1); // keep A
+        settle(&mut g);
+        let k2 = keep(&g, &c);
+        apply_action(&mut g, &k2); // keep B
+        settle(&mut g);
+        let sw = yard(&g, &c);
+        apply_action(&mut g, &sw); // Index(1) at the order stage = swap
+        assert_eq!(*g.library(PlayerId::P0).last().unwrap(), b2, "B surfaced on top");
+        g.assert_hash_consistent();
+
+        // Affinity: two artifacts shave {2}.
+        let mut g = game(&set);
+        put(&mut g, &set, "Phoenix Down", PlayerId::P0);
+        put(&mut g, &set, "Iron Giant", PlayerId::P0);
+        let id = set.db.find_by_name("Valkyrie Aerial Unit").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let eff = mtg_core::rules::effective_cast_cost(&g, PlayerId::P0, spell, set.db.get(id).mana_cost);
+        assert_eq!(eff.generic, 3, "{{5}} minus two artifacts");
     }
 
     #[test]

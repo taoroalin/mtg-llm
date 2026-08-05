@@ -245,6 +245,15 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
                 }
             }
         }
+        TargetKind::CardInExile => {
+            for &o in g.zone(ZoneKind::Exile, PlayerId::P0) {
+                // Spent ability objects and dead tokens are parked here too;
+                // they are not cards and can never be targets.
+                if !g.has_flag(o, ObjFlags::IS_ABILITY) && !g.has_flag(o, ObjFlags::TOKEN) {
+                    out.push(Target::Object(o));
+                }
+            }
+        }
     }
     out
 }
@@ -838,7 +847,7 @@ fn gen_activated(
                 p,
                 c.max_target_combos,
                 |g, idx, t| match (filters.get(idx).copied().flatten(), t) {
-                    (Some(f), Target::Object(obj)) => f(g, obj),
+                    (Some(f), Target::Object(obj)) => f(g, o, obj),
                     _ => true,
                 },
             );

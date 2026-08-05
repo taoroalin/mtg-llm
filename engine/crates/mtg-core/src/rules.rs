@@ -83,6 +83,23 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         return;
     }
 
+    // Battlefield statics that replace deaths outright ("instead exile it
+    // and you gain 2 life", CR 614.6). A replaced death is not a death: no
+    // dies triggers, no death watchers.
+    if g.on_battlefield(o) && g.profile.has_custom_behavior {
+        let watchers: Vec<ObjId> = g.battlefield().to_vec();
+        for w in watchers {
+            if w == o {
+                continue;
+            }
+            if let Some(b) = g.behaviors.clone().get(g.card(w).behavior) {
+                if b.replace_death(g, w, o) {
+                    return;
+                }
+            }
+        }
+    }
+
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
     } else {

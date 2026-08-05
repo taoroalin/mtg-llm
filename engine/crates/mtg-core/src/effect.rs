@@ -130,6 +130,9 @@ pub enum TargetKind {
     Land,
     SpellOnStack,
     CardInGraveyard,
+    /// A card in exile. Almost always combined with a source-aware filter
+    /// ("exiled with this").
+    CardInExile,
 }
 
 /// One target requirement on a spell or ability. Multi-target spells list
@@ -501,8 +504,10 @@ pub struct AbilitySpec {
     /// "Activate only as a sorcery."
     pub sorcery_only: bool,
     pub targets: Vec<TargetRequirement>,
-    /// Per-target refinements beyond the `TargetKind` grid.
-    pub target_filters: Vec<Option<fn(&Game, ObjId) -> bool>>,
+    /// Per-target refinements beyond the `TargetKind` grid. The second
+    /// argument is the ability's source, so a filter can express
+    /// relationships like "exiled with this permanent".
+    pub target_filters: Vec<Option<fn(&Game, ObjId, ObjId) -> bool>>,
     /// Run on resolution unless the behavior overrides `resolve_activated`.
     pub effects: Vec<Effect>,
     /// A mana ability (CR 605): activating adds this color to the pool
@@ -558,7 +563,7 @@ impl AbilitySpec {
         self.target_filters.push(None);
         self
     }
-    pub fn target_filtered(mut self, t: TargetRequirement, f: fn(&Game, ObjId) -> bool) -> Self {
+    pub fn target_filtered(mut self, t: TargetRequirement, f: fn(&Game, ObjId, ObjId) -> bool) -> Self {
         self.targets.push(t);
         self.target_filters.push(Some(f));
         self
@@ -734,6 +739,14 @@ pub trait CardBehavior: Send + Sync {
 
     /// "Prevent all combat damage that would be dealt to this creature."
     fn combat_damage_immune(&self) -> bool {
+        false
+    }
+
+    /// Death replacement watched from the battlefield: "if a creature would
+    /// die, instead ..." (CR 614.6). Performs the replacement itself and
+    /// returns true; a replaced death fires no dies triggers. `self_obj` is
+    /// the watching permanent, `dying` the creature that would die.
+    fn replace_death(&self, _g: &mut Game, _self_obj: ObjId, _dying: ObjId) -> bool {
         false
     }
 
