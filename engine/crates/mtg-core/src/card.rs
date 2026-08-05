@@ -139,6 +139,10 @@ keywords! {
     // a card" is armed by granting this to the watcher until end of turn
     // (Summon: Leviathan's chapters II/III).
     TRIBE_ATTACK_DRAW = 23, "Tribal attack draw";
+    // Marker for a blight counter (Ultima, Origin of Oblivion): held in
+    // counter_keywords ("for as long as that land has a blight counter"),
+    // it strips the land's types and abilities and leaves "{T}: Add {C}".
+    BLIGHT = 24, "Blighted";
 }
 
 impl Keywords {

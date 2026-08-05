@@ -934,6 +934,13 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// "Whenever you tap a land for {C}, add an additional {C}" (Ultima,
+    /// Origin of Oblivion) — consulted in `pay_taps` for colorless land
+    /// taps by this permanent's controller.
+    fn extra_colorless_on_land_tap(&self, _g: &Game, _self_obj: ObjId) -> u8 {
+        0
+    }
+
     /// A behavior-side state check run in the state-based-action loop
     /// ("when the chosen creature leaves the battlefield, transform Zenos"
     /// — a leave-watch the trigger system cannot express). Return true if

@@ -794,6 +794,13 @@ pub fn replace_damage(
     let mut vo = victim_obj;
     let mut vp = victim_player;
     let mut amt = amount;
+    // "Prevent all damage that would be dealt to creatures you control
+    // this turn" (Summon: Alexander).
+    if let Some(o) = vo {
+        if g.is_creature(o) && g.players[g.controller(o).idx()].creature_damage_shield {
+            return (None, None, 0);
+        }
+    }
     // Protection from players: damage from an opponent's source to the
     // protected player is prevented outright (CR 702.16e).
     if let Some(p) = vp {
@@ -1649,6 +1656,14 @@ pub fn has_subtype_derived(g: &Game, o: ObjId, name: &str) -> bool {
     let Some(id) = g.db.find_subtype(name) else {
         return false;
     };
+    // A blighted land loses all land types (Ultima's blight counter); lands
+    // carry no other subtype class, so the blanket answer is exact.
+    if g.card(o).types.has(crate::card::TypeSet::LAND)
+        && crate::card::Keywords(g.objects.counter_keywords[o.idx()])
+            .has(Keywords::BLIGHT)
+    {
+        return false;
+    }
     // Object-level type modification (copy exceptions, "becomes a Mutant in
     // addition to its other types") sits between printed and granted.
     let ov = g.objects.subtype_override[o.idx()];
@@ -2401,6 +2416,7 @@ fn begin_step(g: &mut Game) {
                 g.set_combat_damage_taken_this_turn(p, 0);
                 g.set_creatures_lost_this_turn(p, 0);
                 g.set_legendary_casts_this_turn(p, 0);
+                g.set_creature_damage_shield(p, false);
             }
             g.set_creatures_died_this_turn(0);
             g.set_combats_this_turn(0);

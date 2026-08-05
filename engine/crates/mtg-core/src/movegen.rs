@@ -169,6 +169,20 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
         if g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK) {
             continue;
         }
+        // A blighted land (Ultima) loses its abilities and instead has
+        // "{T}: Add {C}".
+        if c.types.has(crate::card::TypeSet::LAND)
+            && crate::card::Keywords(g.objects.counter_keywords[o.idx()])
+                .has(crate::card::Keywords::BLIGHT)
+        {
+            out.push(ManaOption {
+                source: o,
+                produces: crate::mana::ColorSet::EMPTY,
+                amount: 1,
+                colorless: true,
+            });
+            continue;
+        }
         out.push(ManaOption {
             source: o,
             produces: c.produces,
@@ -1244,7 +1258,22 @@ pub fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPoo
             }
             None => {
                 let native = cd.produces_colorless && cd.produces_amount > 0;
-                pool.add_colorless(if native { cd.produces_amount } else { 1 });
+                let mut n = if native { cd.produces_amount } else { 1 };
+                // "Whenever you tap a land for {C}, add an additional {C}"
+                // (Ultima, Origin of Oblivion).
+                if cd.types.has(crate::card::TypeSet::LAND) && g.profile.has_custom_behavior {
+                    let p = g.controller(*src);
+                    let bonus: u8 = g
+                        .permanents_of(p)
+                        .filter_map(|w| {
+                            g.behaviors
+                                .get(g.card(w).behavior)
+                                .map(|b| b.extra_colorless_on_land_tap(g, w))
+                        })
+                        .sum();
+                    n = n.saturating_add(bonus);
+                }
+                pool.add_colorless(n);
             }
         }
         if cd.sacrifice_on_tap {

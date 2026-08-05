@@ -2572,6 +2572,39 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Overture",
         make: || Box::new(Overture),
     },
+    // "Surveil 2. You gain 2 life. If this spell was cast from a graveyard,
+    // exile it, then put it onto the battlefield transformed with a
+    // finality counter on it. / Flashback {3}{G}"
+    NamedBehavior {
+        name: "Esper Origins",
+        make: || Box::new(EsperOrigins),
+    },
+    // "I — Reveal the top card of your library; a permanent card goes to
+    // hand. / II — Add {G}{G}. / III — Other creatures you control get
+    // +2/+2 and gain trample until end of turn."
+    NamedBehavior {
+        name: "Summon: Esper Maduin",
+        make: || Box::new(SummonEsperMaduin),
+    },
+    // "Equipped creature gets +1/+1. / {5}{W}{W}: Exile this Equipment,
+    // then return it to the battlefield transformed. Activate only as a
+    // sorcery. / Equip {1}"
+    NamedBehavior {
+        name: "Crystal Fragments",
+        make: || Box::new(CrystalFragments),
+    },
+    // "I, II — Prevent all damage that would be dealt to creatures you
+    // control this turn. / III — Tap all creatures your opponents control."
+    NamedBehavior {
+        name: "Summon: Alexander",
+        make: || Box::new(SummonAlexander),
+    },
+    // "Whenever Ultima attacks, put a blight counter on target land ... /
+    // Whenever you tap a land for {C}, add an additional {C}."
+    NamedBehavior {
+        name: "Ultima, Origin of Oblivion",
+        make: || Box::new(UltimaOriginOfOblivion),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -15954,6 +15987,246 @@ impl CardBehavior for Overture {
     }
 }
 
+// --------------------------------------- Esper Origins, Alexander, Ultima
+
+/// Esper Origins: surveil and a sip of life — and from the graveyard, the
+/// Esper itself climbs onto the battlefield.
+struct EsperOrigins;
+
+impl EsperOrigins {
+    const SURV_A: u16 = 1;
+    const SURV_B_KEPT: u16 = 2;
+    const SURV_B_MILLED: u16 = 3;
+    const SURV_ORDER: u16 = 4;
+}
+
+impl CardBehavior for EsperOrigins {
+    fn flashback_cost(&self, _g: &Game, _spell: ObjId) -> Option<mtg_core::mana::ManaCost> {
+        mtg_core::mana::ManaCost::parse("{3}{G}")
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let p = ctx.controller;
+        mtg_core::rules::gain_life(g, p, 2);
+        if g.library(p).is_empty() {
+            return self.finish(g, ctx);
+        }
+        mtg_core::rules::on_scry_or_surveil(g, p);
+        Resolution::NeedsChoice { player: p, stage: Self::SURV_A }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Index(0), Pick::Index(1)]
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        match stage {
+            Self::SURV_A => {
+                let yard = pick == Pick::Index(1);
+                let had_second = g.library(p).len() >= 2;
+                if yard {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                if !had_second {
+                    return self.finish(g, ctx);
+                }
+                Resolution::NeedsChoice {
+                    player: p,
+                    stage: if yard { Self::SURV_B_MILLED } else { Self::SURV_B_KEPT },
+                }
+            }
+            Self::SURV_B_MILLED => {
+                if pick == Pick::Index(1) {
+                    mtg_core::rules::mill_card(g, p);
+                }
+                self.finish(g, ctx)
+            }
+            Self::SURV_B_KEPT => {
+                let n = g.library(p).len();
+                let b = g.library(p)[n - 2];
+                if pick == Pick::Index(1) {
+                    let owner = g.objects.owner[b.idx()];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Graveyard, owner));
+                    return self.finish(g, ctx);
+                }
+                Resolution::NeedsChoice { player: p, stage: Self::SURV_ORDER }
+            }
+            Self::SURV_ORDER => {
+                if pick == Pick::Index(1) {
+                    let n = g.library(p).len();
+                    let b = g.library(p)[n - 2];
+                    g.move_to_zone(b, mtg_core::ids::ZoneKey::new(ZoneKind::Library, p));
+                }
+                self.finish(g, ctx)
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
+impl EsperOrigins {
+    /// "If this spell was cast from a graveyard, exile it, then put it
+    /// onto the battlefield transformed ... with a finality counter."
+    fn finish(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let spell = ctx.source;
+        if !g.has_flag(spell, mtg_core::state::ObjFlags::FLASHBACK)
+            || g.zone_of(spell) != ZoneKind::Stack
+        {
+            return Resolution::Done; // a hand cast: to the graveyard as usual
+        }
+        let owner = g.objects.owner[spell.idx()];
+        g.clear_flag(spell, mtg_core::state::ObjFlags::FLASHBACK);
+        g.set_ability_kind(spell, 0);
+        g.set_x_value(spell, 0);
+        g.move_to_zone(spell, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        g.move_to_zone(spell, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+        g.set_controller(spell, owner);
+        mtg_core::rules::transform(g, spell);
+        g.add_counter_keywords(spell, Keywords::EXILES_WHEN_DYING); // finality
+        g.add_flag(spell, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        let ts = g.next_timestamp();
+        g.set_obj_timestamp(spell, ts);
+        mtg_core::rules::on_permanent_entered(g, spell);
+        Resolution::Done
+    }
+}
+
+/// Summon: Esper Maduin: a reveal, a burst of green, and a rally.
+struct SummonEsperMaduin;
+
+impl CardBehavior for SummonEsperMaduin {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        let p = ctx.controller;
+        match ctx.x {
+            1 => {
+                // "Reveal the top card of your library. If it's a permanent
+                // card, put it into your hand."
+                if let Some(&top) = g.library(p).last() {
+                    if g.card(top).types.is_permanent() {
+                        g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, p));
+                    }
+                }
+            }
+            2 => {
+                let mut pool = g.players[p.idx()].pool;
+                pool.add(Color::Green, 2);
+                g.set_pool(p, pool);
+            }
+            3 => {
+                let others: Vec<ObjId> =
+                    g.creatures_of(p).filter(|&o| o != source).collect();
+                for o in others {
+                    g.pump_until_eot(o, 2, 2);
+                    g.grant_keywords_until_eot(o, Keywords::TRAMPLE);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Crystal Fragments: a modest blade with a {5}{W}{W} awakening.
+struct CrystalFragments;
+
+impl CrystalFragments {
+    fn inner() -> Equipment {
+        Equipment::plain("{1}", (1, 1))
+    }
+}
+
+impl CardBehavior for CrystalFragments {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        let mut specs = Self::inner().abilities(g, source);
+        specs.push(AbilitySpec::new("{5}{W}{W}").sorcery());
+        specs
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        match index {
+            0 => Self::inner().resolve_activated(g, index, source, ctx),
+            1 => dominant_flip(g, source),
+            _ => {}
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        Self::inner().static_pt_bonus(g, self_obj, other)
+    }
+}
+
+/// Summon: Alexander: two chapters of sanctuary, then judgment.
+struct SummonAlexander;
+
+impl CardBehavior for SummonAlexander {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Chapter {
+            return;
+        }
+        match ctx.x {
+            1 | 2 => {
+                // "Prevent all damage that would be dealt to creatures you
+                // control this turn."
+                g.set_creature_damage_shield(ctx.controller, true);
+            }
+            3 => {
+                let theirs: Vec<ObjId> =
+                    g.creatures_of(ctx.controller.opponent()).collect();
+                for o in theirs {
+                    g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ultima, Origin of Oblivion: blight spreads with every attack, and every
+/// colorless land tap echoes.
+struct UltimaOriginOfOblivion;
+
+impl CardBehavior for UltimaOriginOfOblivion {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Attacks {
+            vec![TargetRequirement::new(TargetKind::Land)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                // The blight counter: a persistent counter-keyword marker.
+                // The engine strips land types (subtype queries), locks the
+                // native mana ability, and leaves "{T}: Add {C}" for as
+                // long as the marker lasts.
+                g.add_counter_keywords(t, Keywords::BLIGHT);
+            }
+        }
+    }
+    fn extra_colorless_on_land_tap(&self, g: &Game, self_obj: ObjId) -> u8 {
+        let _ = g;
+        let _ = self_obj;
+        1
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -24864,6 +25137,177 @@ mod tests {
         apply_action(&mut g, &play);
         assert!(g.on_battlefield(jidoor));
         assert!(g.has_flag(jidoor, mtg_core::state::ObjFlags::TAPPED), "enters tapped");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn esper_origins_returns_as_maduin_from_the_grave() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        lib_card(&mut g, &set, "Forest", PlayerId::P0); // one card: single-stage surveil
+        for _ in 0..3 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P1);
+        }
+        let spell = g.create_object(
+            set.db.find_by_name("Esper Origins").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        // From the hand: surveil, life, graveyard.
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+        let keep = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("surveil pick")
+            .clone();
+        apply_action(&mut g, &keep);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 22);
+        assert_eq!(g.zone_of(spell), ZoneKind::Graveyard, "a hand cast rests");
+
+        // From the graveyard: the Esper rises instead.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let flashback = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("flashback on offer")
+            .clone();
+        apply_action(&mut g, &flashback);
+        resolve_stack_until_choice(&mut g);
+        let keep = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("surveil pick, again")
+            .clone();
+        apply_action(&mut g, &keep);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(spell), "the Esper rises");
+        assert_eq!(g.card(spell).name, "Summon: Esper Maduin");
+        assert!(
+            Keywords(g.objects.counter_keywords[spell.idx()]).has(Keywords::EXILES_WHEN_DYING),
+            "with a finality counter"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn crystal_fragments_awaken_alexander() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let shard = put(&mut g, &set, "Crystal Fragments", PlayerId::P0);
+        let mine = put(&mut g, &set, "Cactuar", PlayerId::P0);
+        put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        for _ in 0..7 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let c = ConstraintSet::new();
+        let awaken = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 1, .. } if *source == shard))
+            .expect("the awakening")
+            .clone();
+        apply_action(&mut g, &awaken);
+        resolve_stack(&mut g);
+        assert_eq!(g.card(shard).name, "Summon: Alexander");
+        // Chapter I resolved: sanctuary this turn.
+        assert!(g.players[PlayerId::P0.idx()].creature_damage_shield);
+        let (vo, _, amt) =
+            mtg_core::rules::replace_damage(&g, shard, Some(mine), None, 5);
+        assert_eq!((vo, amt), (None, 0), "all damage to your creatures prevented");
+
+        // Chapter III: judgment taps their board.
+        mtg_core::rules::queue_trigger(&mut g, shard, TriggerKind::Chapter, Some(3));
+        resolve_stack(&mut g);
+        assert!(
+            g.creatures_of(PlayerId::P1)
+                .all(|o| g.has_flag(o, mtg_core::state::ObjFlags::TAPPED)),
+            "tapped flat"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ultima_blights_the_land() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ultima = put(&mut g, &set, "Ultima, Origin of Oblivion", PlayerId::P0);
+        let town = put(&mut g, &set, "Treno, Dark City", PlayerId::P1);
+        let eden = put(&mut g, &set, "Eden, Seat of the Sanctum", PlayerId::P0);
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..4 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        mtg_core::rules::queue_trigger(&mut g, ultima, TriggerKind::Attacks, None);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let aim = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(town)]))
+            .expect("blight aims at their Town")
+            .clone();
+        apply_action(&mut g, &aim);
+        resolve_stack(&mut g);
+        assert!(
+            Keywords(g.objects.counter_keywords[town.idx()]).has(Keywords::BLIGHT),
+            "blighted"
+        );
+        assert!(
+            !mtg_core::rules::has_subtype_derived(&g, town, "Town"),
+            "loses all land types"
+        );
+        let opts = mtg_core::movegen::mana_options(&g, PlayerId::P1);
+        let town_opts: Vec<_> = opts.iter().filter(|m| m.source == town).collect();
+        assert_eq!(town_opts.len(), 1);
+        assert!(town_opts[0].colorless, "only {{T}}: Add {{C}} remains");
+
+        // And every colorless land tap of Ultima's controller echoes.
+        let mut pool = mtg_core::mana::ManaPool::default();
+        mtg_core::movegen::pay_taps(
+            &mut g,
+            &mtg_core::mana::Payment { taps: vec![(eden, None)] },
+            &mut pool,
+        );
+        assert_eq!(pool.colorless, 2, "an additional {{C}}");
         g.assert_hash_consistent();
     }
 

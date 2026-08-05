@@ -159,6 +159,7 @@ pub enum PlayerField {
     CombatDamageTakenThisTurn,
     CreaturesLostThisTurn,
     LegendaryCastsThisTurn,
+    CreatureDamageShield,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,6 +292,9 @@ pub struct PlayerState {
     /// Legendary creature spells cast this turn ("the first legendary
     /// creature spell you cast each turn costs {2} less" — Serah Farron).
     pub legendary_casts_this_turn: u8,
+    /// "Prevent all damage that would be dealt to creatures you control
+    /// this turn" (Summon: Alexander). Reset at each turn's start.
+    pub creature_damage_shield: bool,
 }
 
 impl Default for PlayerState {
@@ -311,6 +315,7 @@ impl Default for PlayerState {
             combat_damage_taken_this_turn: 0,
             creatures_lost_this_turn: 0,
             legendary_casts_this_turn: 0,
+            creature_damage_shield: false,
         }
     }
 }
@@ -659,6 +664,7 @@ impl Game {
                     PlayerField::LegendaryCastsThisTurn => {
                         p.legendary_casts_this_turn = old as u8
                     }
+                    PlayerField::CreatureDamageShield => p.creature_damage_shield = old != 0,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -885,6 +891,7 @@ impl Game {
             PlayerField::CombatDamageTakenThisTurn => p.combat_damage_taken_this_turn as i32,
             PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn as i32,
             PlayerField::LegendaryCastsThisTurn => p.legendary_casts_this_turn as i32,
+            PlayerField::CreatureDamageShield => p.creature_damage_shield as i32,
         };
         if old == new {
             return;
@@ -908,6 +915,7 @@ impl Game {
             }
             PlayerField::CreaturesLostThisTurn => p.creatures_lost_this_turn = new as u8,
             PlayerField::LegendaryCastsThisTurn => p.legendary_casts_this_turn = new as u8,
+            PlayerField::CreatureDamageShield => p.creature_damage_shield = new != 0,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -969,6 +977,10 @@ impl Game {
     #[inline]
     pub fn set_legendary_casts_this_turn(&mut self, p: PlayerId, v: u8) {
         self.set_player(p, PlayerField::LegendaryCastsThisTurn, v as i32);
+    }
+    #[inline]
+    pub fn set_creature_damage_shield(&mut self, p: PlayerId, v: bool) {
+        self.set_player(p, PlayerField::CreatureDamageShield, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1624,6 +1636,11 @@ impl Game {
                 p,
                 PlayerField::LegendaryCastsThisTurn,
                 ps.legendary_casts_this_turn as i32,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::CreatureDamageShield,
+                ps.creature_damage_shield as i32,
             ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }
