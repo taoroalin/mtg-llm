@@ -895,6 +895,13 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// "You may play that card for as long as you control ~" — this
+    /// battlefield permanent lets its controller play cards exiled with it
+    /// (tracked in the exiled card's attached_to), paying normal costs.
+    fn grants_play_exiled_with(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        false
+    }
+
     /// "As long as equipped creature is attacking, it must be blocked if
     /// able" (The Masamune) — a blocking requirement on `attacker`
     /// (CR 509.1c), consulted at blocker declaration.

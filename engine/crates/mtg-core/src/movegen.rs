@@ -545,12 +545,16 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             .collect();
         if g.profile.has_custom_behavior {
             // Lands playable from exile grants or off the library's top.
-            for &o in g.zone(ZoneKind::Exile, PlayerId::P0) {
-                if g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
-                    && g.objects.controller[o.idx()] == p
-                    && g.card(o).types.has(TypeSet::LAND)
-                {
-                    lands.push(o);
+            // Exile slots are keyed by owner: a stolen card sits in its
+            // owner's slot, so both are scanned.
+            for owner in [PlayerId::P0, PlayerId::P1] {
+                for &o in g.zone(ZoneKind::Exile, owner) {
+                    if g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+                        && g.objects.controller[o.idx()] == p
+                        && g.card(o).types.has(TypeSet::LAND)
+                    {
+                        lands.push(o);
+                    }
                 }
             }
             if let Some(&top) = g.library(p).last() {
@@ -787,12 +791,24 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     // grant tax), through the same reduction funnel as everything else.
     if g.profile.has_custom_behavior {
         let mut elsewhere: Vec<ObjId> = Vec::new();
-        for &o in g.zone(ZoneKind::Exile, PlayerId::P0) {
-            if g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
-                && g.objects.controller[o.idx()] == p
-                && !g.card(o).types.has(TypeSet::LAND)
-            {
-                elsewhere.push(o);
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            for &o in g.zone(ZoneKind::Exile, owner) {
+                let marked = g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+                    && g.objects.controller[o.idx()] == p;
+                // "You may play that card for as long as you control ~":
+                // exile-with grants keyed to a battlefield permanent.
+                let linked = {
+                    let a = g.objects.attached_to[o.idx()];
+                    a.is_some()
+                        && g.on_battlefield(a)
+                        && g.controller(a) == p
+                        && g.behaviors
+                            .get(g.card(a).behavior)
+                            .is_some_and(|b| b.grants_play_exiled_with(g, a))
+                };
+                if (marked || linked) && !g.card(o).types.has(TypeSet::LAND) {
+                    elsewhere.push(o);
+                }
             }
         }
         if let Some(&top) = g.library(p).last() {
@@ -833,7 +849,25 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                     continue;
                 }
             }
-            let cost = rules::effective_cast_cost(g, p, o, card.mana_cost);
+            // A marked exile card may carry a grant: free or any-type mana
+            // (its x_value bits, set when the permission was given).
+            let bits = if g.zone_of(o) == ZoneKind::Exile
+                && g.objects.turn_marks[o.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+            {
+                g.objects.x_value[o.idx()]
+            } else {
+                0
+            };
+            let free = bits & rules::EXILE_GRANT_FREE != 0;
+            let cost = if free {
+                crate::mana::ManaCost::FREE
+            } else if bits & rules::EXILE_GRANT_ANY != 0 {
+                let mut c0 = crate::mana::ManaCost::FREE;
+                c0.generic = card.mana_cost.mana_value();
+                rules::effective_cast_cost(g, p, o, c0)
+            } else {
+                rules::effective_cast_cost(g, p, o, card.mana_cost)
+            };
             if !ManaSolver::can_pay(&options, &cost, &pool) {
                 continue;
             }
@@ -843,7 +877,12 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             if combos.is_empty() {
                 continue;
             }
-            for payment in ManaSolver::payments(&options, &cost, c.max_payments) {
+            let payments = if cost == crate::mana::ManaCost::FREE {
+                vec![Payment::default()]
+            } else {
+                ManaSolver::payments(&options, &cost, c.max_payments)
+            };
+            for payment in payments {
                 for targets in &combos {
                     out.push(Action::CastSpell {
                         card: o,
@@ -1767,6 +1806,26 @@ pub fn perform_cast(
     cost_object: Option<ObjId>,
     grant: Option<CastGrant>,
 ) {
+    // A cast off a marked exile grant reconstructs how it is paid from the
+    // bits stored with the permission.
+    let grant = grant.or_else(|| {
+        if g.zone_of(card) == ZoneKind::Exile
+            && g.objects.turn_marks[card.idx()] & rules::MARK_PLAYABLE_EXILE != 0
+        {
+            let bits = g.objects.x_value[card.idx()];
+            (bits != 0).then_some(CastGrant {
+                free: bits & rules::EXILE_GRANT_FREE != 0,
+                any_color: bits & rules::EXILE_GRANT_ANY != 0,
+                exile_after: false,
+            })
+        } else {
+            None
+        }
+    });
+    // A card cast out of exile drops any exile-link bookkeeping it carried.
+    if g.zone_of(card) == ZoneKind::Exile && g.objects.attached_to[card.idx()].is_some() {
+        g.set_attached_to(card, ObjId::NONE);
+    }
     // Mana abilities resolve first, putting mana into the pool; the
     // cost is then paid from the pool (CR 601.2g-h). Routing through the
     // pool rather than cancelling taps against the cost directly is what

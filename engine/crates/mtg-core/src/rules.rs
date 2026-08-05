@@ -937,6 +937,25 @@ pub fn mark_playable_from_exile(g: &mut Game, card: ObjId, p: PlayerId) {
     g.set_turn_marks(card, m | MARK_PLAYABLE_EXILE);
 }
 
+/// Bit 0 of a marked exile card's x_value: the grant says "without paying
+/// its mana cost".
+pub const EXILE_GRANT_FREE: u16 = 1;
+/// Bit 1: "mana of any type can be spent to cast it".
+pub const EXILE_GRANT_ANY: u16 = 2;
+
+/// As [`mark_playable_from_exile`], carrying how the cast is paid.
+pub fn mark_playable_from_exile_with(
+    g: &mut Game,
+    card: ObjId,
+    p: PlayerId,
+    free: bool,
+    any_color: bool,
+) {
+    mark_playable_from_exile(g, card, p);
+    let bits = (free as u16) * EXILE_GRANT_FREE + (any_color as u16) * EXILE_GRANT_ANY;
+    g.set_x_value(card, bits);
+}
+
 /// A player takes control of a battlefield permanent (CR 701.7). Every
 /// control change funnels through here: the "steal until end of turn"
 /// spells, and cleanup's revert when those effects end.

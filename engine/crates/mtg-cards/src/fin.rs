@@ -2053,6 +2053,45 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Buster Sword",
         make: || Box::new(BusterSword { inner: Equipment::plain("{2}", (3, 2)) }),
     },
+    // "Menace / Whenever Reno and Rude deals combat damage to a player,
+    // exile the top card of that player's library. Then you may sacrifice
+    // another creature or artifact. If you do, you may play the exiled card
+    // this turn, and mana of any type can be spent to cast it."
+    NamedBehavior {
+        name: "Reno and Rude",
+        make: || Box::new(RenoAndRude),
+    },
+    // "At the beginning of your upkeep, each player exiles the top card of
+    // their library. Until end of turn, you may play the card you own
+    // exiled this way and each other card exiled this way with lesser mana
+    // value than it without paying their mana costs." (the play window is
+    // carried by the until-your-end-step exile mark)
+    NamedBehavior {
+        name: "Triple Triad",
+        make: || Box::new(TripleTriad),
+    },
+    // "Hideaway 4 / {T}: Add {C}. / {2}, {T}: You may play the exiled card
+    // without paying its mana cost if you control four or more legendary
+    // creatures." (the {C} half is data)
+    NamedBehavior {
+        name: "Clive's Hideaway",
+        make: || Box::new(ClivesHideaway),
+    },
+    // "Menace / Whenever Lightning deals combat damage to a player, exile
+    // the top card of your library. You may play that card for as long as
+    // you control Lightning."
+    NamedBehavior {
+        name: "Lightning, Security Sergeant",
+        make: || Box::new(LightningSecuritySergeant),
+    },
+    // "Jump — During your turn, Kain has flying. / Whenever Kain deals
+    // combat damage to a player, that player gains control of Kain. If they
+    // do, you draw that many cards, create that many tapped Treasure
+    // tokens, then lose that much life."
+    NamedBehavior {
+        name: "Kain, Traitorous Dragoon",
+        make: || Box::new(KainTraitorousDragoon),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -11217,6 +11256,280 @@ impl CardBehavior for BusterSword {
     }
 }
 
+// -------------------------------------------------------- exile play grants
+
+/// Reno and Rude: their connects lift the top of the victim's deck, and a
+/// body or a trinket fences it into playability, colors no object.
+struct RenoAndRude;
+
+fn is_creature_or_artifact_other(g: &Game, o: ObjId) -> bool {
+    g.is_creature(o) || g.card(o).types.has(TypeSet::ARTIFACT)
+}
+
+impl CardBehavior for RenoAndRude {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x == Some(source.0)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let victim = ctx.controller.opponent();
+        let Some(&top) = g.library(victim).last() else {
+            return Resolution::Done;
+        };
+        let owner = g.objects.owner[top.idx()];
+        g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        g.set_stack_targets(ctx.source, &[Target::Object(top)]);
+        let src = g.objects.ability_source[ctx.source.idx()];
+        let any_fodder = g
+            .permanents_of(ctx.controller)
+            .any(|o| o != src && is_creature_or_artifact_other(g, o));
+        if !any_fodder {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .permanents_of(p)
+            .filter(|&o| o != source && is_creature_or_artifact_other(g, o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(fodder) = pick {
+            if g.on_battlefield(fodder) {
+                mtg_core::rules::move_to_graveyard(g, fodder);
+                if let Some(loot) = g.stack_targets(ctx.source).first().and_then(|t| t.object()) {
+                    if g.zone_of(loot) == ZoneKind::Exile {
+                        mtg_core::rules::mark_playable_from_exile_with(
+                            g,
+                            loot,
+                            ctx.controller,
+                            false,
+                            true, // mana of any type
+                        );
+                    }
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Triple Triad: every upkeep both players ante their top card; you play
+/// yours for free, and theirs too when yours outranks it.
+struct TripleTriad;
+
+impl CardBehavior for TripleTriad {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Upkeep
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::Upkeep || g.active == g.controller(source)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Upkeep {
+            return;
+        }
+        let me = ctx.controller;
+        let opp = me.opponent();
+        let mine = g.library(me).last().copied();
+        let theirs = g.library(opp).last().copied();
+        for card in [mine, theirs].into_iter().flatten() {
+            let owner = g.objects.owner[card.idx()];
+            g.move_to_zone(card, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        }
+        if let Some(m) = mine {
+            mtg_core::rules::mark_playable_from_exile_with(g, m, me, true, false);
+            if let Some(t) = theirs {
+                // "Each other card exiled this way with lesser mana value
+                // than it."
+                if g.card(t).mana_cost.mana_value() < g.card(m).mana_cost.mana_value() {
+                    mtg_core::rules::mark_playable_from_exile_with(g, t, me, true, false);
+                }
+            }
+        }
+    }
+}
+
+/// Clive's Hideaway: hides one of your top four at arrival, and a court of
+/// four legends unlocks it for nothing.
+struct ClivesHideaway;
+
+impl CardBehavior for ClivesHideaway {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let w = g.library(ctx.controller).len().min(4);
+        if w == 0 {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: w as u16 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        top_n(g, g.controller(source), stage as usize).into_iter().map(Pick::Object).collect()
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let p = ctx.controller;
+        let mut w = stage as usize;
+        if let Pick::Object(o) = pick {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+            // Hidden away with this land (face down is unrepresented — the
+            // engine is perfect-information throughout).
+            let land = g.objects.ability_source[ctx.source.idx()];
+            g.set_attached_to(o, land);
+            w -= 1;
+        }
+        mtg_core::rules::bottom_in_random_order(g, p, w);
+        Resolution::Done
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}").tap()]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, source: ObjId, ctx: &ResolveCtx) {
+        // "You may play the exiled card without paying its mana cost if you
+        // control four or more legendary creatures" — checked as the
+        // ability resolves.
+        let legends = g
+            .creatures_of(ctx.controller)
+            .filter(|&o| g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY))
+            .count();
+        if legends < 4 {
+            return;
+        }
+        let hidden: Vec<ObjId> = g
+            .zone(ZoneKind::Exile, PlayerId::P0)
+            .iter()
+            .chain(g.zone(ZoneKind::Exile, PlayerId::P1))
+            .copied()
+            .filter(|&o| g.objects.attached_to[o.idx()] == source)
+            .collect();
+        for o in hidden {
+            mtg_core::rules::mark_playable_from_exile_with(g, o, ctx.controller, true, false);
+        }
+    }
+}
+
+/// Lightning, Security Sergeant: her connects impound the top of your own
+/// deck — released for as long as she stands guard.
+struct LightningSecuritySergeant;
+
+impl CardBehavior for LightningSecuritySergeant {
+    fn grants_play_exiled_with(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        true
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x == Some(source.0)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return;
+        }
+        let Some(&top) = g.library(ctx.controller).last() else { return };
+        let owner = g.objects.owner[top.idx()];
+        g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        if g.on_battlefield(source) {
+            g.set_attached_to(top, source);
+        }
+    }
+}
+
+/// Kain, Traitorous Dragoon: a lance for hire — he leaps for you, then
+/// defects to whoever he struck, paying you out in cards, Treasures, and
+/// blood.
+struct KainTraitorousDragoon;
+
+impl CardBehavior for KainTraitorousDragoon {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        // Jump — during your turn, Kain has flying.
+        if other == self_obj && g.active == g.controller(self_obj) {
+            Keywords::FLYING
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x == Some(source.0)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return;
+        }
+        let amt = g.objects.combat_order[ctx.source.idx()] as i32;
+        let victim = ctx.controller.opponent();
+        if !g.on_battlefield(source) {
+            return;
+        }
+        mtg_core::rules::gain_control(g, source, victim, false);
+        if g.controller(source) != victim {
+            return; // "If they do" — the defection actually happened.
+        }
+        for _ in 0..amt {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+        let Some(card) = g.db.find_by_name("Treasure") else { return };
+        for _ in 0..amt {
+            let t = mtg_core::rules::token_copy(g, card, ctx.controller, true);
+            mtg_core::rules::on_permanent_entered(g, t);
+        }
+        g.lose_life(ctx.controller, amt);
+        mtg_core::rules::state_based_actions(g);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -11498,6 +11811,7 @@ mod tests {
         );
         // And the vast majority is still honestly unimplemented.
         assert!(!c.unimplemented.is_empty());
+        eprintln!("FIN coverage: {}/{} verified", c.verified, c.total);
     }
 
     #[test]
@@ -17678,6 +17992,252 @@ mod tests {
         resolve_stack(&mut g);
         assert!(g.on_battlefield(freebie), "cast for free off the sword's swing");
         assert_eq!(g.hand(PlayerId::P0).len(), 1, "and the draw stayed in hand");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn reno_and_rude_fence_the_loot() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let duo = put(&mut g, &set, "Reno and Rude", PlayerId::P0);
+        let fodder = put(&mut g, &set, "Food", PlayerId::P0);
+        let loot = lib_card(&mut g, &set, "Gigantoad", PlayerId::P1);
+        for _ in 0..4 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            duo,
+            TriggerKind::CombatDamageToPlayer,
+            Some(duo.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        assert_eq!(g.zone_of(loot), ZoneKind::Exile);
+        choose(&mut g, fodder); // sacrifice the Food to fence it
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(fodder), "the fence took its cut");
+
+        // Playable this turn, and Islands pay the toad's {3}{G}.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == loot))
+            .expect("the fenced card is castable with any color")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(loot), "played off the grant");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn triple_triad_antes_both_tops() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let triad = put(&mut g, &set, "Triple Triad", PlayerId::P0);
+        let mine = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0); // mv 4
+        let theirs = lib_card(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // mv 2
+        mtg_core::rules::queue_trigger(&mut g, triad, TriggerKind::Upkeep, None);
+        resolve_stack(&mut g);
+
+        assert_eq!(g.zone_of(mine), ZoneKind::Exile);
+        assert_eq!(g.zone_of(theirs), ZoneKind::Exile);
+        // Both free: yours always, theirs because 2 < 4.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let acts = legal_actions(&g, &c);
+        let mine_cast = acts
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == mine && payment.taps.is_empty()))
+            .expect("your ante plays for free")
+            .clone();
+        assert!(
+            acts.iter().any(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == theirs && payment.taps.is_empty())),
+            "the outranked ante plays for free too"
+        );
+        apply_action(&mut g, &mine_cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(mine));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn clives_hideaway_unlocks_for_a_court_of_legends() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for _ in 0..3 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let prize = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0); // top
+        let land = enter(&mut g, &set, "Clive's Hideaway", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, prize);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(prize), ZoneKind::Exile, "hidden away");
+        assert_eq!(g.objects.attached_to[prize.idx()], land, "keyed to the land");
+
+        // Three legends: the vault stays shut.
+        for name in ["Tidus, Blitzball Star", "Locke Cole", "Seymour Flux"] {
+            put(&mut g, &set, name, PlayerId::P0);
+        }
+        let plains = put(&mut g, &set, "Plains", PlayerId::P0);
+        let island = put(&mut g, &set, "Island", PlayerId::P0);
+        let c = ConstraintSet::new();
+        let open = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == land))
+            .expect("the vault can be tried")
+            .clone();
+        apply_action(&mut g, &open);
+        resolve_stack(&mut g);
+        assert_eq!(
+            g.objects.turn_marks[prize.idx()] & mtg_core::rules::MARK_PLAYABLE_EXILE,
+            0,
+            "three legends are not enough"
+        );
+
+        // A fourth legend opens it, free of charge.
+        put(&mut g, &set, "Aerith Gainsborough", PlayerId::P0);
+        mtg_core::rules::untap(&mut g, land);
+        mtg_core::rules::untap(&mut g, plains);
+        mtg_core::rules::untap(&mut g, island);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let open = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == land))
+            .expect("try again")
+            .clone();
+        apply_action(&mut g, &open);
+        resolve_stack(&mut g);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == prize && payment.taps.is_empty()))
+            .expect("the prize plays for free")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(prize));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn security_sergeant_impounds_until_she_leaves() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let lightning = put(&mut g, &set, "Lightning, Security Sergeant", PlayerId::P0);
+        let seized = lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            lightning,
+            TriggerKind::CombatDamageToPlayer,
+            Some(lightning.0),
+        );
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(seized), ZoneKind::Exile);
+        assert_eq!(g.objects.attached_to[seized.idx()], lightning);
+
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == seized))
+            .expect("playable while she stands guard")
+            .clone();
+
+        // She leaves: the permission goes with her.
+        mtg_core::rules::destroy_permanent(&mut g, lightning);
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == seized)),
+            "no Lightning, no release"
+        );
+        let _ = cast;
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn kain_defects_and_pays_out() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let kain = put(&mut g, &set, "Kain, Traitorous Dragoon", PlayerId::P0);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, kain).has(Keywords::FLYING),
+            "Jump: flying on your own turn"
+        );
+        g.set_active(PlayerId::P1);
+        assert!(
+            !mtg_core::rules::derived_keywords(&g, kain).has(Keywords::FLYING),
+            "grounded on theirs"
+        );
+        g.set_active(PlayerId::P0);
+
+        // He connects for 2 (he's a 2/4): defects, and pays out 2 cards,
+        // 2 Treasures, 2 life.
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![kain]));
+        // Drive combat through the damage step and his trigger.
+        let c = ConstraintSet::new();
+        let mut fuel = 200;
+        while g.step != mtg_core::ids::Step::PostCombatMain && fuel > 0 && !g.is_game_over() {
+            if !mtg_core::rules::advance_to_decision(&mut g, &c) {
+                break;
+            }
+            let actions = legal_actions(&g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::PassPriority))
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone());
+            apply_action(&mut g, &choice);
+            fuel -= 1;
+        }
+        assert_eq!(g.controller(kain), PlayerId::P1, "he serves whoever he strikes");
+        assert_eq!(g.hand(PlayerId::P0).len(), 2, "two cards — he hits for 2");
+        assert_eq!(
+            count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure"),
+            2,
+            "two Treasures"
+        );
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 18, "two life lost");
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 18, "after taking two");
         g.assert_hash_consistent();
     }
 
