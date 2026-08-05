@@ -382,25 +382,48 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
             }
         }
         Effect::DealDamage { amount, to } => {
+            let mut dealt = 0i32;
+            let deathtouch = g.keywords(ctx.source).has(crate::card::Keywords::DEATHTOUCH);
             for o in resolve_scope(g, ctx, *to) {
-                if g.on_battlefield(o) {
-                    g.add_damage(o, (*amount).max(0) as u16);
-                    if *amount > 0 {
-                        crate::rules::on_damage_dealt(g, o);
-                    }
-                    if g.keywords(ctx.source).has(crate::card::Keywords::DEATHTOUCH) {
-                        g.add_flag(o, ObjFlags::DEALT_DEATHTOUCH);
+                if !g.on_battlefield(o) {
+                    continue;
+                }
+                let (vo, _, amt) =
+                    crate::rules::replace_damage(g, ctx.source, Some(o), None, *amount);
+                if let Some(v) = vo {
+                    if g.on_battlefield(v) && amt > 0 {
+                        g.add_damage(v, amt as u16);
+                        crate::rules::on_damage_dealt(g, v);
+                        if deathtouch {
+                            g.add_flag(v, ObjFlags::DEALT_DEATHTOUCH);
+                        }
+                        dealt += amt;
                     }
                 }
             }
             for p in resolve_scope_players(ctx, *to) {
-                g.lose_life(p, *amount);
+                let (vo, vp, amt) =
+                    crate::rules::replace_damage(g, ctx.source, None, Some(p), *amount);
+                if let Some(v) = vo {
+                    if g.on_battlefield(v) && amt > 0 {
+                        g.add_damage(v, amt as u16);
+                        crate::rules::on_damage_dealt(g, v);
+                        if deathtouch {
+                            g.add_flag(v, ObjFlags::DEALT_DEATHTOUCH);
+                        }
+                        dealt += amt;
+                    }
+                }
+                if let Some(p) = vp {
+                    g.lose_life(p, amt);
+                    dealt += amt;
+                }
             }
             // Lifelink applies to damage from any source with the keyword
-            // (CR 702.15), including non-combat damage, so it lives here rather
-            // than in the combat code.
-            if g.keywords(ctx.source).has(crate::card::Keywords::LIFELINK) {
-                crate::rules::gain_life(g, ctx.controller, *amount);
+            // (CR 702.15), including non-combat damage — for the amount
+            // actually dealt after replacements.
+            if dealt > 0 && g.keywords(ctx.source).has(crate::card::Keywords::LIFELINK) {
+                crate::rules::gain_life(g, ctx.controller, dealt);
             }
         }
         Effect::GainLife { amount, to } => {
@@ -504,6 +527,11 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
                     );
                     g.add_flag(t, ObjFlags::SUMMONING_SICK);
                     crate::rules::on_permanent_entered(g, t);
+                }
+                if *count > 0 {
+                    // One creation event per player scope: replacements may
+                    // append a bonus token (Quina, CR 614.5).
+                    crate::rules::token_event_bonus(g, p);
                 }
             }
         }
@@ -859,6 +887,52 @@ pub trait CardBehavior: Send + Sync {
     /// "Prevent all combat damage that would be dealt to this creature."
     fn combat_damage_immune(&self) -> bool {
         false
+    }
+
+    /// Replacement: redirect damage that would be dealt to `victim_obj` or
+    /// `victim_player` to another object instead (Ancient Adamantoise's
+    /// "all damage that would be dealt to you and other permanents you
+    /// control is dealt to this creature instead"). `None` = no redirect.
+    fn redirect_damage(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _victim_obj: Option<ObjId>,
+        _victim_player: Option<PlayerId>,
+    ) -> Option<ObjId> {
+        None
+    }
+
+    /// "Damage isn't removed from this creature during cleanup steps."
+    fn keeps_damage_at_cleanup(&self) -> bool {
+        false
+    }
+
+    /// "You have protection from each of your opponents" — this permanent's
+    /// controller can't be dealt damage or targeted by anything an opponent
+    /// controls (Absolute Virtue).
+    fn grants_you_protection(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        false
+    }
+
+    /// "Lands you control enter untapped" (The Wandering Minstrel) —
+    /// consulted for lands entering under this permanent's controller,
+    /// overriding tapped-entry instructions and abilities (CR 613.10).
+    fn lands_enter_untapped(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        false
+    }
+
+    /// Replacement: "if one or more tokens would be created under your
+    /// control, those tokens plus a <name> token are created instead"
+    /// (Quina). Consulted once per token-creation event; the bonus token is
+    /// part of the same event and does not re-trigger the replacement.
+    fn bonus_token(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _token_controller: PlayerId,
+    ) -> Option<&'static str> {
+        None
     }
 
     /// This card is an Aura (CR 303.4): its spell targets what it will

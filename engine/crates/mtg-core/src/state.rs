@@ -147,6 +147,7 @@ pub enum PlayerField {
     LifeGainedThisTurn,
     FlippedCoinsThisTurn,
     LegendaryDamagedThisTurn,
+    DamageDoubled,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -257,6 +258,9 @@ pub struct PlayerState {
     /// Whether a legendary creature dealt combat damage to this player this
     /// turn (Blitzball's "GOOOOAAAALLL!" gate). Reset at each turn's start.
     pub legendary_damaged_this_turn: bool,
+    /// Lightning's Stagger: sources deal double damage to this player and
+    /// their permanents. Expires when the staggerer's next turn begins.
+    pub damage_doubled: bool,
 }
 
 impl Default for PlayerState {
@@ -272,6 +276,7 @@ impl Default for PlayerState {
             life_gained_this_turn: 0,
             flipped_coins_this_turn: false,
             legendary_damaged_this_turn: false,
+            damage_doubled: false,
         }
     }
 }
@@ -600,6 +605,7 @@ impl Game {
                     PlayerField::LegendaryDamagedThisTurn => {
                         p.legendary_damaged_this_turn = old != 0
                     }
+                    PlayerField::DamageDoubled => p.damage_doubled = old != 0,
                 }
             }
             TrailOp::Global { field, old } => match field {
@@ -816,6 +822,7 @@ impl Game {
             PlayerField::LifeGainedThisTurn => p.life_gained_this_turn,
             PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn as i32,
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn as i32,
+            PlayerField::DamageDoubled => p.damage_doubled as i32,
         };
         if old == new {
             return;
@@ -832,6 +839,7 @@ impl Game {
             PlayerField::LifeGainedThisTurn => p.life_gained_this_turn = new,
             PlayerField::FlippedCoinsThisTurn => p.flipped_coins_this_turn = new != 0,
             PlayerField::LegendaryDamagedThisTurn => p.legendary_damaged_this_turn = new != 0,
+            PlayerField::DamageDoubled => p.damage_doubled = new != 0,
         }
         self.hash = self.hash.wrapping_add(player_hash(player, field, new));
     }
@@ -873,6 +881,10 @@ impl Game {
     #[inline]
     pub fn set_legendary_damaged_this_turn(&mut self, p: PlayerId, v: bool) {
         self.set_player(p, PlayerField::LegendaryDamagedThisTurn, v as i32);
+    }
+    #[inline]
+    pub fn set_damage_doubled(&mut self, p: PlayerId, v: bool) {
+        self.set_player(p, PlayerField::DamageDoubled, v as i32);
     }
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
@@ -1457,6 +1469,11 @@ impl Game {
                 p,
                 PlayerField::LegendaryDamagedThisTurn,
                 ps.legendary_damaged_this_turn as i32,
+            ));
+            h = h.wrapping_add(player_hash(
+                p,
+                PlayerField::DamageDoubled,
+                ps.damage_doubled as i32,
             ));
             h = h.wrapping_add(pool_hash(p, &ps.pool));
         }

@@ -126,6 +126,22 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         db.intern_subtype("Ninja");
         db.intern_subtype("Demon");
 
+        // Frog: Quina's 1/1 green bonus token.
+        let frog_subtype = db.intern_subtype("Frog");
+        let mut frog = mtg_core::card::CardData::creature("Frog", "", 1, 1);
+        frog.colors = mtg_core::mana::ColorSet::of(Color::Green);
+        frog.subtypes = vec![frog_subtype];
+        frog.verified = true;
+        db.add(frog);
+
+        // Elemental: the Wandering Minstrel's 2/2 all-colors token.
+        let elemental_subtype = db.intern_subtype("Elemental");
+        let mut elemental = mtg_core::card::CardData::creature("Elemental", "", 2, 2);
+        elemental.colors = mtg_core::mana::ColorSet::ALL;
+        elemental.subtypes = vec![elemental_subtype];
+        elemental.verified = true;
+        db.add(elemental);
+
         // Angelo: Rinoa's legendary 1/1 green-white Dog token.
         let mut angelo = mtg_core::card::CardData::creature("Angelo", "", 1, 1);
         angelo.supertypes = mtg_core::card::SuperTypes::LEGENDARY;
@@ -1915,6 +1931,44 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Ride the Shoopuf",
         make: || Box::new(RideTheShoopuf),
+    },
+    // "If one or more tokens would be created under your control, those
+    // tokens plus a 1/1 green Frog creature token are created instead. /
+    // {2}, Sacrifice a Frog: Put a +1/+1 counter on Quina."
+    NamedBehavior {
+        name: "Quina, Qu Gourmet",
+        make: || Box::new(QuinaQuGourmet),
+    },
+    // "Vigilance, ward {3} / Damage isn't removed from this creature during
+    // cleanup steps. / All damage that would be dealt to you and other
+    // permanents you control is dealt to this creature instead. / When this
+    // creature dies, exile it and create ten tapped Treasure tokens."
+    NamedBehavior {
+        name: "Ancient Adamantoise",
+        make: || Box::new(AncientAdamantoise),
+    },
+    // "First strike, trample, lifelink / Stagger — Whenever Lightning deals
+    // combat damage to a player, until your next turn, if a source would
+    // deal damage to that player or a permanent that player controls, it
+    // deals double that damage instead."
+    NamedBehavior {
+        name: "Lightning, Army of One",
+        make: || Box::new(LightningArmyOfOne),
+    },
+    // "Lands you control enter untapped. / The Minstrel's Ballad — At the
+    // beginning of combat on your turn, if you control five or more Towns,
+    // create a 2/2 Elemental creature token that's all colors. /
+    // {3}{W}{U}{B}{R}{G}: Other creatures you control get +X/+X until end
+    // of turn, where X is the number of Towns you control."
+    NamedBehavior {
+        name: "The Wandering Minstrel",
+        make: || Box::new(TheWanderingMinstrel),
+    },
+    // "This spell can't be countered. / Flying / You have protection from
+    // each of your opponents." (uncounterable and flying are data)
+    NamedBehavior {
+        name: "Absolute Virtue",
+        make: || Box::new(AbsoluteVirtue),
     },
 ];
 
@@ -10207,6 +10261,172 @@ impl CardBehavior for RideTheShoopuf {
     }
 }
 
+// ------------------------------------------------------ replacement funnels
+
+/// Quina, Qu Gourmet: every batch of tokens you make comes with a Frog on
+/// the side, and Frogs are food for counters.
+struct QuinaQuGourmet;
+
+fn is_frog(g: &Game, o: ObjId) -> bool {
+    g.is_creature(o) && has_subtype(g, o, "Frog")
+}
+
+impl CardBehavior for QuinaQuGourmet {
+    fn bonus_token(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        token_controller: PlayerId,
+    ) -> Option<&'static str> {
+        (g.controller(self_obj) == token_controller).then_some("Frog")
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{2}").sac_other(is_frog)]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if g.on_battlefield(source) {
+            mtg_core::rules::put_plus_counters(g, source, 1);
+        }
+    }
+}
+
+/// Ancient Adamantoise: the shell takes every hit meant for you and yours,
+/// never heals, and cracks open into ten Treasures.
+struct AncientAdamantoise;
+
+impl CardBehavior for AncientAdamantoise {
+    fn ward_cost(&self, _g: &Game, _self_obj: ObjId) -> Option<WardCost> {
+        Some(WardCost::Mana(3))
+    }
+    fn redirect_damage(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        victim_obj: Option<ObjId>,
+        victim_player: Option<PlayerId>,
+    ) -> Option<ObjId> {
+        let me = g.controller(self_obj);
+        let claims = match (victim_obj, victim_player) {
+            (_, Some(p)) => p == me,
+            (Some(o), _) => o != self_obj && g.controller(o) == me,
+            _ => false,
+        };
+        claims.then_some(self_obj)
+    }
+    fn keeps_damage_at_cleanup(&self) -> bool {
+        true
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Dies
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::Dies {
+            return;
+        }
+        // "Exile it and create ten tapped Treasure tokens."
+        if g.zone_of(source) == ZoneKind::Graveyard {
+            let owner = g.objects.owner[source.idx()];
+            g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        }
+        let Some(card) = g.db.find_by_name("Treasure") else { return };
+        for _ in 0..10 {
+            let t = g.create_object(
+                card,
+                ctx.controller,
+                mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller),
+                true,
+            );
+            g.add_flag(t, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            g.add_flag(t, mtg_core::state::ObjFlags::TAPPED);
+            mtg_core::rules::on_permanent_entered(g, t);
+        }
+        mtg_core::rules::token_event_bonus(g, ctx.controller);
+    }
+}
+
+/// Lightning, Army of One: connecting staggers the defender — everything
+/// hits them and theirs twice as hard until your next turn.
+struct LightningArmyOfOne;
+
+impl CardBehavior for LightningArmyOfOne {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x == Some(source.0)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::CombatDamageToPlayer {
+            // Two players: the one she connected with is the opponent.
+            g.set_damage_doubled(ctx.controller.opponent(), true);
+        }
+    }
+}
+
+/// The Wandering Minstrel: towns wake up ready, gather crowds, and sing.
+struct TheWanderingMinstrel;
+
+fn towns(g: &Game, p: PlayerId) -> usize {
+    g.permanents_of(p).filter(|&o| has_subtype(g, o, "Town")).count()
+}
+
+impl CardBehavior for TheWanderingMinstrel {
+    fn lands_enter_untapped(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        true
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::BeginCombat
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::BeginCombat || towns(g, g.controller(source)) >= 5
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::BeginCombat && towns(g, g.controller(source)) >= 5 {
+            apply_effect(
+                g,
+                ctx,
+                &Effect::CreateToken { card_name: "Elemental", count: 1, who: Scope::You },
+            );
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{3}{W}{U}{B}{R}{G}")]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        let me = g.controller(source);
+        let x = towns(g, me) as i16;
+        let others: Vec<ObjId> =
+            g.creatures_of(me).filter(|&o| o != source).collect();
+        for o in others {
+            g.pump_until_eot(o, x, x);
+        }
+    }
+}
+
+/// Absolute Virtue: uncounterable, unreachable — its keeper has protection
+/// from each opponent.
+struct AbsoluteVirtue;
+
+impl CardBehavior for AbsoluteVirtue {
+    fn grants_you_protection(&self, _g: &Game, _self_obj: ObjId) -> bool {
+        true
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -10476,8 +10696,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 fronts + 27 transform backs + 5 basics + 11 token cards.
-        assert_eq!(c.total, 350);
+        // 307 fronts + 27 transform backs + 5 basics + 13 token cards.
+        assert_eq!(c.total, 352);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -16001,6 +16221,250 @@ mod tests {
         // No duration: it survives the turn ending.
         pass_turn(&mut g);
         assert!(g.is_creature(shoopuf), "still a Beast next turn");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn quina_garnishes_every_token_event() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let quina = put(&mut g, &set, "Quina, Qu Gourmet", PlayerId::P0);
+        put(&mut g, &set, "Chocobo Racetrack", PlayerId::P0);
+        enter(&mut g, &set, "Forest", PlayerId::P0);
+        resolve_stack(&mut g); // landfall Bird + Quina's Frog rider
+
+        assert_eq!(count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Bird"), 1);
+        assert_eq!(
+            count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Frog"),
+            1,
+            "the token event came with a Frog on the side"
+        );
+
+        // And Frogs are food.
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let eat = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == quina))
+            .expect("the Frog is edible")
+            .clone();
+        apply_action(&mut g, &eat);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[quina.idx()], 1, "counter from the meal");
+        assert_eq!(count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Frog"), 0);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn adamantoise_takes_the_hit_keeps_the_scars_and_pays_out() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let ada = put(&mut g, &set, "Ancient Adamantoise", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let life = g.players[PlayerId::P0.idx()].life;
+
+        // The opponent's Lion Heart bolts the toad: the shell takes it.
+        let lion = enter(&mut g, &set, "Lion Heart", PlayerId::P1);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let bolt = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the toad is a target option")
+            .clone();
+        apply_action(&mut g, &bolt);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.damage[toad.idx()], 0, "the toad never felt it");
+        assert_eq!(g.objects.damage[ada.idx()], 2, "the shell took it");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, life, "and the player too is covered");
+        let _ = lion;
+
+        // Cleanup does not heal it.
+        pass_turn(&mut g);
+        assert_eq!(g.objects.damage[ada.idx()], 2, "damage stays through cleanup");
+
+        // Cracking the shell pays out ten tapped Treasures from exile.
+        mtg_core::rules::destroy_permanent(&mut g, ada);
+        resolve_stack(&mut g);
+        assert_eq!(g.zone_of(ada), ZoneKind::Exile, "exiled by its own last words");
+        let treasures = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure");
+        assert_eq!(treasures, 10);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn lightning_staggers_the_defender() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let lightning = put(&mut g, &set, "Lightning, Army of One", PlayerId::P0);
+        // A playable land parks a decision: the driver stays in this turn.
+        g.create_object(forest, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            lightning,
+            TriggerKind::CombatDamageToPlayer,
+            Some(lightning.0),
+        );
+        resolve_stack(&mut g);
+        assert!(g.players[PlayerId::P1.idx()].damage_doubled, "staggered");
+
+        // A 2-damage bolt now hits for 4.
+        let lion = enter(&mut g, &set, "Lion Heart", PlayerId::P0);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let bolt = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Player(PlayerId::P1)]))
+            .expect("the face is a target option")
+            .clone();
+        apply_action(&mut g, &bolt);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 16, "two became four");
+        let _ = lion;
+
+        // The stagger expires as its owner's next turn begins.
+        pass_turn(&mut g); // P1's turn: still staggered through it
+        assert!(g.players[PlayerId::P1.idx()].damage_doubled);
+        pass_turn(&mut g); // P0's turn begins: expired
+        assert!(!g.players[PlayerId::P1.idx()].damage_doubled, "until your next turn");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn minstrel_wakes_towns_and_draws_a_crowd() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let minstrel = put(&mut g, &set, "The Wandering Minstrel", PlayerId::P0);
+        // A Town enters — tapped by its own text, untapped by the song.
+        let town = enter(&mut g, &set, "Gohn, Town of Ruin", PlayerId::P0);
+        assert!(
+            !g.has_flag(town, mtg_core::state::ObjFlags::TAPPED),
+            "lands you control enter untapped"
+        );
+        for _ in 0..4 {
+            enter(&mut g, &set, "Gohn, Town of Ruin", PlayerId::P0);
+        }
+        resolve_stack(&mut g);
+
+        // Five towns: the ballad summons an Elemental at combat. A parked
+        // land drop keeps the driver from rolling into the next combat's
+        // natural trigger.
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        mtg_core::rules::queue_trigger(&mut g, minstrel, TriggerKind::BeginCombat, None);
+        resolve_stack(&mut g);
+        assert_eq!(count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Elemental"), 1);
+
+        // The finale: others get +X/+X for five towns.
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        for name in ["Plains", "Island", "Swamp", "Mountain", "Forest", "Forest", "Forest", "Forest"] {
+            put(&mut g, &set, name, PlayerId::P0);
+        }
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let sing = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == minstrel))
+            .expect("eight mana to sing")
+            .clone();
+        // The toad's own printed Town bonus is live too, so pin the delta.
+        let before = mtg_core::rules::derived_pt(&g, toad);
+        apply_action(&mut g, &sing);
+        resolve_stack(&mut g);
+        assert_eq!(
+            mtg_core::rules::derived_pt(&g, toad),
+            (before.0 + 5, before.1 + 5),
+            "+5/+5 for five towns"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn absolute_virtue_shields_its_keeper() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P1);
+        g.set_priority(PlayerId::P1);
+        put(&mut g, &set, "Absolute Virtue", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest_id, PlayerId::P1, ZoneKey::new(ZoneKind::Hand, PlayerId::P1), false);
+
+        // The opponent's burn can aim at your creature, never at you.
+        let lion = enter(&mut g, &set, "Lion Heart", PlayerId::P1);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Player(PlayerId::P0)])),
+            "protected: not a legal target for the opponent"
+        );
+        let bolt = actions
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("creatures are still fair game")
+            .clone();
+        apply_action(&mut g, &bolt);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.damage[toad.idx()], 2, "the toad is not protected");
+        let _ = lion;
+
+        // Unblocked combat damage to the protected player is prevented.
+        let raider = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_priority(PlayerId::P1);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![raider]));
+        let mut fuel = 200;
+        while g.step != mtg_core::ids::Step::PostCombatMain && fuel > 0 && !g.is_game_over() {
+            let c2 = ConstraintSet::new();
+            if !mtg_core::rules::advance_to_decision(&mut g, &c2) {
+                break;
+            }
+            let actions = legal_actions(&g, &c2);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::PassPriority))
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone());
+            apply_action(&mut g, &choice);
+            fuel -= 1;
+        }
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 20, "combat damage prevented");
         g.assert_hash_consistent();
     }
 }

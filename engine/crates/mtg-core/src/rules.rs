@@ -254,6 +254,24 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     if let Some(b) = g.behaviors.clone().get(g.card(o).behavior) {
         b.enters_adjust(g, o);
     }
+    // "Lands you control enter untapped" (The Wandering Minstrel) overrides
+    // every tapped-entry instruction and ability (CR 613.10) — applied here,
+    // the one door every entry path walks through, before triggers look.
+    if g.profile.has_custom_behavior
+        && g.card(o).types.has(TypeSet::LAND)
+        && g.has_flag(o, ObjFlags::TAPPED)
+    {
+        let c = g.controller(o);
+        let unhurried = g.battlefield().iter().any(|&w| {
+            g.controller(w) == c
+                && g.behaviors
+                    .get(g.card(w).behavior)
+                    .is_some_and(|b| b.lands_enter_untapped(g, w))
+        });
+        if unhurried {
+            g.clear_flag(o, ObjFlags::TAPPED);
+        }
+    }
     queue_trigger(g, o, TriggerKind::EntersBattlefield, None);
     // A saga enters with its first lore counter (CR 714.3). Lore lives in the
     // x_value column, which permanents otherwise never use — the +1/+1 counter
@@ -424,6 +442,8 @@ pub fn token_copy(
     if tapped {
         g.add_flag(t, ObjFlags::TAPPED);
     }
+    // A copy-token creation is its own event: bonus-token replacements apply.
+    token_event_bonus(g, controller);
     t
 }
 
@@ -549,6 +569,102 @@ pub fn abilities_locked(g: &Game, o: ObjId) -> bool {
             .get(g.card(w).behavior)
             .is_some_and(|b| b.locks_abilities(g, w, o))
     })
+}
+
+/// The damage replacement chain (CR 614.10): protection prevents, then
+/// redirects move the victim, then Stagger doubles. The fixed order is
+/// exact while at most one effect of each kind exists in the pool; a
+/// genuine CR 616 ordering choice would need the affected player to pick.
+pub fn replace_damage(
+    g: &Game,
+    source: ObjId,
+    victim_obj: Option<ObjId>,
+    victim_player: Option<PlayerId>,
+    amount: i32,
+) -> (Option<ObjId>, Option<PlayerId>, i32) {
+    if amount <= 0 || !g.profile.has_custom_behavior {
+        return (victim_obj, victim_player, amount);
+    }
+    let mut vo = victim_obj;
+    let mut vp = victim_player;
+    let mut amt = amount;
+    // Protection from players: damage from an opponent's source to the
+    // protected player is prevented outright (CR 702.16e).
+    if let Some(p) = vp {
+        let src = g.controller(source);
+        let protected = src != p
+            && g.battlefield().iter().any(|&w| {
+                g.controller(w) == p
+                    && g.behaviors
+                        .get(g.card(w).behavior)
+                        .is_some_and(|b| b.grants_you_protection(g, w))
+            });
+        if protected {
+            vp = None;
+            if vo.is_none() {
+                return (None, None, 0);
+            }
+        }
+    }
+    // Redirects: the first battlefield watcher that claims the damage.
+    for &w in g.battlefield() {
+        if let Some(b) = g.behaviors.get(g.card(w).behavior) {
+            if let Some(to) = b.redirect_damage(g, w, vo, vp) {
+                vo = Some(to);
+                vp = None;
+                break;
+            }
+        }
+    }
+    // Stagger: sources deal double to the marked player and their permanents.
+    let doubled = match (vo, vp) {
+        (_, Some(p)) => g.players[p.idx()].damage_doubled,
+        (Some(o), _) => g.players[g.controller(o).idx()].damage_doubled,
+        _ => false,
+    };
+    if doubled {
+        amt *= 2;
+    }
+    (vo, vp, amt)
+}
+
+/// "You have protection from each of your opponents": `p` can't be
+/// targeted by anything `actor` controls when some permanent of `p`'s
+/// grants the protection and `actor` is an opponent (CR 702.16).
+pub fn player_untargetable_by(g: &Game, p: PlayerId, actor: PlayerId) -> bool {
+    if actor == p || !g.profile.has_custom_behavior {
+        return false;
+    }
+    g.battlefield().iter().any(|&w| {
+        g.controller(w) == p
+            && g.behaviors
+                .get(g.card(w).behavior)
+                .is_some_and(|b| b.grants_you_protection(g, w))
+    })
+}
+
+/// One token-creation event just finished for `controller`: battlefield
+/// replacements may append a bonus token to it (Quina's Frog). The bonus is
+/// part of the same event, so it cannot recurse (CR 614.5).
+pub fn token_event_bonus(g: &mut Game, controller: PlayerId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let registry = g.behaviors.clone();
+    let bonuses: Vec<&'static str> = g
+        .battlefield()
+        .iter()
+        .filter_map(|&w| {
+            registry.get(g.card(w).behavior).and_then(|b| b.bonus_token(g, w, controller))
+        })
+        .collect();
+    for name in bonuses {
+        let Some(card) = g.db.find_by_name(name) else { continue };
+        let t =
+            g.create_object(card, controller, ZoneKey::new(ZoneKind::Battlefield, controller), true);
+        g.add_flag(t, ObjFlags::SUMMONING_SICK);
+        on_permanent_entered(g, t);
+    }
 }
 
 /// A battlefield object was dealt damage: tell the watchers (Sleep Magic's
@@ -1642,6 +1758,8 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
     }
 
     for h in hits {
+        // Damage actually dealt by this hit, for lifelink (CR 702.15a).
+        let mut dealt = 0i32;
         if let Some(t) = h.target {
             // "Prevent all combat damage that would be dealt to ..." — the
             // whole hit evaporates, including its lifelink (no damage was
@@ -1654,39 +1772,55 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
             {
                 continue;
             }
-            if g.on_battlefield(t) {
-                g.add_damage(t, h.amount.max(0) as u16);
-                if h.deathtouch {
-                    g.add_flag(t, ObjFlags::DEALT_DEATHTOUCH);
-                }
-                if h.amount > 0 {
-                    on_damage_dealt(g, t);
+            let (vo, _, amt) = replace_damage(g, h.source, Some(t), None, h.amount as i32);
+            if let Some(v) = vo {
+                if g.on_battlefield(v) && amt > 0 {
+                    g.add_damage(v, amt as u16);
+                    if h.deathtouch {
+                        g.add_flag(v, ObjFlags::DEALT_DEATHTOUCH);
+                    }
+                    on_damage_dealt(g, v);
+                    dealt += amt;
                 }
             }
         }
         if let Some(p) = h.player {
-            g.lose_life(p, h.amount as i32);
-            // "An opponent was dealt combat damage by a legendary creature
-            // this turn" (Blitzball) — remembered on the damaged player.
-            if h.amount > 0
-                && g.card(h.source).supertypes.has(crate::card::SuperTypes::LEGENDARY)
-            {
-                g.set_legendary_damaged_this_turn(p, true);
+            let (vo, vp, amt) = replace_damage(g, h.source, None, Some(p), h.amount as i32);
+            if let Some(v) = vo {
+                // Redirected onto a permanent instead of the player.
+                if g.on_battlefield(v) && amt > 0 {
+                    g.add_damage(v, amt as u16);
+                    if h.deathtouch {
+                        g.add_flag(v, ObjFlags::DEALT_DEATHTOUCH);
+                    }
+                    on_damage_dealt(g, v);
+                    dealt += amt;
+                }
             }
-            // "Whenever a creature you control deals combat damage to a
-            // player" watchers, with the dealer's identity for "this
-            // creature"-scoped versions on equipment.
-            if h.amount > 0 && g.profile.has_custom_behavior {
-                let dealer_controller = g.objects.controller[h.source.idx()];
-                let watchers: Vec<ObjId> = g.permanents_of(dealer_controller).collect();
-                for w in watchers {
-                    queue_trigger(g, w, TriggerKind::CombatDamageToPlayer, Some(h.source.0));
+            if let Some(p) = vp {
+                g.lose_life(p, amt);
+                dealt += amt;
+                // "An opponent was dealt combat damage by a legendary
+                // creature this turn" (Blitzball).
+                if amt > 0
+                    && g.card(h.source).supertypes.has(crate::card::SuperTypes::LEGENDARY)
+                {
+                    g.set_legendary_damaged_this_turn(p, true);
+                }
+                // "Whenever a creature you control deals combat damage to a
+                // player" watchers, with the dealer's identity for "this
+                // creature"-scoped versions on equipment.
+                if amt > 0 && g.profile.has_custom_behavior {
+                    let dealer_controller = g.objects.controller[h.source.idx()];
+                    let watchers: Vec<ObjId> = g.permanents_of(dealer_controller).collect();
+                    for w in watchers {
+                        queue_trigger(g, w, TriggerKind::CombatDamageToPlayer, Some(h.source.0));
+                    }
                 }
             }
         }
-        // Lifelink gains life for damage actually dealt (CR 702.15a).
         if let Some(p) = h.lifelink_to {
-            gain_life(g, p, h.amount.max(0) as i32);
+            gain_life(g, p, dealt.max(0));
         }
     }
 }
@@ -1872,6 +2006,9 @@ fn begin_step(g: &mut Game) {
             }
             g.set_creatures_died_this_turn(0);
             let ap = g.active;
+            // Stagger expires as its owner's next turn begins: the marked
+            // player is always the staggerer's opponent in two players.
+            g.set_damage_doubled(ap.opponent(), false);
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
             let registry = g.behaviors.clone();
             for o in objs {
@@ -2009,8 +2146,17 @@ fn begin_step(g: &mut Game) {
             // choice, so it is generated as an action rather than done here; by
             // the time cleanup's automatic part runs, the hand is already legal.
             let objs: Vec<ObjId> = g.battlefield().to_vec();
+            let registry = g.behaviors.clone();
             for o in objs {
-                g.set_damage(o, 0);
+                // "Damage isn't removed from this creature during cleanup
+                // steps" (Ancient Adamantoise).
+                let keeps = g.profile.has_custom_behavior
+                    && registry
+                        .get(g.card(o).behavior)
+                        .is_some_and(|b| b.keeps_damage_at_cleanup());
+                if !keeps {
+                    g.set_damage(o, 0);
+                }
                 g.clear_flag(o, ObjFlags::DEALT_DEATHTOUCH);
             }
             g.clear_eot_effects();

@@ -190,7 +190,9 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
     match req.kind {
         TargetKind::Player => {
             for p in [PlayerId::P0, PlayerId::P1] {
-                if want_controller.map_or(true, |w| w == p) {
+                if want_controller.map_or(true, |w| w == p)
+                    && !rules::player_untargetable_by(g, p, caster)
+                {
                     out.push(Target::Player(p));
                 }
             }
@@ -198,7 +200,9 @@ pub fn legal_targets_for(g: &Game, req: &TargetRequirement, caster: PlayerId) ->
         TargetKind::AnyTarget | TargetKind::CreatureOrPlaneswalker => {
             if req.kind == TargetKind::AnyTarget {
                 for p in [PlayerId::P0, PlayerId::P1] {
-                    if want_controller.map_or(true, |w| w == p) {
+                    if want_controller.map_or(true, |w| w == p)
+                        && !rules::player_untargetable_by(g, p, caster)
+                    {
                         out.push(Target::Player(p));
                     }
                 }
