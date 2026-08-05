@@ -92,7 +92,7 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     }
 
     let _ = behavior;
-    queue_trigger(g, o, TriggerKind::Dies);
+    queue_trigger(g, o, TriggerKind::Dies, None);
 
     // Death watchers, everywhere. The dead object itself is offered the
     // trigger too ("when this or another creature you control dies").
@@ -100,9 +100,7 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         let mut watchers: Vec<ObjId> = g.battlefield().to_vec();
         watchers.push(o);
         for w in watchers {
-            if let Some(a) = queue_trigger(g, w, TriggerKind::SomethingDied) {
-                g.set_x_value(a, o.0);
-            }
+            queue_trigger(g, w, TriggerKind::SomethingDied, Some(o.0));
         }
     }
 }
@@ -115,39 +113,68 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
 /// player would receive priority (CR 603.3). It does **not** run here: between
 /// the event and the ability resolving, players get priority and the board can
 /// change, which is exactly what makes running triggers inline wrong.
-pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind) -> Option<ObjId> {
+pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u16>) -> Vec<ObjId> {
     let card = g.objects.card[source.idx()];
     let behavior = g.db.get(card).behavior;
     let registry = g.behaviors.clone();
-    let b = registry.get(behavior)?;
+    let Some(b) = registry.get(behavior) else {
+        return Vec::new();
+    };
     if !b.triggers_on(kind) {
-        return None;
+        return Vec::new();
     }
 
+    // A card may have several triggered abilities for the same event (Ultros
+    // has two cast triggers with different thresholds). Each instance is its
+    // own ability object; the instance number rides the high nibble of
+    // `ability_kind` (kinds stay below 16, and 5 * 16 + 13 < ACTIVATED_BASE).
     let controller = g.objects.controller[source.idx()];
-    let ability = g.create_object(
-        card,
-        controller,
-        ZoneKey::new(ZoneKind::PendingTrigger, controller),
-        true,
-    );
-    g.add_flag(ability, ObjFlags::IS_ABILITY);
-    g.set_ability_kind(ability, kind as u8);
-    g.set_ability_source(ability, source);
-
-    // Targets are chosen as the ability goes on the stack (CR 603.3d). Only the
-    // single-target, single-option case is auto-chosen here; anything with a
-    // real choice surfaces through move generation instead. An *optional*
-    // target is never auto-filled: declining it is always a second option.
-    let reqs = b.trigger_targets(g, kind, source);
-    if reqs.len() == 1 && !reqs[0].optional {
-        let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
-        if opts.len() == 1 {
-            g.set_stack_targets(ability, &opts);
-            g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
+    let mut out = Vec::new();
+    for instance in 0..b.trigger_instances(kind) {
+        debug_assert!(instance < 6, "trigger instance encoding overflows into ACTIVATED_BASE");
+        // The intervening "if" is checked as the trigger would fire
+        // (CR 603.4): a condition that is false with the event's payload
+        // means no ability exists at all.
+        if !b.trigger_fires(g, kind, instance, x) {
+            continue;
         }
+        let ability = g.create_object(
+            card,
+            controller,
+            ZoneKey::new(ZoneKind::PendingTrigger, controller),
+            true,
+        );
+        g.add_flag(ability, ObjFlags::IS_ABILITY);
+        g.set_ability_kind(ability, kind as u8 | (instance << 4));
+        g.set_ability_source(ability, source);
+        if let Some(v) = x {
+            g.set_x_value(ability, v);
+        }
+
+        // Targets are chosen as the ability goes on the stack (CR 603.3d).
+        // Only the single-target, single-option case is auto-chosen here;
+        // anything with a real choice surfaces through move generation
+        // instead. An *optional* target is never auto-filled: declining it is
+        // always a second option.
+        let reqs = b.trigger_targets_n(g, kind, instance, source);
+        if reqs.len() == 1 && !reqs[0].optional {
+            let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
+            if opts.len() == 1 {
+                g.set_stack_targets(ability, &opts);
+                g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
+            }
+        }
+        out.push(ability);
     }
-    Some(ability)
+    out
+}
+
+/// Which instance of a same-kind trigger an ability object is (zero for the
+/// common single-trigger case). Only meaningful for trigger objects.
+#[inline]
+pub fn trigger_instance(g: &Game, ability: ObjId) -> u8 {
+    let raw = g.objects.ability_kind[ability.idx()];
+    if raw < ACTIVATED_BASE { raw >> 4 } else { 0 }
 }
 
 /// A permanent arrived on the battlefield: fire its own ETB trigger and any
@@ -162,16 +189,14 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     if let Some(b) = g.behaviors.clone().get(g.card(o).behavior) {
         b.enters_adjust(g, o);
     }
-    queue_trigger(g, o, TriggerKind::EntersBattlefield);
+    queue_trigger(g, o, TriggerKind::EntersBattlefield, None);
     // A saga enters with its first lore counter (CR 714.3). Lore lives in the
     // x_value column, which permanents otherwise never use — the +1/+1 counter
     // column is taken, since these sagas are also creatures.
     if let Some(b) = g.behaviors.clone().get(g.card(o).behavior) {
         if b.saga_chapters() > 0 {
             g.set_x_value(o, 1);
-            if let Some(a) = queue_trigger(g, o, TriggerKind::Chapter) {
-                g.set_x_value(a, 1);
-            }
+            queue_trigger(g, o, TriggerKind::Chapter, Some(1));
         }
     }
     if !g.profile.has_custom_behavior {
@@ -186,14 +211,10 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     let watchers: Vec<ObjId> = g.permanents_of(controller).filter(|&w| w != o).collect();
     for w in watchers {
         if is_land {
-            if let Some(a) = queue_trigger(g, w, TriggerKind::YourLandEnters) {
-                g.set_x_value(a, o.0);
-            }
+            queue_trigger(g, w, TriggerKind::YourLandEnters, Some(o.0));
         }
         if is_creature {
-            if let Some(a) = queue_trigger(g, w, TriggerKind::OtherCreatureEnters) {
-                g.set_x_value(a, o.0);
-            }
+            queue_trigger(g, w, TriggerKind::OtherCreatureEnters, Some(o.0));
         }
     }
 }
@@ -250,9 +271,7 @@ pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
     }
     let watchers: Vec<ObjId> = g.permanents_of(p).collect();
     for w in watchers {
-        if let Some(a) = queue_trigger(g, w, TriggerKind::YouGainLife) {
-            g.set_x_value(a, amount.min(u16::MAX as i32) as u16);
-        }
+        queue_trigger(g, w, TriggerKind::YouGainLife, Some(amount.min(u16::MAX as i32) as u16));
     }
 }
 
@@ -271,11 +290,9 @@ pub fn on_cast_noncreature(g: &mut Game, caster: PlayerId, spell: ObjId) {
         if g.keywords(o).has(Keywords::PROWESS) {
             g.pump_until_eot(o, 1, 1);
         }
-        if let Some(ability) = queue_trigger(g, o, TriggerKind::CastNoncreature) {
-            // Carry the mana spent so "if at least four mana was spent to cast
-            // it" conditions can be checked at resolution.
-            g.set_x_value(ability, mana_spent);
-        }
+        // The payload carries the mana spent, both for the intervening-if
+        // check as the trigger fires and for re-checking at resolution.
+        queue_trigger(g, o, TriggerKind::CastNoncreature, Some(mana_spent));
     }
 }
 
@@ -335,14 +352,17 @@ fn trigger_owes_targets(g: &Game, ability: ObjId) -> bool {
         return false;
     }
     let raw = g.objects.ability_kind[ability.idx()];
-    let Some(kind) = TriggerKind::from_u8(raw) else {
+    if raw >= ACTIVATED_BASE {
+        return false;
+    }
+    let Some(kind) = TriggerKind::from_u8(raw & 0x0F) else {
         return false;
     };
     let source = g.objects.ability_source[ability.idx()];
     let Some(b) = g.behaviors.get(g.db.get(g.objects.card[ability.idx()]).behavior) else {
         return false;
     };
-    !b.trigger_targets(g, kind, source).is_empty()
+    !b.trigger_targets_n(g, kind, raw >> 4, source).is_empty()
 }
 
 /// The first pending trigger, APNAP, that owes a target choice.
@@ -481,7 +501,8 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
             None => crate::effect::Resolution::Done,
         }
     } else {
-        match (TriggerKind::from_u8(raw_kind), g.behaviors.clone().get(behavior)) {
+        // Low nibble is the kind; high nibble the same-kind instance number.
+        match (TriggerKind::from_u8(raw_kind & 0x0F), g.behaviors.clone().get(behavior)) {
             (Some(kind), Some(b)) => b.resolve_trigger_staged(g, kind, source, &ctx),
             _ => crate::effect::Resolution::Done,
         }
@@ -658,7 +679,8 @@ pub fn state_based_actions(g: &mut Game) -> bool {
                     let o = ObjId(i as u16);
                     g.has_flag(o, ObjFlags::IS_ABILITY)
                         && g.objects.ability_source[i] == saga
-                        && g.objects.ability_kind[i] == TriggerKind::Chapter as u8
+                        && g.objects.ability_kind[i] < ACTIVATED_BASE
+                        && g.objects.ability_kind[i] & 0x0F == TriggerKind::Chapter as u8
                         && matches!(
                             g.zone_of(o),
                             ZoneKind::Stack | ZoneKind::PendingTrigger
@@ -923,9 +945,7 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 let dealer_controller = g.objects.controller[h.source.idx()];
                 let watchers: Vec<ObjId> = g.permanents_of(dealer_controller).collect();
                 for w in watchers {
-                    if let Some(ab) = queue_trigger(g, w, TriggerKind::CombatDamageToPlayer) {
-                        g.set_x_value(ab, h.source.0);
-                    }
+                    queue_trigger(g, w, TriggerKind::CombatDamageToPlayer, Some(h.source.0));
                 }
             }
         }
@@ -1043,7 +1063,7 @@ fn begin_step(g: &mut Game) {
             if g.profile.has_custom_behavior {
                 let objs: Vec<ObjId> = g.permanents_of(g.active).collect();
                 for o in objs {
-                    queue_trigger(g, o, TriggerKind::BeginCombat);
+                    queue_trigger(g, o, TriggerKind::BeginCombat, None);
                 }
             }
         }
@@ -1065,7 +1085,7 @@ fn begin_step(g: &mut Game) {
             // beginning of your upkeep", which each controller checks.
             let objs: Vec<ObjId> = g.permanents_of(g.active).collect();
             for o in objs {
-                queue_trigger(g, o, TriggerKind::Upkeep);
+                queue_trigger(g, o, TriggerKind::Upkeep, None);
             }
         }
         Step::Draw => {
@@ -1085,9 +1105,7 @@ fn begin_step(g: &mut Game) {
                     let lore = g.objects.x_value[saga.idx()] + 1;
                     g.set_x_value(saga, lore);
                     if lore <= chapters as u16 {
-                        if let Some(a) = queue_trigger(g, saga, TriggerKind::Chapter) {
-                            g.set_x_value(a, lore);
-                        }
+                        queue_trigger(g, saga, TriggerKind::Chapter, Some(lore));
                     }
                 }
             }
@@ -1117,7 +1135,7 @@ fn begin_step(g: &mut Game) {
         Step::EndStep => {
             let objs: Vec<ObjId> = g.battlefield().to_vec();
             for o in objs {
-                queue_trigger(g, o, TriggerKind::EndStep);
+                queue_trigger(g, o, TriggerKind::EndStep, None);
             }
         }
         Step::Cleanup => {

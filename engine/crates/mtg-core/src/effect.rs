@@ -507,6 +507,12 @@ pub struct AbilitySpec {
     pub target_filters: Vec<Option<fn(&Game, ObjId) -> bool>>,
     /// Run on resolution unless the behavior overrides `resolve_activated`.
     pub effects: Vec<Effect>,
+    /// A mana ability (CR 605): activating adds this color to the pool
+    /// immediately, with no stack object and no priority round. Used for
+    /// costed mana abilities the tap-solver cannot fold in
+    /// ("{1}, {T}: Add one mana of any color" is five of these, one per
+    /// color).
+    pub adds_mana: Option<crate::mana::Color>,
 }
 
 impl AbilitySpec {
@@ -522,6 +528,7 @@ impl AbilitySpec {
             targets: Vec::new(),
             target_filters: Vec::new(),
             effects: Vec::new(),
+            adds_mana: None,
         }
     }
     pub fn tap(mut self) -> Self {
@@ -560,6 +567,10 @@ impl AbilitySpec {
     }
     pub fn effect(mut self, e: Effect) -> Self {
         self.effects.push(e);
+        self
+    }
+    pub fn mana(mut self, c: crate::mana::Color) -> Self {
+        self.adds_mana = Some(c);
         self
     }
 }
@@ -704,6 +715,21 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// How many separate triggered abilities this card has for `kind`.
+    /// Almost always one; Ultros-style cards with two same-event triggers
+    /// override this and read the instance back with
+    /// `rules::trigger_instance`.
+    fn trigger_instances(&self, _kind: TriggerKind) -> u8 {
+        1
+    }
+
+    /// The intervening "if" (CR 603.4), checked with the event's payload as
+    /// the trigger would fire. Returning false means this instance never
+    /// goes on the stack at all.
+    fn trigger_fires(&self, _g: &Game, _kind: TriggerKind, _instance: u8, _x: Option<u16>) -> bool {
+        true
+    }
+
     /// Targets a triggered ability chooses as it goes on the stack (CR 603.3d).
     fn trigger_targets(
         &self,
@@ -712,6 +738,23 @@ pub trait CardBehavior: Send + Sync {
         _source: ObjId,
     ) -> Vec<TargetRequirement> {
         Vec::new()
+    }
+
+    /// Instance-aware variant of [`Self::trigger_targets`]. The default gives
+    /// instance zero the plain targets and later instances none, which is
+    /// right whenever only the first of a card's same-kind triggers targets.
+    fn trigger_targets_n(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        instance: u8,
+        source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if instance == 0 {
+            self.trigger_targets(g, kind, source)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Resolve a triggered ability this card put on the stack.

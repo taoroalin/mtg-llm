@@ -94,6 +94,13 @@ pub struct ClassKey {
     attached: bool,
     stun: u8,
     kw_counters: u32,
+    /// For pending-trigger objects: which ability this is (same-kind
+    /// instances differ here) and what it carries/targets. Constant for
+    /// non-ability objects, so permanent/hand classes are unaffected.
+    ability_kind: u8,
+    x_value: u16,
+    target0: u32,
+    target1: u32,
 }
 
 pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
@@ -110,6 +117,10 @@ pub fn class_key(g: &Game, o: ObjId) -> ClassKey {
         attached: g.objects.attached_to[i].is_some(),
         stun: g.objects.stun_counters[i],
         kw_counters: g.objects.counter_keywords[i],
+        ability_kind: g.objects.ability_kind[i],
+        x_value: g.objects.x_value[i],
+        target0: g.objects.target0[i],
+        target1: g.objects.target1[i],
     }
 }
 
@@ -390,10 +401,10 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         let raw = g.objects.ability_kind[ability.idx()];
         out.clear();
         if let (Some(kind), Some(b)) = (
-            crate::effect::TriggerKind::from_u8(raw),
+            crate::effect::TriggerKind::from_u8(raw & 0x0F),
             g.behaviors.get(g.card(ability).behavior),
         ) {
-            let reqs = b.trigger_targets(g, kind, source);
+            let reqs = b.trigger_targets_n(g, kind, raw >> 4, source);
             for targets in
                 target_combinations_filtered(g, &reqs, controller, c.max_target_combos, |_, _, _| true)
             {
@@ -1145,6 +1156,17 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if spec.sacrifice_self {
                 rules::move_to_graveyard(g, *source);
             }
+
+            // A mana ability resolves immediately, with no stack object and
+            // no priority round (CR 605.3): the mana is simply in the pool.
+            if let Some(color) = spec.adds_mana {
+                let mut pool = g.players[p.idx()].pool;
+                pool.add(color, 1);
+                g.set_pool(p, pool);
+                g.set_passes(0);
+                rules::state_based_actions(g);
+                return;
+            }
             if spec.exile_self {
                 // A cost, not a death: no dies triggers fire (CR 614 does not
                 // apply either — the card simply moves).
@@ -1211,7 +1233,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 if !rules::derived_keywords(g, o).has(crate::card::Keywords::VIGILANCE) {
                     g.add_flag(o, ObjFlags::TAPPED);
                 }
-                rules::queue_trigger(g, o, crate::effect::TriggerKind::Attacks);
+                rules::queue_trigger(g, o, crate::effect::TriggerKind::Attacks, None);
                 // "Whenever equipped creature attacks" lives on the equipment;
                 // fire it for everything attached to the attacker.
                 let attached: Vec<ObjId> = g
@@ -1221,7 +1243,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                     .filter(|&e| g.objects.attached_to[e.idx()] == o)
                     .collect();
                 for e in attached {
-                    rules::queue_trigger(g, e, crate::effect::TriggerKind::Attacks);
+                    rules::queue_trigger(g, e, crate::effect::TriggerKind::Attacks, None);
                 }
             }
             // Declaring attackers is not a priority action; the active player

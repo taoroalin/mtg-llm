@@ -987,6 +987,26 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Malboro",
         make: || WithCycling::land("{2}", "Swamp", Some(Box::new(Malboro))),
     },
+    // "Whenever you cast a noncreature spell, if at least four mana was spent
+    // to cast it, tap target creature an opponent controls and put a stun
+    // counter on it. / ... if at least eight mana ..., put eight +1/+1
+    // counters on Ultros."
+    NamedBehavior {
+        name: "Ultros, Obnoxious Octopus",
+        make: || Box::new(Ultros),
+    },
+    // "{T}: Add {C}. / {1}, {T}: Add one mana of any color. / Cycling {2}"
+    NamedBehavior {
+        name: "Capital City",
+        make: || WithCycling::plain("{2}", Some(Box::new(CapitalCity))),
+    },
+    // "Artifact creatures and Heroes you control get +1/+1 for each Artificer
+    // you control and each Artificer card in your graveyard. / A deck can
+    // have any number ... / Cycling {W}{U}"
+    NamedBehavior {
+        name: "Cid, Timeless Artificer",
+        make: || WithCycling::plain("{W}{U}", Some(Box::new(Cid))),
+    },
     // "When this creature enters, tap target artifact or creature an opponent
     // controls. Put a stun counter on it. / Islandcycling {2}"
     NamedBehavior {
@@ -2219,6 +2239,112 @@ impl CardBehavior for Omega {
             }
         }
         mtg_core::rules::gain_life(g, ctx.controller, x as i32);
+    }
+}
+
+/// Ultros, Obnoxious Octopus: two separate cast triggers on the same event,
+/// with different mana-spent thresholds (the multi-instance trigger case).
+struct Ultros;
+
+impl CardBehavior for Ultros {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn trigger_instances(&self, kind: TriggerKind) -> u8 {
+        if kind == TriggerKind::CastNoncreature { 2 } else { 1 }
+    }
+    fn trigger_fires(&self, _g: &Game, kind: TriggerKind, instance: u8, x: Option<u16>) -> bool {
+        if kind != TriggerKind::CastNoncreature {
+            return true;
+        }
+        // Intervening "if" (CR 603.4): below the threshold the trigger never
+        // exists.
+        let spent = x.unwrap_or(0);
+        if instance == 0 { spent >= 4 } else { spent >= 8 }
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        // Instance zero only (the default instance-aware wrapper handles it):
+        // the eight-mana trigger has no target.
+        if kind == TriggerKind::CastNoncreature {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::CastNoncreature {
+            return;
+        }
+        match mtg_core::rules::trigger_instance(g, ctx.source) {
+            0 => {
+                // Re-checked at resolution as well (CR 603.4).
+                if ctx.x >= 4 {
+                    if let Some(o) = ctx.target(0).object() {
+                        if g.on_battlefield(o) {
+                            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+                            g.add_stun_counters(o, 1);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if ctx.x >= 8 && g.on_battlefield(source) {
+                    g.add_plus_counters(source, 8);
+                }
+            }
+        }
+    }
+}
+
+/// Capital City's costed mana ability: "{1}, {T}: Add one mana of any color"
+/// is five mana abilities, one per color (CR 605.1a). The {T}: Add {C} half
+/// is data; the cycling half is the wrapper.
+struct CapitalCity;
+
+impl CardBehavior for CapitalCity {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        [Color::White, Color::Blue, Color::Black, Color::Red, Color::Green]
+            .into_iter()
+            .map(|c| AbilitySpec::new("{1}").tap().mana(c))
+            .collect()
+    }
+}
+
+/// Cid, Timeless Artificer: artifact creatures and Heroes you control get
+/// +1/+1 for each Artificer you control and each Artificer card in your
+/// graveyard. (The any-number-of-copies line is a deck-construction rule;
+/// `build_deck` imposes no copy cap, so nothing polices it away.)
+struct Cid;
+
+impl Cid {
+    fn artificer_count(g: &Game, p: PlayerId) -> i16 {
+        let on_field = g
+            .permanents_of(p)
+            .filter(|&o| has_subtype(g, o, "Artificer"))
+            .count();
+        let in_grave = g
+            .zone(mtg_core::ids::ZoneKind::Graveyard, p)
+            .iter()
+            .filter(|&&o| g.card(o).subtypes.iter().any(|s| g.db.subtype_name(*s) == "Artificer"))
+            .count();
+        (on_field + in_grave) as i16
+    }
+}
+
+impl CardBehavior for Cid {
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        let p = g.controller(self_obj);
+        if g.controller(other) != p || !g.on_battlefield(other) {
+            return (0, 0);
+        }
+        let ty = g.card(other).types;
+        let eligible = (ty.has(TypeSet::ARTIFACT) && ty.has(TypeSet::CREATURE))
+            || (ty.has(TypeSet::CREATURE) && has_subtype(g, other, "Hero"));
+        if !eligible {
+            return (0, 0);
+        }
+        let n = Self::artificer_count(g, p);
+        (n, n)
     }
 }
 
@@ -6029,6 +6155,93 @@ mod tests {
         assert!(g.has_flag(giant, mtg_core::state::ObjFlags::TAPPED));
         assert_eq!(g.objects.stun_counters[giant.idx()], 1, "one nonbasic land");
         assert_eq!(g.players[PlayerId::P0.idx()].life, life + 1, "gain X");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ultros_two_triggers_gate_on_mana_spent() {
+        let set = fin();
+
+        // Below both thresholds: neither trigger exists (CR 603.4).
+        let mut g = game(&set);
+        let ultros = put(&mut g, &set, "Ultros, Obnoxious Octopus", PlayerId::P0);
+        put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let queued =
+            mtg_core::rules::queue_trigger(&mut g, ultros, TriggerKind::CastNoncreature, Some(3));
+        assert!(queued.is_empty(), "three mana: no trigger at all");
+
+        // Between the thresholds: only the tap-and-stun instance.
+        let queued =
+            mtg_core::rules::queue_trigger(&mut g, ultros, TriggerKind::CastNoncreature, Some(6));
+        assert_eq!(queued.len(), 1, "six mana: the four-mana trigger only");
+        resolve_stack(&mut g);
+
+        // Past both: both instances, resolving to tap+stun and eight counters.
+        let mut g = game(&set);
+        let ultros = put(&mut g, &set, "Ultros, Obnoxious Octopus", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let queued =
+            mtg_core::rules::queue_trigger(&mut g, ultros, TriggerKind::CastNoncreature, Some(9));
+        assert_eq!(queued.len(), 2, "nine mana: both triggers");
+        resolve_stack(&mut g);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(g.objects.stun_counters[toad.idx()], 1);
+        assert_eq!(g.objects.plus_counters[ultros.idx()], 8, "the eight-mana body blow");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn capital_city_sells_any_color_for_one() {
+        let set = fin();
+        let card = set.db.get(set.db.find_by_name("Capital City").unwrap());
+        assert!(card.verified);
+        assert!(card.produces_colorless, "the {{T}}: Add {{C}} half is data");
+
+        let mut g = game(&set);
+        let city = put(&mut g, &set, "Capital City", PlayerId::P0);
+        put(&mut g, &set, "Plains", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        // Index 1 is Blue in the spec order (W, U, B, R, G).
+        let buy_blue = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, index: 1, .. } if *source == city))
+            .expect("the costed any-color ability is offered")
+            .clone();
+        apply_action(&mut g, &buy_blue);
+        assert_eq!(
+            g.players[PlayerId::P0.idx()].pool.colored[Color::Blue as usize],
+            1,
+            "mana in the pool immediately, no stack object"
+        );
+        assert!(g.stack().is_empty(), "mana abilities do not use the stack");
+        assert!(g.has_flag(city, mtg_core::state::ObjFlags::TAPPED));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cid_counts_artificers_in_play_and_graveyard() {
+        let set = fin();
+        let mut g = game(&set);
+        let cid = put(&mut g, &set, "Cid, Timeless Artificer", PlayerId::P0);
+        let giant = put(&mut g, &set, "Iron Giant", PlayerId::P0); // artifact creature
+        let hero_id = set.db.find_by_name("Hero").unwrap();
+        let hero = g.create_object(
+            hero_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Battlefield, PlayerId::P0),
+            true,
+        );
+        // An Artificer card in the graveyard counts too.
+        let salvagers = set.db.find_by_name("Al Bhed Salvagers").unwrap();
+        g.create_object(salvagers, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+
+        // Cid on the field + Salvagers in the graveyard = 2.
+        assert_eq!(mtg_core::rules::derived_pt(&g, giant), (8, 8), "6/6 + 2");
+        assert_eq!(mtg_core::rules::derived_pt(&g, hero), (3, 3), "1/1 Hero + 2");
+        assert_eq!(mtg_core::rules::derived_pt(&g, cid), (4, 4), "Cid is neither");
         g.assert_hash_consistent();
     }
 

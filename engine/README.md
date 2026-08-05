@@ -88,7 +88,7 @@ Three tiers, and the goal is to keep as much of a set in tier 1 as possible:
 Cards import unverified unless their oracle text is fully covered by data and
 evergreen keywords, and `build_deck` refuses unverified cards.
 
-**Final Fantasy (FIN) status: all 334 faces imported, 133 verified (38.4%).**
+**Final Fantasy (FIN) status: all 334 faces imported, 136 verified (39.3%).**
 The data lives at `data/fin.cards` (tracked, regenerable from a Scryfall dump —
 see `crates/mtg-cards/src/fin.rs`), both faces of every transforming card
 included. Data-only cards verify at import; 90+ cards carry hand-confirmed
@@ -117,10 +117,13 @@ abilities (CR 702.29), stun counters with the untap replacement
 triggers, and last-known-information snapshots for sacrifice-powered
 abilities (CR 608.2h). Zone changes now strip battlefield state (CR 121.2,
 400.7) — counters, damage, tapped-ness, and combat flags no longer follow
-a card into another zone. The remaining 213 cards import unverified and
+a card into another zone. Cards can carry several triggered
+abilities on one event (instance-encoded, with the intervening "if" checked
+as the trigger would fire, CR 603.4), and costed mana abilities resolve
+without the stack (CR 605.3). The remaining 210 cards import unverified and
 `build_deck` refuses them — what is left genuinely needs machinery that
-does not exist yet: copy effects, multi-instance same-kind triggers,
-vehicles, adventures, and meld. Coverage grows card by card, and only
+does not exist yet: copy effects, a third target slot, vehicles,
+adventures, and meld. Coverage grows card by card, and only
 through the verified gate.
 
 ## Measured results
