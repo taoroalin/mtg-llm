@@ -332,6 +332,64 @@ pub fn shuffle_library(g: &mut Game, p: PlayerId) {
     }
 }
 
+/// Arm a floating "when you next cast ..." watcher for `controller`
+/// (CR 603.7a). The watcher is a real object in the Command zone: journaled,
+/// hashed, undone like everything else. `x` is the card's rider payload.
+pub fn arm_cast_watcher(
+    g: &mut Game,
+    card: crate::ids::CardId,
+    controller: PlayerId,
+    x: u16,
+) -> ObjId {
+    let w =
+        g.create_object(card, controller, ZoneKey::new(ZoneKind::Command, controller), true);
+    g.add_flag(w, ObjFlags::IS_ABILITY);
+    g.set_ability_kind(w, CAST_WATCH_KIND);
+    g.set_ability_source(w, w);
+    g.set_x_value(w, x);
+    w
+}
+
+/// A spell was cast: every armed watcher of its caster whose filter matches
+/// consumes itself and becomes a pending trigger above the spell. Called for
+/// *every* cast, creature or not.
+pub fn fire_cast_watchers(g: &mut Game, caster: PlayerId, spell: ObjId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.zone(ZoneKind::Command, caster).to_vec();
+    let registry = g.behaviors.clone();
+    for w in watchers {
+        if g.objects.ability_kind[w.idx()] != CAST_WATCH_KIND {
+            continue;
+        }
+        let matched = registry
+            .get(g.card(w).behavior)
+            .is_some_and(|b| b.cast_watch_matches(g, w, spell));
+        if matched {
+            g.move_to_zone(w, ZoneKey::new(ZoneKind::PendingTrigger, caster));
+            g.set_stack_targets(w, &[crate::effect::Target::Object(spell)]);
+            g.add_flag(w, ObjFlags::TARGETS_CHOSEN);
+        }
+    }
+}
+
+/// Copy a spell onto the stack (CR 707.10): same card identity, controller
+/// `controller`, same mode, X, and targets. The copy is marked TOKEN so it
+/// ceases instead of hitting a graveyard when it leaves the stack.
+pub fn copy_spell(g: &mut Game, spell: ObjId, controller: PlayerId) -> ObjId {
+    let card = g.objects.card[spell.idx()];
+    let c = g.create_object(card, controller, ZoneKey::new(ZoneKind::Stack, controller), true);
+    g.set_ability_kind(c, g.objects.ability_kind[spell.idx()]);
+    g.set_x_value(c, g.objects.x_value[spell.idx()]);
+    let t = g.stack_targets(spell);
+    g.set_stack_targets(c, &t);
+    if g.has_flag(spell, ObjFlags::TARGETS_CHOSEN) {
+        g.add_flag(c, ObjFlags::TARGETS_CHOSEN);
+    }
+    c
+}
+
 /// Create a token that's a copy of `card` under `controller`'s control
 /// (CR 111.5, 707.2): same card identity, so name, cost, printed abilities,
 /// and behavior all come along. Exceptions (a copy that is "a 5/5 black
@@ -480,6 +538,15 @@ pub fn on_cast_noncreature(g: &mut Game, caster: PlayerId, spell: ObjId) {
         // check as the trigger fires and for re-checking at resolution.
         queue_trigger(g, o, TriggerKind::CastNoncreature, Some(mana_spent));
     }
+    // Cards that watch casts from the graveyard (Shambling Cie'th's
+    // "return this card from your graveyard"). The behavior's own
+    // trigger_fires gates on the zone, so ordinary cards cost nothing here.
+    if g.profile.has_custom_behavior {
+        let dead: Vec<ObjId> = g.zone(ZoneKind::Graveyard, caster).to_vec();
+        for o in dead {
+            queue_trigger(g, o, TriggerKind::CastNoncreature, Some(mana_spent));
+        }
+    }
 }
 
 /// A player who must choose the order of their own simultaneous triggers
@@ -618,6 +685,13 @@ pub const DELAYED_RETURN_KIND: u8 = 197;
 /// mana, 1000+n is "pay n life").
 pub const WARD_KIND: u8 = 196;
 
+/// `ability_kind` for a floating "when you next cast ..." delayed one-shot
+/// (CR 603.7a). Armed watchers wait in the Command zone (journaled and
+/// hashed like any object), move to PendingTrigger when a matching cast
+/// happens — resolving *before* the spell — and expire at cleanup.
+/// `x_value` carries a per-card rider payload; `target0` the matched spell.
+pub const CAST_WATCH_KIND: u8 = 194;
+
 /// `ability_kind` for a delayed "unattach it" trigger (CR 603.7): x_value 0
 /// unattaches unconditionally (Unexpected Request's end-step rider); 1 only
 /// if the Equipment is attached to a creature the trigger's controller
@@ -631,6 +705,13 @@ pub const MARK_PLAYABLE_EXILE: u8 = 1 << 1;
 /// Bit 2 of `turn_marks` on a stack object: the permanent enters with a
 /// finality counter (a Noctis-taxed graveyard cast).
 pub const MARK_FINALITY_ON_ENTER: u8 = 1 << 2;
+/// Bit 6 of `turn_marks` on a stack object: the permanent gains haste until
+/// end of turn as it enters (Brynhildr's Gestalt Mode rider).
+pub const MARK_HASTE_ON_ENTER: u8 = 1 << 6;
+/// Bit 7 of `turn_marks` on a stack object: the permanent enters with an
+/// additional +1/+1 counter (Fenrir's Heavenward Howl rider).
+pub const MARK_PLUS_ON_ENTER: u8 = 1 << 7;
+
 /// Bit 3 of `turn_marks`: a "when you lose control of that Equipment this
 /// turn, if it's attached to a creature you control, unattach it" delayed
 /// trigger (Stolen Uniform) is armed on this permanent. One-shot: consumed
@@ -866,7 +947,9 @@ fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
 /// out of existence (CR 608.2m).
 fn finish_resolution(g: &mut Game, obj: ObjId) {
     let owner = g.objects.owner[obj.idx()];
-    let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) {
+    let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) || g.has_flag(obj, ObjFlags::TOKEN) {
+        // Abilities and spell copies cease to exist off the stack
+        // (CR 608.2m, 707.10a) — parked in exile with a zero hash.
         ZoneKind::Exile
     } else {
         // A modal spell's mode stamp and an X spell's chosen X are
@@ -902,11 +985,16 @@ fn settle_resolution(g: &mut Game, obj: ObjId, r: crate::effect::Resolution) {
     }
 }
 
-/// The object on top of the stack with a pick owed, if any.
+/// The stack object with a pick owed, if any. Usually the top — but an
+/// object created *during* a suspended resolution (a spell copy made before
+/// its retarget pick) legitimately sits above its suspended creator, and
+/// the suspension still owns the game: nothing resolves until the pick is
+/// made (CR 608.2's atomicity).
 pub fn pending_choice(g: &Game) -> Option<(ObjId, PlayerId, u16)> {
-    let &top = g.stack().last()?;
-    let (player, stage) = g.choice_pending(top)?;
-    Some((top, player, stage))
+    g.stack()
+        .iter()
+        .rev()
+        .find_map(|&o| g.choice_pending(o).map(|(player, stage)| (o, player, stage)))
 }
 
 /// Apply a pick to the suspended object on top of the stack.
@@ -1004,6 +1092,11 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
             move_to_graveyard(g, source);
         }
         crate::effect::Resolution::Done
+    } else if raw_kind == CAST_WATCH_KIND {
+        match g.behaviors.clone().get(behavior) {
+            Some(b) => b.resolve_cast_watch_staged(g, &ctx),
+            None => crate::effect::Resolution::Done,
+        }
     } else if raw_kind == DELAYED_UNATTACH_KIND {
         if g.on_battlefield(source) {
             g.clear_flag(source, ObjFlags::UNATTACH_AT_END_STEP);
@@ -1596,14 +1689,27 @@ pub fn resolve_top(g: &mut Game) {
         // saga bookkeeping (which reuses x_value for lore) starts clean.
         g.set_ability_kind(top, 0);
         g.set_x_value(top, 0);
-        let finality = g.objects.turn_marks[top.idx()] & MARK_FINALITY_ON_ENTER != 0;
-        if finality {
-            let m = g.objects.turn_marks[top.idx()];
-            g.set_turn_marks(top, m & !MARK_FINALITY_ON_ENTER);
+        let m0 = g.objects.turn_marks[top.idx()];
+        let finality = m0 & MARK_FINALITY_ON_ENTER != 0;
+        let haste = m0 & MARK_HASTE_ON_ENTER != 0;
+        let plus = m0 & MARK_PLUS_ON_ENTER != 0;
+        if finality || haste || plus {
+            g.set_turn_marks(
+                top,
+                m0 & !(MARK_FINALITY_ON_ENTER | MARK_HASTE_ON_ENTER | MARK_PLUS_ON_ENTER),
+            );
         }
         g.move_to_zone(top, ZoneKey::new(ZoneKind::Battlefield, owner));
         if finality {
             g.add_counter_keywords(top, Keywords::EXILES_WHEN_DYING);
+        }
+        if haste {
+            g.grant_keywords_until_eot(top, Keywords::HASTE);
+        }
+        if plus {
+            // "Enters with an additional +1/+1 counter" — through the
+            // replacement funnel, so doublers apply.
+            put_plus_counters(g, top, 1);
         }
         g.set_controller(top, controller);
         // Every permanent gets the marker: a Vehicle that entered this turn
@@ -1785,6 +1891,17 @@ fn begin_step(g: &mut Game) {
                 g.clear_flag(o, ObjFlags::DEALT_DEATHTOUCH);
             }
             g.clear_eot_effects();
+            // Floating "when you next cast ... this turn" watchers expire
+            // with the turn (CR 603.7a): ceased like resolved abilities.
+            for p in [PlayerId::P0, PlayerId::P1] {
+                let watchers: Vec<ObjId> = g.zone(ZoneKind::Command, p).to_vec();
+                for w in watchers {
+                    if g.objects.ability_kind[w.idx()] == CAST_WATCH_KIND {
+                        let owner = g.objects.owner[w.idx()];
+                        g.move_to_zone(w, ZoneKey::new(ZoneKind::Exile, owner));
+                    }
+                }
+            }
             // "Gain control ... until end of turn" ends now (CR 514.2):
             // control reverts to the owner — with no permanent control
             // effects in the pool, ending every until-EOT effect leaves

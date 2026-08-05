@@ -1840,6 +1840,45 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ardyn, the Usurper",
         make: || Box::new(ArdynTheUsurper),
     },
+    // "{T}, Exile this artifact: Add {U}. When you next cast an instant or
+    // sorcery spell this turn, copy that spell. You may choose new targets
+    // for the copy."
+    NamedBehavior {
+        name: "Ether",
+        make: || Box::new(Ether),
+    },
+    // "I — Surveil 1. / II — Double — When you next cast an instant or
+    // sorcery spell this turn, copy it. You may choose new targets for the
+    // copy. / III — Triple — ... copy it twice. ..."
+    NamedBehavior {
+        name: "Summon: G.F. Cerberus",
+        make: || Box::new(SummonGfCerberus),
+    },
+    // "I — Crescent Fang — Search your library for a basic land card, put it
+    // onto the battlefield tapped, then shuffle. / II — Heavenward Howl —
+    // When you next cast a creature spell this turn, that creature enters
+    // with an additional +1/+1 counter on it. / III — Ecliptic Growl — Draw
+    // a card if you control the creature with the greatest power or tied
+    // for the greatest power."
+    NamedBehavior {
+        name: "Summon: Fenrir",
+        make: || Box::new(SummonFenrir),
+    },
+    // "I — Chain — Exile the top card of your library. During any turn you
+    // put a lore counter on this Saga, you may play that card. / II, III —
+    // Gestalt Mode — When you next cast a creature spell this turn, it
+    // gains haste until end of turn."
+    NamedBehavior {
+        name: "Summon: Brynhildr",
+        make: || Box::new(SummonBrynhildr),
+    },
+    // "This creature enters tapped. / Whenever you cast a noncreature
+    // spell, you may pay {B}. If you do, return this card from your
+    // graveyard to your hand."
+    NamedBehavior {
+        name: "Shambling Cie'th",
+        make: || Box::new(ShamblingCieth),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -9360,6 +9399,436 @@ impl CardBehavior for ArdynTheUsurper {
     }
 }
 
+// ------------------------------------------- floating cast watchers + copies
+
+/// The target requirements of a spell on the stack, mode-aware.
+fn spell_target_reqs(g: &Game, spell: ObjId) -> Vec<TargetRequirement> {
+    let Some(b) = g.behaviors.get(g.card(spell).behavior) else {
+        return Vec::new();
+    };
+    if b.modes(g, spell) > 0 {
+        b.mode_targets(g, spell, g.objects.ability_kind[spell.idx()])
+    } else {
+        b.targets(g, spell)
+    }
+}
+
+/// Retarget options for one slot of a spell copy: every legal target,
+/// objects as `Pick::Object`, players as `Pick::Index(player)`, plus
+/// `Decline` for "keep the copied target" ("you may choose new targets").
+fn retarget_options(g: &Game, spell: ObjId, slot: usize, chooser: PlayerId) -> Vec<Pick> {
+    let reqs = spell_target_reqs(g, spell);
+    let Some(req) = reqs.get(slot) else { return vec![Pick::Decline] };
+    let b = g.behaviors.get(g.card(spell).behavior);
+    let mut picks: Vec<Pick> = mtg_core::movegen::legal_targets_for(g, req, chooser)
+        .into_iter()
+        .filter(|t| b.is_none_or(|b| b.target_legal(g, spell, slot, *t)))
+        .map(|t| match t {
+            Target::Object(o) => Pick::Object(o),
+            Target::Player(p) => Pick::Index(p.0),
+            _ => Pick::Decline,
+        })
+        .collect();
+    picks.push(Pick::Decline);
+    picks
+}
+
+/// Shared staged resolution for "copy that spell; you may choose new targets
+/// for the copy (or copies)". Stage encoding: `1000 * copy_number + slot`,
+/// disjoint from any saga chapter stage. The watcher's own target list
+/// carries `[spell, copy1, copy2]` across stages.
+fn copy_watch_resolve(g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+    let Some(spell) = ctx.target(0).object() else {
+        return Resolution::Done;
+    };
+    if g.zone_of(spell) != ZoneKind::Stack {
+        return Resolution::Done; // countered before the watcher resolved
+    }
+    copy_watch_make(g, ctx, 1)
+}
+
+fn copy_watch_make(g: &mut Game, ctx: &ResolveCtx, copy_no: usize) -> Resolution {
+    let spell = ctx.target(0).object().expect("checked by copy_watch_resolve");
+    let c = mtg_core::rules::copy_spell(g, spell, ctx.controller);
+    let mut t = g.stack_targets(ctx.source);
+    while t.len() <= copy_no {
+        t.push(Target::None);
+    }
+    t[copy_no] = Target::Object(c);
+    g.set_stack_targets(ctx.source, &t);
+    copy_watch_slot(g, ctx, copy_no, 0)
+}
+
+fn copy_watch_slot(g: &mut Game, ctx: &ResolveCtx, copy_no: usize, slot: usize) -> Resolution {
+    let spell = ctx.target(0).object().expect("checked by copy_watch_resolve");
+    let n = spell_target_reqs(g, spell).len();
+    for s in slot..n {
+        // Only slots the original actually targets are re-chosen; a declined
+        // optional target stays declined on the copy.
+        let copy = g.stack_targets(ctx.source)[copy_no].object().expect("copy exists");
+        if g.stack_targets(copy).get(s).copied().unwrap_or(Target::None) == Target::None {
+            continue;
+        }
+        if retarget_options(g, spell, s, ctx.controller).len() > 1 {
+            return Resolution::NeedsChoice {
+                player: ctx.controller,
+                stage: (1000 * copy_no + s) as u16,
+            };
+        }
+    }
+    if copy_no < ctx.x as usize {
+        return copy_watch_make(g, ctx, copy_no + 1);
+    }
+    Resolution::Done
+}
+
+/// The `choice_options` half of the shared copy-watch stages.
+fn copy_watch_options(g: &Game, watcher: ObjId, stage: u16) -> Vec<Pick> {
+    let Some(spell) = g.stack_targets(watcher).first().and_then(|t| t.object()) else {
+        return vec![Pick::Decline];
+    };
+    let slot = (stage as usize) % 1000;
+    retarget_options(g, spell, slot, g.controller(watcher))
+}
+
+/// The `resume` half: apply the pick to the copy's slot, continue the walk.
+fn copy_watch_resume(g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+    let copy_no = (stage as usize) / 1000;
+    let slot = (stage as usize) % 1000;
+    let copy = g.stack_targets(ctx.source)[copy_no].object().expect("copy exists");
+    match pick {
+        Pick::Object(o) => {
+            let mut t = g.stack_targets(copy);
+            t[slot] = Target::Object(o);
+            g.set_stack_targets(copy, &t);
+        }
+        Pick::Index(p) => {
+            let mut t = g.stack_targets(copy);
+            t[slot] = Target::Player(PlayerId(p));
+            g.set_stack_targets(copy, &t);
+        }
+        Pick::Decline => {} // keep the copied target
+    }
+    copy_watch_slot(g, ctx, copy_no, slot + 1)
+}
+
+/// Ether: a blue mana rock whose last act arms "when you next cast an
+/// instant or sorcery this turn, copy that spell".
+struct Ether;
+
+impl CardBehavior for Ether {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        let mut s = AbilitySpec::new("").tap().exile_self_cost();
+        s.adds_mana = Some(Color::Blue);
+        vec![s]
+    }
+    fn mana_ability_rider(&self, g: &mut Game, source: ObjId, _index: usize) {
+        let card = g.objects.card[source.idx()];
+        let p = g.controller(source);
+        mtg_core::rules::arm_cast_watcher(g, card, p, 1);
+    }
+    fn cast_watch_matches(&self, g: &Game, _watcher: ObjId, spell: ObjId) -> bool {
+        let ty = g.card(spell).types;
+        ty.has(TypeSet::INSTANT) || ty.has(TypeSet::SORCERY)
+    }
+    fn resolve_cast_watch_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        copy_watch_resolve(g, ctx)
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        copy_watch_options(g, source, stage)
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        copy_watch_resume(g, ctx, stage, pick)
+    }
+}
+
+/// Summon: G.F. Cerberus — surveil, then Double, then Triple.
+struct SummonGfCerberus;
+
+impl CardBehavior for SummonGfCerberus {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match ctx.x {
+            1 => {
+                if g.library(ctx.controller).is_empty() {
+                    Resolution::Done
+                } else {
+                    Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+                }
+            }
+            n @ (2 | 3) => {
+                let card = g.objects.card[source.idx()];
+                // II copies once, III twice.
+                mtg_core::rules::arm_cast_watcher(g, card, ctx.controller, (n - 1) as u16);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn cast_watch_matches(&self, g: &Game, _watcher: ObjId, spell: ObjId) -> bool {
+        let ty = g.card(spell).types;
+        ty.has(TypeSet::INSTANT) || ty.has(TypeSet::SORCERY)
+    }
+    fn resolve_cast_watch_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        copy_watch_resolve(g, ctx)
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        if stage >= 1000 {
+            copy_watch_options(g, source, stage)
+        } else {
+            surveil1_options(g, g.controller(source))
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        if stage >= 1000 {
+            copy_watch_resume(g, ctx, stage, pick)
+        } else {
+            surveil1_apply(g, ctx.controller, pick);
+            Resolution::Done
+        }
+    }
+}
+
+/// Summon: Fenrir — fetch a basic, then the next creature arrives grown,
+/// then a card if your best creature is unmatched.
+struct SummonFenrir;
+
+impl CardBehavior for SummonFenrir {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match ctx.x {
+            1 => {
+                let any = g.library(ctx.controller).iter().any(|&o| {
+                    g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC)
+                });
+                if !any {
+                    mtg_core::rules::shuffle_library(g, ctx.controller);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            2 => {
+                let card = g.objects.card[source.idx()];
+                mtg_core::rules::arm_cast_watcher(g, card, ctx.controller, 0);
+                Resolution::Done
+            }
+            3 => {
+                // "Draw a card if you control the creature with the greatest
+                // power or tied for the greatest power."
+                let mine = g
+                    .creatures_of(ctx.controller)
+                    .map(|o| mtg_core::rules::derived_pt(g, o).0)
+                    .max();
+                let theirs = g
+                    .creatures_of(ctx.controller.opponent())
+                    .map(|o| mtg_core::rules::derived_pt(g, o).0)
+                    .max();
+                if let Some(m) = mine {
+                    if theirs.is_none_or(|t| m >= t) {
+                        mtg_core::rules::draw_card(g, ctx.controller);
+                    }
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn cast_watch_matches(&self, g: &Game, _watcher: ObjId, spell: ObjId) -> bool {
+        g.card(spell).types.has(TypeSet::CREATURE)
+    }
+    fn resolve_cast_watch_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if let Some(spell) = ctx.target(0).object() {
+            if g.zone_of(spell) == ZoneKind::Stack {
+                let m = g.objects.turn_marks[spell.idx()];
+                g.set_turn_marks(spell, m | mtg_core::rules::MARK_PLUS_ON_ENTER);
+            }
+        }
+        Resolution::Done
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).supertypes.has(mtg_core::card::SuperTypes::BASIC))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller));
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            mtg_core::rules::on_permanent_entered(g, o);
+        } else {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+        }
+        Resolution::Done
+    }
+}
+
+/// Summon: Brynhildr — Chain exiles fuel playable on lore turns; Gestalt
+/// Mode hastens the next summon.
+struct SummonBrynhildr;
+
+impl SummonBrynhildr {
+    /// Cards chained under this saga (exiled-with, tracked in attached_to).
+    fn chained(g: &Game, saga: ObjId) -> Vec<ObjId> {
+        g.zone(ZoneKind::Exile, g.controller(saga))
+            .iter()
+            .copied()
+            .filter(|&o| g.objects.attached_to[o.idx()] == saga)
+            .collect()
+    }
+}
+
+impl CardBehavior for SummonBrynhildr {
+    fn saga_chapters(&self) -> u8 {
+        3
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Chapter
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let p = ctx.controller;
+        // Every chapter is "a turn you put a lore counter on this Saga":
+        // the chained card is playable this turn (expiring at the end step
+        // through the play-from-exile mark).
+        for c in Self::chained(g, source) {
+            mtg_core::rules::mark_playable_from_exile(g, c, p);
+        }
+        match ctx.x {
+            1 => {
+                // Chain — exile the top card, tracked to this saga.
+                if let Some(&top) = g.library(p).last() {
+                    let owner = g.objects.owner[top.idx()];
+                    g.move_to_zone(top, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                    g.set_attached_to(top, source);
+                    mtg_core::rules::mark_playable_from_exile(g, top, p);
+                }
+            }
+            2 | 3 => {
+                let card = g.objects.card[source.idx()];
+                mtg_core::rules::arm_cast_watcher(g, card, p, 0);
+            }
+            _ => {}
+        }
+        Resolution::Done
+    }
+    fn cast_watch_matches(&self, g: &Game, _watcher: ObjId, spell: ObjId) -> bool {
+        g.card(spell).types.has(TypeSet::CREATURE)
+    }
+    fn resolve_cast_watch_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        if let Some(spell) = ctx.target(0).object() {
+            if g.zone_of(spell) == ZoneKind::Stack {
+                let m = g.objects.turn_marks[spell.idx()];
+                g.set_turn_marks(spell, m | mtg_core::rules::MARK_HASTE_ON_ENTER);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Shambling Cie'th: casts echo into the graveyard — pay {B} and it claws
+/// back to hand.
+struct ShamblingCieth;
+
+impl ShamblingCieth {
+    fn payments(g: &Game, p: PlayerId) -> usize {
+        let options = mtg_core::movegen::mana_options(g, p);
+        let cost = mtg_core::mana::ManaCost::parse("{B}").unwrap();
+        mtg_core::mana::ManaSolver::payments(&options, &cost, 4).len()
+    }
+}
+
+impl CardBehavior for ShamblingCieth {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CastNoncreature
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        // A graveyard ability: fires only from there.
+        g.zone_of(source) == ZoneKind::Graveyard
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if g.zone_of(source) != ZoneKind::Graveyard || Self::payments(g, ctx.controller) == 0 {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let n = Self::payments(g, g.objects.owner[source.idx()]);
+        let mut picks: Vec<Pick> = (0..n.min(u8::MAX as usize)).map(|i| Pick::Index(i as u8)).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let source = g.objects.ability_source[ctx.source.idx()];
+        if let Pick::Index(i) = pick {
+            let p = ctx.controller;
+            let options = mtg_core::movegen::mana_options(g, p);
+            let cost = mtg_core::mana::ManaCost::parse("{B}").unwrap();
+            let payments = mtg_core::mana::ManaSolver::payments(&options, &cost, 4);
+            if let Some(payment) = payments.get(i as usize) {
+                let mut pool = g.players[p.idx()].pool;
+                mtg_core::movegen::pay_taps(g, payment, &mut pool);
+                let paid = pool.try_spend(&cost);
+                debug_assert!(paid, "offered an unpayable return");
+                g.set_pool(p, pool);
+                if g.zone_of(source) == ZoneKind::Graveyard {
+                    let owner = g.objects.owner[source.idx()];
+                    g.move_to_zone(source, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+                }
+            }
+        }
+        Resolution::Done
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -14707,6 +15176,222 @@ mod tests {
         );
         let bkw = mtg_core::rules::derived_keywords(&g, bystander);
         assert!(!bkw.has(Keywords::MENACE), "non-Demons get nothing");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ether_copies_the_next_spell_with_new_targets() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ether = put(&mut g, &set, "Ether", PlayerId::P0);
+        for _ in 0..3 {
+            put(&mut g, &set, "Swamp", PlayerId::P0);
+        }
+        let v1 = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        let v2 = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        let overkill_id = set.db.find_by_name("Overkill").unwrap();
+        let spell = g.create_object(
+            overkill_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+
+        // Drink the Ether: mana plus the armed watcher.
+        let c = ConstraintSet::new();
+        let drink = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == ether))
+            .expect("the Ether is drinkable")
+            .clone();
+        apply_action(&mut g, &drink);
+        assert_eq!(g.zone_of(ether), ZoneKind::Exile, "exiled as its cost");
+        assert_eq!(g.zone(ZoneKind::Command, PlayerId::P0).len(), 1, "watcher armed");
+
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(v1)]))
+            .expect("Overkill castable at the toad")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+        // The watcher resolves above the spell: copy made, new target picked.
+        choose(&mut g, v2);
+        resolve_stack(&mut g);
+
+        assert!(!g.on_battlefield(v1), "the original got the toad");
+        assert!(!g.on_battlefield(v2), "the retargeted copy got the guard");
+        assert_eq!(
+            g.zone(ZoneKind::Graveyard, PlayerId::P0).len(),
+            1,
+            "one real Overkill in the graveyard — the copy ceased"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cerberus_triple_copies_twice() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cerberus = put(&mut g, &set, "Summon: G.F. Cerberus", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let esper_id = set.db.find_by_name("Retrieve the Esper").unwrap();
+        let spell = g.create_object(
+            esper_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        // Chapter III: Triple.
+        mtg_core::rules::queue_trigger(&mut g, cerberus, TriggerKind::Chapter, Some(3));
+        resolve_stack(&mut g);
+        assert_eq!(g.zone(ZoneKind::Command, PlayerId::P0).len(), 1, "watcher armed");
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        let robots = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Robot");
+        assert_eq!(robots, 3, "the original plus two copies");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn fenrir_grows_the_next_summon() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let fenrir = put(&mut g, &set, "Summon: Fenrir", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let spell =
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        mtg_core::rules::queue_trigger(&mut g, fenrir, TriggerKind::Chapter, Some(2));
+        resolve_stack(&mut g);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .unwrap_or_else(|| panic!("castable; step={:?} prio={:?} passes={} acts={:?}",
+                g.step, g.priority, g.consecutive_passes, legal_actions(&g, &c)))
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(spell));
+        assert_eq!(g.objects.plus_counters[spell.idx()], 1, "entered with an extra counter");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn brynhildr_chains_and_hastens() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let fuel = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        for _ in 0..4 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        let bryn = enter(&mut g, &set, "Summon: Brynhildr", PlayerId::P0);
+        resolve_stack(&mut g); // chapter I: Chain
+        assert_eq!(g.zone_of(fuel), ZoneKind::Exile, "the top card is chained away");
+        assert_eq!(g.objects.attached_to[fuel.idx()], bryn, "tracked to the saga");
+        assert_ne!(
+            g.objects.turn_marks[fuel.idx()] & mtg_core::rules::MARK_PLAYABLE_EXILE,
+            0,
+            "and playable this turn"
+        );
+
+        // Chapter II: Gestalt Mode hastens the next summon.
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let spell =
+            g.create_object(toad_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        mtg_core::rules::queue_trigger(&mut g, bryn, TriggerKind::Chapter, Some(2));
+        resolve_stack(&mut g);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(spell));
+        assert!(
+            mtg_core::rules::derived_keywords(&g, spell).has(Keywords::HASTE),
+            "Gestalt Mode grants haste as it enters"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn shambling_cieth_claws_back_for_b() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let cieth_id = set.db.find_by_name("Shambling Cie'th").unwrap();
+        let cieth = g.create_object(
+            cieth_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        for _ in 0..4 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let swamp = put(&mut g, &set, "Swamp", PlayerId::P0);
+        let esper_id = set.db.find_by_name("Retrieve the Esper").unwrap();
+        let spell = g.create_object(
+            esper_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == spell && !payment.taps.iter().any(|(o, _)| *o == swamp)))
+            .expect("castable without touching the Swamp")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack_until_choice(&mut g);
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("paying {B} is offered")
+            .clone();
+        apply_action(&mut g, &pay);
+        resolve_stack(&mut g);
+        assert!(g.hand(PlayerId::P0).contains(&cieth), "clawed back to hand");
+        assert!(g.has_flag(swamp, mtg_core::state::ObjFlags::TAPPED), "the Swamp paid for it");
         g.assert_hash_consistent();
     }
 }

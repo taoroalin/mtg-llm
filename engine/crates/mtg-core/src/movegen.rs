@@ -1470,6 +1470,10 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             if !g.card(*card).types.has(TypeSet::CREATURE) {
                 rules::on_cast_noncreature(g, p, *card);
             }
+            {
+                // Floating "when you next cast" watchers see every cast.
+                rules::fire_cast_watchers(g, p, *card);
+            }
             g.set_passes(0);
             g.set_priority(p);
         }
@@ -1525,6 +1529,13 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                 rules::move_to_graveyard(g, *source);
             }
 
+            if spec.exile_self {
+                // A cost, not a death: no dies triggers fire, and it is paid
+                // before resolution — including before a mana ability's
+                // immediate resolution (CR 602.2b, 605.3).
+                let owner = g.objects.owner[source.idx()];
+                g.move_to_zone(*source, ZoneKey::new(ZoneKind::Exile, owner));
+            }
             if spec.once_per_turn {
                 g.mark_used_this_turn(*source);
             }
@@ -1539,17 +1550,15 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                     pool.add(*color, *n);
                 }
                 g.set_pool(p, pool);
+                // "Add {U}. When you next cast ..." — the rider is part of
+                // the mana ability's resolution (Ether).
+                if let Some(b) = g.behaviors.clone().get(behavior_id) {
+                    b.mana_ability_rider(g, *source, *index as usize);
+                }
                 g.set_passes(0);
                 rules::state_based_actions(g);
                 return;
             }
-            if spec.exile_self {
-                // A cost, not a death: no dies triggers fire (CR 614 does not
-                // apply either — the card simply moves).
-                let owner = g.objects.owner[source.idx()];
-                g.move_to_zone(*source, ZoneKey::new(ZoneKind::Exile, owner));
-            }
-
             // The ability becomes a real object on the stack (CR 602.2a).
             let card = g.objects.card[source.idx()];
             let ability = g.create_object(card, p, ZoneKey::new(ZoneKind::Stack, p), true);

@@ -838,6 +838,24 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// Floating-watcher filter: does this card's armed "when you next cast"
+    /// watcher care about `spell`? Consulted for watchers this card armed
+    /// via `rules::arm_cast_watcher`.
+    fn cast_watch_matches(&self, _g: &Game, _watcher: ObjId, _spell: ObjId) -> bool {
+        false
+    }
+
+    /// Resolve a fired cast watcher. `ctx.source` is the watcher object,
+    /// `ctx.targets[0]` the matched spell (still on the stack, above which
+    /// this resolves), `ctx.x` the rider payload stored when arming.
+    fn resolve_cast_watch_staged(&self, _g: &mut Game, _ctx: &ResolveCtx) -> Resolution {
+        Resolution::Done
+    }
+
+    /// Rider on a mana ability ("Add {U}. When you next cast ..."): runs as
+    /// the mana ability resolves, which is immediately (CR 605.3).
+    fn mana_ability_rider(&self, _g: &mut Game, _source: ObjId, _index: usize) {}
+
     /// Replacement: "the first time you flip one or more coins each turn,
     /// those coins come up heads and you win those flips" (Edgar's
     /// Two-Headed Coin). Consulted on the battlefield when `p` flips for the
