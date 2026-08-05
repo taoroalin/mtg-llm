@@ -630,6 +630,21 @@ pub struct AbilitySpec {
     pub x_weight: u8,
     /// The smallest X the activation may choose ("X can't be 0" is 1).
     pub x_min: u8,
+    /// An equip ability (CR 702.6). Only consulted by restricted-mana
+    /// riders that name equip abilities ("Spend this mana only to cast an
+    /// Equipment spell or activate an equip ability").
+    pub is_equip: bool,
+}
+
+/// What a mana payment is paying for. Restricted mana ("Spend this mana
+/// only ...") is filtered against this at enumeration time.
+#[derive(Clone, Copy, Debug)]
+pub enum SpendPurpose {
+    /// Casting this card object (hand, graveyard, exile — wherever it sits).
+    Cast(ObjId),
+    /// Activating ability `index` of `source`; `equip` mirrors the spec's
+    /// `is_equip` marker.
+    Ability { source: ObjId, equip: bool },
 }
 
 impl AbilitySpec {
@@ -653,7 +668,12 @@ impl AbilitySpec {
             available: None,
             x_weight: 0,
             x_min: 0,
+            is_equip: false,
         }
+    }
+    pub fn equip(mut self) -> Self {
+        self.is_equip = true;
+        self
     }
     pub fn tap(mut self) -> Self {
         self.tap_self = true;
@@ -1013,6 +1033,42 @@ pub trait CardBehavior: Send + Sync {
     /// Rider on a mana ability ("Add {U}. When you next cast ..."): runs as
     /// the mana ability resolves, which is immediately (CR 605.3).
     fn mana_ability_rider(&self, _g: &mut Game, _source: ObjId, _index: usize) {}
+
+    /// Static marker: this card has a "Spend this mana only ..." mana
+    /// ability. Move generation pre-filters on this before asking
+    /// `restricted_mana` per payment purpose, so the common no-restricted
+    /// case stays one virtual call per permanent.
+    fn has_restricted_mana(&self) -> bool {
+        false
+    }
+
+    /// Restricted mana (CR 106.6a): the option this untapped permanent can
+    /// contribute toward the given payment purpose, or `None` if its "Spend
+    /// this mana only ..." rider excludes it. Never consulted for ward
+    /// payments or other special costs — a restriction names casts and
+    /// activations, and those are the only doors this mana enters through.
+    fn restricted_mana(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _purpose: SpendPurpose,
+    ) -> Option<crate::mana::ManaOption> {
+        None
+    }
+
+    /// Static marker sibling of `grants_any_color_mana`: cheap existence
+    /// probe so `mana_options` only pays for the grantee scan when a granter
+    /// is actually on the battlefield.
+    fn grants_any_color_mana_to_others(&self) -> bool {
+        false
+    }
+
+    /// "Other permanents you control have '{T}: Add one mana of any
+    /// color.'" (A Realm Reborn). `other` is a candidate grantee; the hook
+    /// decides scope (other-than-self, same controller, type filters).
+    fn grants_any_color_mana(&self, _g: &Game, _self_obj: ObjId, _other: ObjId) -> bool {
+        false
+    }
 
     /// Replacement: "the first time you flip one or more coins each turn,
     /// those coins come up heads and you win those flips" (Edgar's

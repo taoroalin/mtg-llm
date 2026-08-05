@@ -40,8 +40,8 @@
 use mtg_core::card::{BehaviorId, CardDb, Keywords, TypeSet};
 use mtg_core::effect::{
     apply_effect, AbilitySpec, BehaviorRegistry, CardBehavior, Effect, Pick, Resolution,
-    ResolveCtx, Scope, ScriptedCard, SpellScript, Target, TargetKind, TargetRequirement,
-    TriggerKind, WardCost,
+    ResolveCtx, Scope, ScriptedCard, SpellScript, SpendPurpose, Target, TargetKind,
+    TargetRequirement, TriggerKind, WardCost,
 };
 use mtg_core::ids::{ObjId, PlayerId, ZoneKind};
 use mtg_core::mana::Color;
@@ -2091,6 +2091,24 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Kain, Traitorous Dragoon",
         make: || Box::new(KainTraitorousDragoon),
+    },
+    // "Jump — During your turn, Freya Crescent has flying. / {T}: Add {R}.
+    // Spend this mana only to cast an Equipment spell or activate an equip
+    // ability."
+    NamedBehavior {
+        name: "Freya Crescent",
+        make: || Box::new(FreyaCrescent),
+    },
+    // "Flying, vigilance / {T}: Add {C}. Spend this mana only to cast an
+    // artifact spell or activate an ability of an artifact source. / Crew 1"
+    NamedBehavior {
+        name: "Cargo Ship",
+        make: || Box::new(CargoShip),
+    },
+    // "Other permanents you control have '{T}: Add one mana of any color.'"
+    NamedBehavior {
+        name: "A Realm Reborn",
+        make: || Box::new(ARealmReborn),
     },
 ];
 
@@ -4403,6 +4421,7 @@ impl CardBehavior for AettirAndPriwen {
     fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
         vec![AbilitySpec::new("{5}")
             .sorcery()
+            .equip()
             .target(TargetRequirement::new(TargetKind::Creature).yours())]
     }
     fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
@@ -5503,6 +5522,7 @@ impl CardBehavior for DarkKnightsGreatsword {
         vec![AbilitySpec::new("")
             .pay_life(3)
             .sorcery()
+            .equip()
             .once_per_turn()
             .target(TargetRequirement::new(TargetKind::Creature).yours())]
     }
@@ -6825,6 +6845,7 @@ impl CardBehavior for Equipment {
     fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
         let mut spec = AbilitySpec::new(self.equip)
             .sorcery()
+            .equip()
             .target(TargetRequirement::new(TargetKind::Creature).yours());
         // Firion's loaner rider: "This Equipment's equip abilities cost {2}
         // less to activate" — carried on the object, honored at the source.
@@ -11527,6 +11548,87 @@ impl CardBehavior for KainTraitorousDragoon {
         }
         g.lose_life(ctx.controller, amt);
         mtg_core::rules::state_based_actions(g);
+    }
+}
+
+// ------------------------------------------------- restricted + granted mana
+
+/// Freya Crescent: Jump, and a lance-fund "{T}: Add {R}" that only buys
+/// Equipment spells and equip activations.
+struct FreyaCrescent;
+
+impl CardBehavior for FreyaCrescent {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        // Jump — during your turn, Freya has flying.
+        if other == self_obj && g.active == g.controller(self_obj) {
+            Keywords::FLYING
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn has_restricted_mana(&self) -> bool {
+        true
+    }
+    fn restricted_mana(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        purpose: SpendPurpose,
+    ) -> Option<mtg_core::mana::ManaOption> {
+        let ok = match purpose {
+            SpendPurpose::Cast(card) => has_subtype(g, card, "Equipment"),
+            SpendPurpose::Ability { equip, .. } => equip,
+        };
+        ok.then_some(mtg_core::mana::ManaOption {
+            source: self_obj,
+            produces: mtg_core::mana::ColorSet::of(Color::Red),
+            amount: 1,
+            colorless: false,
+        })
+    }
+}
+
+/// Cargo Ship: Crew 1 (flying and vigilance are data), and hold-space
+/// "{T}: Add {C}" that only pays for artifact spells and abilities of
+/// artifact sources.
+struct CargoShip;
+
+impl CardBehavior for CargoShip {
+    fn crew_cost(&self) -> u8 {
+        1
+    }
+    fn has_restricted_mana(&self) -> bool {
+        true
+    }
+    fn restricted_mana(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        purpose: SpendPurpose,
+    ) -> Option<mtg_core::mana::ManaOption> {
+        let ok = match purpose {
+            SpendPurpose::Cast(card) => g.card(card).types.has(TypeSet::ARTIFACT),
+            SpendPurpose::Ability { source, .. } => g.card(source).types.has(TypeSet::ARTIFACT),
+        };
+        ok.then_some(mtg_core::mana::ManaOption {
+            source: self_obj,
+            produces: mtg_core::mana::ColorSet::EMPTY,
+            amount: 1,
+            colorless: true,
+        })
+    }
+}
+
+/// A Realm Reborn: other permanents you control have "{T}: Add one mana of
+/// any color."
+struct ARealmReborn;
+
+impl CardBehavior for ARealmReborn {
+    fn grants_any_color_mana_to_others(&self) -> bool {
+        true
+    }
+    fn grants_any_color_mana(&self, g: &Game, self_obj: ObjId, other: ObjId) -> bool {
+        other != self_obj && g.controller(other) == g.controller(self_obj)
     }
 }
 
@@ -18238,6 +18340,145 @@ mod tests {
         );
         assert_eq!(g.players[PlayerId::P0.idx()].life, 18, "two life lost");
         assert_eq!(g.players[PlayerId::P1.idx()].life, 18, "after taking two");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn freya_funds_only_the_armory() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let freya = put(&mut g, &set, "Freya Crescent", PlayerId::P0);
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                lib_card(&mut g, &set, "Forest", p);
+            }
+        }
+        let sword = g.create_object(
+            set.db.find_by_name("Coral Sword").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let bolt = g.create_object(
+            set.db.find_by_name("Thunder Magic").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let acts = legal_actions(&g, &c);
+        let cast = acts
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == sword && payment.sources().any(|s| s == freya)))
+            .expect("her {R} buys an Equipment spell")
+            .clone();
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::CastSpell { card, .. } if *card == bolt)),
+            "the same {{R}} cannot fund Thunder Magic"
+        );
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g); // ETB attach auto-targets Freya, the only creature
+        assert!(g.on_battlefield(sword));
+
+        // And it pays for equip activations, nothing else.
+        mtg_core::rules::untap(&mut g, freya);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let equip = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, payment, .. }
+                if *source == sword && payment.sources().any(|s| s == freya)))
+            .expect("her {R} pays Equip {1}")
+            .clone();
+        apply_action(&mut g, &equip);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.attached_to[sword.idx()], freya);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cargo_ship_hold_pays_for_artifacts_only() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ship = put(&mut g, &set, "Cargo Ship", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Gigantoad", PlayerId::P0); // target fodder
+        let elixir = g.create_object(
+            set.db.find_by_name("Elixir").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let act = g.create_object(
+            set.db.find_by_name("Galuf's Final Act").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        let acts = legal_actions(&g, &c);
+        let cast = acts
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == elixir && payment.sources().any(|s| s == ship)))
+            .expect("the hold's {C} pays for an artifact spell")
+            .clone();
+        // Forest + hold would cover {1}{G}, but the rider says artifacts only.
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::CastSpell { card, .. } if *card == act)),
+            "restricted {{C}} cannot help cast an instant"
+        );
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(elixir));
+        assert!(g.has_flag(ship, mtg_core::state::ObjFlags::TAPPED));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn realm_reborn_grants_rainbow_taps_to_others() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "A Realm Reborn", PlayerId::P0);
+        let cactuar = g.create_object(
+            set.db.find_by_name("Cactuar").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        assert!(
+            !legal_actions(&g, &c)
+                .iter()
+                .any(|a| matches!(a, Action::CastSpell { card, .. } if *card == cactuar)),
+            "the grant is to OTHER permanents — alone it makes nothing"
+        );
+
+        // Any permanent will do: a mana-less artifact taps for {G}.
+        let elixir = put(&mut g, &set, "Elixir", PlayerId::P0);
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, payment, .. }
+                if *card == cactuar
+                    && payment.taps.iter().any(|(s, col)| *s == elixir && *col == Some(Color::Green))))
+            .expect("the granted tap makes {G}")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(cactuar));
+        assert!(g.has_flag(elixir, mtg_core::state::ObjFlags::TAPPED));
         g.assert_hash_consistent();
     }
 

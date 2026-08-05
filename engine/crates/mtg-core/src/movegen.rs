@@ -173,6 +173,85 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
             colorless: c.produces_colorless,
         });
     }
+    // Granted mana abilities: "Other permanents you control have '{T}: Add
+    // one mana of any color.'" (A Realm Reborn). The grant is a real mana
+    // ability on the grantee, so tapped/locked/summoning-sick checks apply
+    // to the grantee, and the mana is unrestricted — usable for anything,
+    // ward costs included.
+    if g.profile.has_custom_behavior {
+        let granters: Vec<ObjId> = g
+            .permanents_of(p)
+            .filter(|&w| {
+                g.behaviors
+                    .get(g.card(w).behavior)
+                    .is_some_and(|b| b.grants_any_color_mana_to_others())
+            })
+            .collect();
+        if !granters.is_empty() {
+            for o in g.permanents_of(p) {
+                if g.has_flag(o, ObjFlags::TAPPED)
+                    || rules::abilities_locked(g, o)
+                    || (g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK))
+                {
+                    continue;
+                }
+                let granted = granters.iter().any(|&w| {
+                    g.behaviors
+                        .get(g.card(w).behavior)
+                        .is_some_and(|b| b.grants_any_color_mana(g, w, o))
+                });
+                if granted {
+                    out.push(ManaOption {
+                        source: o,
+                        produces: crate::mana::ColorSet::ALL,
+                        amount: 1,
+                        colorless: false,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Permanents of `p` whose behavior carries a "Spend this mana only ..."
+/// mana ability and which could tap for it right now. The purpose-specific
+/// filter happens in [`restricted_mana_extras`]; this list exists so the
+/// common no-restricted-sources case costs one pass, not one per candidate
+/// payment.
+pub fn restricted_mana_ready(g: &Game, p: PlayerId) -> Vec<ObjId> {
+    if !g.profile.has_custom_behavior {
+        return Vec::new();
+    }
+    g.permanents_of(p)
+        .filter(|&o| {
+            !g.has_flag(o, ObjFlags::TAPPED)
+                && !(g.is_creature(o) && g.has_flag(o, ObjFlags::SUMMONING_SICK))
+                && !rules::abilities_locked(g, o)
+                && g.behaviors
+                    .get(g.card(o).behavior)
+                    .is_some_and(|b| b.has_restricted_mana())
+        })
+        .collect()
+}
+
+/// Base options plus whatever restricted sources allow for this purpose.
+fn restricted_mana_extras(
+    g: &Game,
+    base: &[ManaOption],
+    ready: &[ObjId],
+    purpose: crate::effect::SpendPurpose,
+) -> Vec<ManaOption> {
+    let mut out = base.to_vec();
+    for &o in ready {
+        if let Some(opt) = g
+            .behaviors
+            .get(g.card(o).behavior)
+            .and_then(|b| b.restricted_mana(g, o, purpose))
+        {
+            out.push(opt);
+        }
+    }
     out
 }
 
@@ -575,6 +654,7 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
 
     // Spells.
     let options = mana_options(g, p);
+    let restricted = restricted_mana_ready(g, p);
     let pool = g.players[p.idx()].pool;
     let hand: Vec<ObjId> = g.hand(p).to_vec();
     for (_, group) in group_by_class(g, &hand) {
@@ -594,6 +674,18 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
                 continue;
             }
         }
+        // Restricted mana joins the pool of options only for the spells its
+        // rider names ("Spend this mana only to cast an Equipment spell").
+        let options: std::borrow::Cow<[ManaOption]> = if restricted.is_empty() {
+            std::borrow::Cow::Borrowed(&options)
+        } else {
+            std::borrow::Cow::Owned(restricted_mana_extras(
+                g,
+                &options,
+                &restricted,
+                crate::effect::SpendPurpose::Cast(o),
+            ))
+        };
 
         // Modal spells: the mode is part of the cast (CR 601.2b), so one
         // action exists per affordable mode x target combination. Each mode
@@ -897,9 +989,9 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         }
     }
 
-    gen_hand_activated(g, c, p, &options, &pool, &mut out);
+    gen_hand_activated(g, c, p, &options, &restricted, &pool, &mut out);
 
-    gen_activated(g, c, p, sorcery_speed, &options, &pool, &mut out);
+    gen_activated(g, c, p, sorcery_speed, &options, &restricted, &pool, &mut out);
     gen_crew(g, c, p, &mut out);
 
     out
@@ -1002,10 +1094,19 @@ pub fn pay_taps(g: &mut Game, payment: &Payment, pool: &mut crate::mana::ManaPoo
     for (src, color) in &payment.taps {
         g.add_flag(*src, ObjFlags::TAPPED);
         let cd = g.card(*src);
-        let amount = cd.produces_amount;
+        // A tap the printed data explains uses the printed amount; anything
+        // else (a granted "{T}: Add one mana of any color", a restricted
+        // behavior-side mana ability) adds exactly one mana.
         match color {
-            Some(c) => pool.add(*c, amount),
-            None => pool.add_colorless(amount),
+            Some(c) => {
+                let native =
+                    !cd.produces_colorless && cd.produces.has(*c) && cd.produces_amount > 0;
+                pool.add(*c, if native { cd.produces_amount } else { 1 });
+            }
+            None => {
+                let native = cd.produces_colorless && cd.produces_amount > 0;
+                pool.add_colorless(if native { cd.produces_amount } else { 1 });
+            }
         }
         if cd.sacrifice_on_tap {
             rules::move_to_graveyard(g, *src);
@@ -1020,6 +1121,7 @@ fn gen_hand_activated(
     c: &ConstraintSet,
     p: PlayerId,
     options: &[ManaOption],
+    restricted: &[ObjId],
     pool: &crate::mana::ManaPool,
     out: &mut Vec<Action>,
 ) {
@@ -1033,10 +1135,20 @@ fn gen_hand_activated(
             continue;
         };
         for (index, spec) in b.hand_abilities(g, o).into_iter().enumerate() {
-            if !ManaSolver::can_pay(options, &spec.mana, pool) {
+            let options: std::borrow::Cow<[ManaOption]> = if restricted.is_empty() {
+                std::borrow::Cow::Borrowed(options)
+            } else {
+                std::borrow::Cow::Owned(restricted_mana_extras(
+                    g,
+                    options,
+                    restricted,
+                    crate::effect::SpendPurpose::Ability { source: o, equip: false },
+                ))
+            };
+            if !ManaSolver::can_pay(&options, &spec.mana, pool) {
                 continue;
             }
-            for payment in ManaSolver::payments(options, &spec.mana, c.max_payments) {
+            for payment in ManaSolver::payments(&options, &spec.mana, c.max_payments) {
                 out.push(Action::ActivateFromHand { card: o, index: index as u8, payment });
             }
         }
@@ -1050,6 +1162,7 @@ fn gen_activated(
     p: PlayerId,
     sorcery_speed: bool,
     options: &[ManaOption],
+    restricted: &[ObjId],
     pool: &crate::mana::ManaPool,
     out: &mut Vec<Action>,
 ) {
@@ -1090,11 +1203,30 @@ fn gen_activated(
                 continue;
             }
             // The source cannot tap for mana and be tapped as a cost at once.
-            let usable: Vec<ManaOption> = if spec.tap_self || spec.sacrifice_self || spec.exile_self {
+            let mut usable: Vec<ManaOption> = if spec.tap_self || spec.sacrifice_self || spec.exile_self {
                 options.iter().filter(|m| m.source != o).cloned().collect()
             } else {
                 options.to_vec()
             };
+            // Restricted mana that names activations ("... or activate an
+            // equip ability", "... an ability of an artifact source").
+            if !restricted.is_empty() {
+                let purpose =
+                    crate::effect::SpendPurpose::Ability { source: o, equip: spec.is_equip };
+                let consumed = spec.tap_self || spec.sacrifice_self || spec.exile_self;
+                for &r in restricted {
+                    if consumed && r == o {
+                        continue;
+                    }
+                    if let Some(opt) = g
+                        .behaviors
+                        .get(g.card(r).behavior)
+                        .and_then(|b| b.restricted_mana(g, r, purpose))
+                    {
+                        usable.push(opt);
+                    }
+                }
+            }
             if !ManaSolver::can_pay(&usable, &spec.mana, pool) {
                 continue;
             }
@@ -1938,7 +2070,12 @@ pub fn casts_of_card(g: &Game, o: ObjId, p: PlayerId, grant: CastGrant) -> Vec<A
     let card = g.card(o);
     let registry = &g.behaviors;
     let behavior = registry.get(card.behavior);
-    let options = mana_options(g, p);
+    let mut options = mana_options(g, p);
+    let ready = restricted_mana_ready(g, p);
+    if !ready.is_empty() {
+        options =
+            restricted_mana_extras(g, &options, &ready, crate::effect::SpendPurpose::Cast(o));
+    }
     let pool = g.players[p.idx()].pool;
     let modes = behavior.map_or(0, |b| b.modes(g, o));
     let mode_list: Vec<u8> = if modes == 0 { vec![0] } else { (0..modes).collect() };
