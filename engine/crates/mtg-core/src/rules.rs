@@ -557,6 +557,56 @@ pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
     }
 }
 
+/// "Must be blocked if able" (CR 509.1c): the flag set by one-shot effects
+/// (Magitek Scythe), or a battlefield static (The Masamune on an attacking
+/// bearer).
+pub fn must_be_blocked(g: &Game, attacker: ObjId) -> bool {
+    if g.has_flag(attacker, ObjFlags::MUST_BE_BLOCKED) {
+        return true;
+    }
+    if !g.profile.has_custom_behavior {
+        return false;
+    }
+    g.battlefield().iter().any(|&w| {
+        g.behaviors
+            .get(g.card(w).behavior)
+            .is_some_and(|b| b.attacker_must_be_blocked(g, w, attacker))
+    })
+}
+
+/// Whether some attacking "must be blocked if able" creature has an able,
+/// untapped defender — in which case declaring no blockers is not a legal
+/// choice (CR 509.1c).
+pub fn block_requirement_open(g: &Game) -> bool {
+    let defender = g.active.opponent();
+    g.battlefield().iter().any(|&a| {
+        g.has_flag(a, ObjFlags::ATTACKING)
+            && must_be_blocked(g, a)
+            && g.creatures_of(defender)
+                .any(|b| !g.has_flag(b, ObjFlags::TAPPED) && can_block(g, b, a))
+    })
+}
+
+/// End the turn (CR 728, Ultima): every object on the stack and every
+/// pending trigger is exiled — spell copies and abilities simply cease
+/// there — and the game skips straight to the cleanup step, where damage
+/// wears off and until-end-of-turn effects end through the normal door.
+pub fn end_the_turn(g: &mut Game) {
+    for p in [PlayerId::P0, PlayerId::P1] {
+        for zone in [ZoneKind::Stack, ZoneKind::PendingTrigger] {
+            let objs: Vec<ObjId> = g.zone(zone, p).to_vec();
+            for o in objs {
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
+            }
+        }
+    }
+    g.set_extra_combats(0);
+    g.set_extra_end_steps(0);
+    g.set_step(Step::Cleanup);
+    begin_step(g);
+}
+
 /// "Its activated abilities can't be activated" — any battlefield watcher
 /// may lock a permanent's activations, mana abilities included
 /// (Stuck in Summoner's Sanctum).
@@ -1107,6 +1157,11 @@ fn ctx_for(g: &Game, obj: ObjId) -> ResolveCtx {
 /// Finish a fully resolved stack object: spells to the graveyard, abilities
 /// out of existence (CR 608.2m).
 fn finish_resolution(g: &mut Game, obj: ObjId) {
+    if g.zone_of(obj) != ZoneKind::Stack {
+        // The resolution already moved it ("end the turn" exiles the stack,
+        // Ultima included) — nothing left to finish.
+        return;
+    }
     let owner = g.objects.owner[obj.idx()];
     let zone = if g.has_flag(obj, ObjFlags::IS_ABILITY) || g.has_flag(obj, ObjFlags::TOKEN) {
         // Abilities and spell copies cease to exist off the stack
@@ -1978,6 +2033,8 @@ pub fn must_discard(g: &Game) -> bool {
 fn begin_step(g: &mut Game) {
     match g.step {
         Step::BeginCombat => {
+            let n = g.combats_this_turn;
+            g.set_combats_this_turn(n.saturating_add(1));
             g.set_attackers_declared(false);
             g.set_blockers_declared(false);
             // "At the beginning of combat on your turn" (CR 507.1) — offered
@@ -2005,6 +2062,10 @@ fn begin_step(g: &mut Game) {
                 g.set_legendary_damaged_this_turn(p, false);
             }
             g.set_creatures_died_this_turn(0);
+            g.set_combats_this_turn(0);
+            g.set_end_steps_this_turn(0);
+            g.set_extra_combats(0);
+            g.set_extra_end_steps(0);
             let ap = g.active;
             // Stagger expires as its owner's next turn begins: the marked
             // player is always the staggerer's opponent in two players.
@@ -2105,6 +2166,8 @@ fn begin_step(g: &mut Game) {
         }
         Step::EndCombat => end_combat(g),
         Step::EndStep => {
+            let n = g.end_steps_this_turn;
+            g.set_end_steps_this_turn(n.saturating_add(1));
             // "Until your next end step" grants expire as the granting
             // player's end step begins.
             for i in 0..g.objects.len() {
@@ -2265,6 +2328,23 @@ pub fn has_first_strikers(g: &Game) -> bool {
 
 /// Advance to the next step, or to the next turn after cleanup.
 fn advance_step(g: &mut Game) {
+    // Owed extra phases splice in before the normal successor (CR 500.7):
+    // an additional combat after end of combat, an additional end step
+    // after the end step.
+    if g.step == Step::EndCombat && g.extra_combats > 0 {
+        let n = g.extra_combats;
+        g.set_extra_combats(n - 1);
+        g.set_step(Step::BeginCombat);
+        begin_step(g);
+        return;
+    }
+    if g.step == Step::EndStep && g.extra_end_steps > 0 {
+        let n = g.extra_end_steps;
+        g.set_extra_end_steps(n - 1);
+        g.set_step(Step::EndStep);
+        begin_step(g);
+        return;
+    }
     match g.step.next() {
         Some(mut next) => {
             // The first-strike damage step only exists if a creature in combat

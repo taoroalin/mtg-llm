@@ -889,6 +889,28 @@ pub trait CardBehavior: Send + Sync {
         false
     }
 
+    /// "As long as equipped creature is attacking, it must be blocked if
+    /// able" (The Masamune) — a blocking requirement on `attacker`
+    /// (CR 509.1c), consulted at blocker declaration.
+    fn attacker_must_be_blocked(&self, _g: &Game, _self_obj: ObjId, _attacker: ObjId) -> bool {
+        false
+    }
+
+    /// Crew bookkeeping: does this watcher care that `crewer` just crewed a
+    /// Vehicle? A true answer marks the Vehicle CREW_MARKED for the turn
+    /// (Balthier and Fran's "a Vehicle crewed by ~ this turn").
+    fn marks_crew(&self, _g: &Game, _self_obj: ObjId, _crewer: ObjId) -> bool {
+        false
+    }
+
+    /// Extra Attacks-trigger listeners: fire this watcher's Attacks trigger
+    /// when `attacker` is declared, even though the watcher itself is not
+    /// attacking (Balthier and Fran watching their Vehicle). The payload x
+    /// carries the attacker's id.
+    fn attacks_watcher(&self, _g: &Game, _self_obj: ObjId, _attacker: ObjId) -> bool {
+        false
+    }
+
     /// Replacement: redirect damage that would be dealt to `victim_obj` or
     /// `victim_player` to another object instead (Ancient Adamantoise's
     /// "all damage that would be dealt to you and other permanents you

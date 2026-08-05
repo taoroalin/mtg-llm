@@ -100,6 +100,13 @@ bitflags_lite! {
         /// duration (Ride the Shoopuf) — the permanent sibling of ANIMATED.
         /// Survives cleanup; stripped on leaving the battlefield.
         const ANIMATED_PERM = 1 << 21;
+        /// "Must be blocked this turn if able" (CR 509.1c). Until-end-of-turn
+        /// state: cleared with the other EOT effects at cleanup.
+        const MUST_BE_BLOCKED = 1 << 22;
+        /// A crew cost this turn tapped a creature some battlefield watcher
+        /// cares about (Balthier and Fran's marks_crew hook). Cleared at
+        /// cleanup with the other until-end-of-turn state.
+        const CREW_MARKED = 1 << 23;
     }
 }
 
@@ -170,6 +177,12 @@ pub enum GlobalField {
     /// Creatures that actually died this turn ("draw a card for each
     /// creature that died this turn"). Reset at each turn's start.
     CreaturesDiedThisTurn,
+    /// Combat and end-step bookkeeping for extra-phase effects: how many of
+    /// each have begun this turn, and how many additional ones are owed.
+    CombatsThisTurn,
+    EndStepsThisTurn,
+    ExtraCombats,
+    ExtraEndSteps,
 }
 
 /// A reversible mutation. Kept small; a typical action produces on the order of
@@ -489,6 +502,10 @@ pub struct Game {
     pub attackers_declared: bool,
     pub blockers_declared: bool,
     pub creatures_died_this_turn: u16,
+    pub combats_this_turn: u8,
+    pub end_steps_this_turn: u8,
+    pub extra_combats: u8,
+    pub extra_end_steps: u8,
 
     /// Incrementally maintained state hash. Equal to `recompute_hash()` at all
     /// times; the test suite asserts this after every single mutation.
@@ -515,6 +532,10 @@ impl Game {
             attackers_declared: false,
             blockers_declared: false,
             creatures_died_this_turn: 0,
+            combats_this_turn: 0,
+            end_steps_this_turn: 0,
+            extra_combats: 0,
+            extra_end_steps: 0,
             hash: 0,
             trail: Trail::default(),
         };
@@ -620,6 +641,10 @@ impl Game {
                 GlobalField::AttackersDeclared => self.attackers_declared = old != 0,
                 GlobalField::BlockersDeclared => self.blockers_declared = old != 0,
                 GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn = old as u16,
+                GlobalField::CombatsThisTurn => self.combats_this_turn = old as u8,
+                GlobalField::EndStepsThisTurn => self.end_steps_this_turn = old as u8,
+                GlobalField::ExtraCombats => self.extra_combats = old as u8,
+                GlobalField::ExtraEndSteps => self.extra_end_steps = old as u8,
             },
             TrailOp::Pool { player, old } => self.players[player.idx()].pool = old,
             TrailOp::ZonePush { slot } => {
@@ -944,6 +969,10 @@ impl Game {
             GlobalField::AttackersDeclared => self.attackers_declared as u32,
             GlobalField::BlockersDeclared => self.blockers_declared as u32,
             GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn as u32,
+            GlobalField::CombatsThisTurn => self.combats_this_turn as u32,
+            GlobalField::EndStepsThisTurn => self.end_steps_this_turn as u32,
+            GlobalField::ExtraCombats => self.extra_combats as u32,
+            GlobalField::ExtraEndSteps => self.extra_end_steps as u32,
         };
         if old == new {
             return;
@@ -962,6 +991,10 @@ impl Game {
             GlobalField::AttackersDeclared => self.attackers_declared = new != 0,
             GlobalField::BlockersDeclared => self.blockers_declared = new != 0,
             GlobalField::CreaturesDiedThisTurn => self.creatures_died_this_turn = new as u16,
+            GlobalField::CombatsThisTurn => self.combats_this_turn = new as u8,
+            GlobalField::EndStepsThisTurn => self.end_steps_this_turn = new as u8,
+            GlobalField::ExtraCombats => self.extra_combats = new as u8,
+            GlobalField::ExtraEndSteps => self.extra_end_steps = new as u8,
         }
         self.hash = self.hash.wrapping_add(global_hash(field, new));
     }
@@ -993,6 +1026,22 @@ impl Game {
     #[inline]
     pub fn set_creatures_died_this_turn(&mut self, n: u16) {
         self.set_global(GlobalField::CreaturesDiedThisTurn, n as u32);
+    }
+    #[inline]
+    pub fn set_combats_this_turn(&mut self, n: u8) {
+        self.set_global(GlobalField::CombatsThisTurn, n as u32);
+    }
+    #[inline]
+    pub fn set_end_steps_this_turn(&mut self, n: u8) {
+        self.set_global(GlobalField::EndStepsThisTurn, n as u32);
+    }
+    #[inline]
+    pub fn set_extra_combats(&mut self, n: u8) {
+        self.set_global(GlobalField::ExtraCombats, n as u32);
+    }
+    #[inline]
+    pub fn set_extra_end_steps(&mut self, n: u8) {
+        self.set_global(GlobalField::ExtraEndSteps, n as u32);
     }
     #[inline]
     pub fn set_ability_kind(&mut self, obj: ObjId, k: u8) {
@@ -1405,6 +1454,8 @@ impl Game {
             self.set_obj(o, ObjField::EotToughness, 0);
             self.set_obj(o, ObjField::EotKeywords, 0);
             self.clear_flag(o, ObjFlags::ANIMATED);
+            self.clear_flag(o, ObjFlags::MUST_BE_BLOCKED);
+            self.clear_flag(o, ObjFlags::CREW_MARKED);
         }
     }
 
@@ -1500,6 +1551,19 @@ impl Game {
         h = h.wrapping_add(global_hash(
             GlobalField::CreaturesDiedThisTurn,
             self.creatures_died_this_turn as u32,
+        ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::CombatsThisTurn,
+            self.combats_this_turn as u32,
+        ));
+        h = h.wrapping_add(global_hash(
+            GlobalField::EndStepsThisTurn,
+            self.end_steps_this_turn as u32,
+        ));
+        h = h.wrapping_add(global_hash(GlobalField::ExtraCombats, self.extra_combats as u32));
+        h = h.wrapping_add(global_hash(
+            GlobalField::ExtraEndSteps,
+            self.extra_end_steps as u32,
         ));
         h
     }

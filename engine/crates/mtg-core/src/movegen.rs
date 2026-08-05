@@ -515,6 +515,12 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
     }
     if g.step == Step::DeclareBlockers && p == g.active.opponent() && !g.blockers_declared {
         gen_blocks(g, c, &mut out);
+        // A satisfiable "must be blocked" requirement removes the option of
+        // declaring no blockers (CR 509.1c) — the pass stays only as a
+        // fallback when enumeration caps produced nothing else.
+        if out.len() > 1 && rules::block_requirement_open(g) {
+            out.retain(|a| !matches!(a, Action::PassPriority));
+        }
         return out;
     }
 
@@ -1383,6 +1389,28 @@ fn legal_block_assignment(g: &Game, assignment: &[(ObjId, ObjId)]) -> bool {
             return false;
         }
     }
+    // Blocking requirements (CR 509.1c): a "must be blocked if able"
+    // attacker may stay unblocked only when nobody able to block it is
+    // still free in this assignment.
+    if g.profile.has_custom_behavior || g.profile.has_attachments {
+        let defender = g.active.opponent();
+        for &a in g.battlefield() {
+            if !g.has_flag(a, ObjFlags::ATTACKING)
+                || !rules::must_be_blocked(g, a)
+                || assignment.iter().any(|(_, x)| *x == a)
+            {
+                continue;
+            }
+            let free_able = g.creatures_of(defender).any(|b| {
+                !g.has_flag(b, ObjFlags::TAPPED)
+                    && rules::can_block(g, b, a)
+                    && !assignment.iter().any(|(bb, _)| *bb == b)
+            });
+            if free_able {
+                return false;
+            }
+        }
+    }
     true
 }
 
@@ -1651,6 +1679,17 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // 602.2b); the animation happens on resolution.
             for &o in crew {
                 g.add_flag(o, ObjFlags::TAPPED);
+                // "A Vehicle crewed by ~ this turn" watchers mark the ride.
+                if g.profile.has_custom_behavior {
+                    let marked = g.battlefield().iter().any(|&w| {
+                        g.behaviors
+                            .get(g.card(w).behavior)
+                            .is_some_and(|b| b.marks_crew(g, w, o))
+                    });
+                    if marked {
+                        g.add_flag(*vehicle, ObjFlags::CREW_MARKED);
+                    }
+                }
             }
             let card = g.objects.card[vehicle.idx()];
             let ability = g.create_object(card, p, ZoneKey::new(ZoneKind::Stack, p), true);
@@ -1691,6 +1730,28 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                     .collect();
                 for e in attached {
                     rules::queue_trigger(g, e, crate::effect::TriggerKind::Attacks, None);
+                }
+                // Third-party attack watchers ("whenever a Vehicle crewed by
+                // ~ attacks"): the payload names the attacker.
+                if g.profile.has_custom_behavior {
+                    let watchers: Vec<ObjId> = g
+                        .battlefield()
+                        .iter()
+                        .copied()
+                        .filter(|&w| {
+                            g.behaviors
+                                .get(g.card(w).behavior)
+                                .is_some_and(|b| b.attacks_watcher(g, w, o))
+                        })
+                        .collect();
+                    for w in watchers {
+                        rules::queue_trigger(
+                            g,
+                            w,
+                            crate::effect::TriggerKind::Attacks,
+                            Some(o.0),
+                        );
+                    }
                 }
             }
             // "Whenever you attack" fires once per combat, only when at

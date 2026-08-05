@@ -1970,6 +1970,54 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Absolute Virtue",
         make: || Box::new(AbsoluteVirtue),
     },
+    // "Destroy all artifacts and creatures. End the turn."
+    NamedBehavior {
+        name: "Ultima",
+        make: || Box::new(Ultima),
+    },
+    // "At the beginning of your end step, exile target creature you
+    // control, then return it to the battlefield under its owner's control.
+    // Then if it's the first end step of the turn, there is an additional
+    // end step after this step."
+    NamedBehavior {
+        name: "Y'shtola Rhul",
+        make: || Box::new(YshtolaRhul),
+    },
+    // "Equipped creature has double strike. / Whenever equipped creature
+    // attacks, if it's the first combat phase of the turn, untap it. After
+    // this phase, there is an additional combat phase. / Equip {3}"
+    NamedBehavior {
+        name: "Genji Glove",
+        make: || {
+            let mut e = Equipment::plain("{3}", (0, 0));
+            e.grants = Keywords::DOUBLE_STRIKE;
+            Box::new(GenjiGlove { inner: e })
+        },
+    },
+    // "Reach / Vehicles you control get +1/+1 and have vigilance and reach. /
+    // Whenever a Vehicle crewed by Balthier and Fran this turn attacks, if
+    // it's the first combat phase of the turn, you may pay {1}{R}{G}. If
+    // you do, after this phase, there is an additional combat phase."
+    NamedBehavior {
+        name: "Balthier and Fran",
+        make: || Box::new(BalthierAndFran),
+    },
+    // "A Test of Your Reflexes! — When this Equipment enters, you may attach
+    // it to target creature you control. If you do, that creature gains
+    // first strike until end of turn and must be blocked this turn if able.
+    // / Equipped creature gets +2/+1. / Equip {2}"
+    NamedBehavior {
+        name: "Magitek Scythe",
+        make: || Box::new(MagitekScythe { inner: Equipment::plain("{2}", (2, 1)) }),
+    },
+    // "As long as equipped creature is attacking, it has first strike and
+    // must be blocked if able. / Equipped creature has 'If a creature dying
+    // causes a triggered ability of this creature or an emblem you own to
+    // trigger, that ability triggers an additional time.' / Equip {2}"
+    NamedBehavior {
+        name: "The Masamune",
+        make: || Box::new(TheMasamune { inner: Equipment::plain("{2}", (0, 0)) }),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -10427,6 +10475,296 @@ impl CardBehavior for AbsoluteVirtue {
     }
 }
 
+// --------------------------------------------- extra phases and turn-ending
+
+/// Ultima: the board goes, and so does the rest of the turn (CR 728).
+struct Ultima;
+
+impl CardBehavior for Ultima {
+    fn resolve(&self, g: &mut Game, _ctx: &ResolveCtx) {
+        let doomed: Vec<ObjId> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&o| g.is_creature(o) || g.card(o).types.has(TypeSet::ARTIFACT))
+            .collect();
+        for o in doomed {
+            mtg_core::rules::destroy_permanent(g, o);
+        }
+        // "End the turn." The dies triggers just queued cease with the stack
+        // (CR 728.1c), and Ultima itself is exiled rather than yarded.
+        mtg_core::rules::end_the_turn(g);
+    }
+}
+
+/// Y'shtola Rhul: her end step blinks one of your creatures and, the first
+/// time each turn, plays the hour again.
+struct YshtolaRhul;
+
+impl CardBehavior for YshtolaRhul {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EndStep
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        _x: Option<u16>,
+    ) -> bool {
+        kind != TriggerKind::EndStep || g.active == g.controller(source)
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EndStep {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EndStep {
+            return;
+        }
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                // Exile, then return under its owner's control: the zone
+                // trip strips battlefield state, and re-entering re-fires
+                // enter triggers.
+                let owner = g.objects.owner[o.idx()];
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+                g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, owner));
+                g.set_controller(o, owner);
+                g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                mtg_core::rules::on_permanent_entered(g, o);
+            }
+        }
+        if g.end_steps_this_turn == 1 {
+            let n = g.extra_end_steps;
+            g.set_extra_end_steps(n + 1);
+        }
+    }
+}
+
+/// Genji Glove: the first combat is never the last.
+struct GenjiGlove {
+    inner: Equipment,
+}
+
+impl CardBehavior for GenjiGlove {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.inner.static_pt_bonus(g, self_obj, other)
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        self.inner.static_keyword_grant(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind != TriggerKind::Attacks || g.combats_this_turn != 1 {
+            return; // "if it's the first combat phase of the turn"
+        }
+        let bearer = g.objects.attached_to[source.idx()];
+        if bearer.is_some() && g.on_battlefield(bearer) {
+            mtg_core::rules::untap(g, bearer);
+        }
+        let n = g.extra_combats;
+        g.set_extra_combats(n + 1);
+    }
+}
+
+/// Balthier and Fran: the sky pirates tune every Vehicle, and one they
+/// crew themselves can buy the party another round.
+struct BalthierAndFran;
+
+impl CardBehavior for BalthierAndFran {
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if g.controller(other) == g.controller(self_obj) && has_subtype(g, other, "Vehicle") {
+            (1, 1)
+        } else {
+            (0, 0)
+        }
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if g.controller(other) == g.controller(self_obj) && has_subtype(g, other, "Vehicle") {
+            Keywords::VIGILANCE.union(Keywords::REACH)
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn marks_crew(&self, _g: &Game, self_obj: ObjId, crewer: ObjId) -> bool {
+        crewer == self_obj
+    }
+    fn attacks_watcher(&self, g: &Game, self_obj: ObjId, attacker: ObjId) -> bool {
+        g.controller(attacker) == g.controller(self_obj)
+            && has_subtype(g, attacker, "Vehicle")
+            && g.has_flag(attacker, mtg_core::state::ObjFlags::CREW_MARKED)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Attacks
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        _source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        if kind != TriggerKind::Attacks {
+            return true;
+        }
+        // Fires only as the third-party watcher (payload = the Vehicle), on
+        // the first combat of the turn; their own attacks carry no payload.
+        let Some(v) = x else { return false };
+        g.combats_this_turn == 1
+            && g.has_flag(ObjId(v), mtg_core::state::ObjFlags::CREW_MARKED)
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::Attacks {
+            return Resolution::Done;
+        }
+        let options = mtg_core::movegen::mana_options(g, ctx.controller);
+        let cost = mtg_core::mana::ManaCost::parse("{1}{R}{G}").unwrap();
+        if mtg_core::mana::ManaSolver::payments(&options, &cost, 4).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let options = mtg_core::movegen::mana_options(g, g.controller(source));
+        let cost = mtg_core::mana::ManaCost::parse("{1}{R}{G}").unwrap();
+        let n = mtg_core::mana::ManaSolver::payments(&options, &cost, 4).len();
+        let mut picks: Vec<Pick> =
+            (0..n.min(u8::MAX as usize)).map(|i| Pick::Index(i as u8)).collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Index(i) = pick {
+            let p = ctx.controller;
+            let options = mtg_core::movegen::mana_options(g, p);
+            let cost = mtg_core::mana::ManaCost::parse("{1}{R}{G}").unwrap();
+            let payments = mtg_core::mana::ManaSolver::payments(&options, &cost, 4);
+            if let Some(payment) = payments.get(i as usize) {
+                let mut pool = g.players[p.idx()].pool;
+                mtg_core::movegen::pay_taps(g, payment, &mut pool);
+                let paid = pool.try_spend(&cost);
+                debug_assert!(paid, "offered an unpayable extra combat");
+                g.set_pool(p, pool);
+                let n = g.extra_combats;
+                g.set_extra_combats(n + 1);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Magitek Scythe: a test of your reflexes — it leaps onto a creature and
+/// paints a target on it.
+struct MagitekScythe {
+    inner: Equipment,
+}
+
+impl CardBehavior for MagitekScythe {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        self.inner.static_pt_bonus(g, self_obj, other)
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::EntersBattlefield {
+            vec![TargetRequirement::new(TargetKind::Creature).yours().optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::EntersBattlefield {
+            return;
+        }
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) || !g.on_battlefield(source) {
+            return;
+        }
+        g.set_attached_to(source, t);
+        g.grant_keywords_until_eot(t, Keywords::FIRST_STRIKE);
+        g.add_flag(t, mtg_core::state::ObjFlags::MUST_BE_BLOCKED);
+    }
+}
+
+/// The Masamune: the wielder charges in front — first strike, a demand to
+/// be answered — and every death rings twice for it.
+struct TheMasamune {
+    inner: Equipment,
+}
+
+impl CardBehavior for TheMasamune {
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        self.inner.abilities(g, source)
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        self.inner.resolve_activated(g, index, source, ctx);
+    }
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if g.objects.attached_to[self_obj.idx()] == other
+            && g.has_flag(other, mtg_core::state::ObjFlags::ATTACKING)
+        {
+            Keywords::FIRST_STRIKE
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn attacker_must_be_blocked(&self, g: &Game, self_obj: ObjId, attacker: ObjId) -> bool {
+        g.objects.attached_to[self_obj.idx()] == attacker
+            && g.has_flag(attacker, mtg_core::state::ObjFlags::ATTACKING)
+    }
+    fn extra_trigger_copies(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        source: ObjId,
+        kind: TriggerKind,
+        _x: Option<u16>,
+    ) -> u8 {
+        // "If a creature dying causes a triggered ability of this creature
+        // to trigger, that ability triggers an additional time." (No emblems
+        // exist in this engine, so that clause of the card is unreachable.)
+        let dies_kind = matches!(kind, TriggerKind::Dies | TriggerKind::SomethingDied);
+        (dies_kind && g.objects.attached_to[self_obj.idx()] == source) as u8
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -12113,7 +12451,7 @@ mod tests {
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
         // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Y'shtola Rhul", 4)]).unwrap_err();
+        let err = crate::build_deck(&set.db, &[("Vaan, Street Thief", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -16411,6 +16749,273 @@ mod tests {
         g.assert_hash_consistent();
     }
 
+
+    #[test]
+    fn ultima_ends_the_turn_and_the_triggers_with_it() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let food = put(&mut g, &set, "Food", PlayerId::P0);
+        let rat = put(&mut g, &set, "Undercity Dire Rat", PlayerId::P1);
+        for _ in 0..5 {
+            put(&mut g, &set, "Plains", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Ultima").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, .. } if *card == spell))
+            .expect("castable")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+
+        assert!(!g.on_battlefield(toad) && !g.on_battlefield(food) && !g.on_battlefield(rat));
+        assert_eq!(g.zone_of(spell), ZoneKind::Exile, "Ultima exiles itself with the stack");
+        // The Rat's dies trigger was exiled with the turn (CR 728.1c).
+        assert_eq!(
+            count_of(&g, PlayerId::P1, |g, o| g.card(o).name == "Treasure"),
+            0,
+            "the Rat Tail trigger ceased instead of resolving"
+        );
+        assert!(g.turn >= 2, "the turn ended");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn yshtola_blinks_and_doubles_the_hour() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        put(&mut g, &set, "Y'shtola Rhul", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.clear_flag(toad, mtg_core::state::ObjFlags::SUMMONING_SICK);
+
+        // Drive to the end step: her trigger targets one of your creatures.
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let mut fuel = 300;
+        while g.end_steps_this_turn == 0 && fuel > 0 {
+            let actions = legal_actions(&g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::OrderTriggers(_)))
+                .or_else(|| actions.iter().find(|a| matches!(a, Action::PassPriority)))
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone());
+            apply_action(&mut g, &choice);
+            mtg_core::rules::advance_to_decision(&mut g, &c);
+            fuel -= 1;
+        }
+        // First end step: pick the toad to blink.
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the toad is a blink option")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack(&mut g);
+        assert!(
+            g.has_flag(toad, mtg_core::state::ObjFlags::SUMMONING_SICK),
+            "blinked: a new arrival"
+        );
+        // The drive may already have entered the additional end step (her
+        // second trigger parks it at a target choice); the proof of the
+        // repeated hour is the end-step count reaching two below.
+        settle(&mut g);
+        let mut fuel = 100;
+        while g.end_steps_this_turn < 2 && fuel > 0 {
+            let actions = legal_actions(&g, &c);
+            let choice = actions
+                .iter()
+                .find(|a| matches!(a, Action::PassPriority))
+                .cloned()
+                .unwrap_or_else(|| actions[0].clone());
+            apply_action(&mut g, &choice);
+            mtg_core::rules::advance_to_decision(&mut g, &c);
+            fuel -= 1;
+        }
+        assert_eq!(g.end_steps_this_turn, 2, "an additional end step happened");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn genji_glove_buys_a_second_combat() {
+        let set = fin();
+        let mut g = game(&set);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let glove = put(&mut g, &set, "Genji Glove", PlayerId::P0);
+        g.set_attached_to(glove, bearer);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+
+        g.set_step(mtg_core::ids::Step::BeginCombat);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        mtg_core::rules::advance_to_decision(&mut g, &ConstraintSet::new());
+        g.set_combats_this_turn(1); // entered combat through the real door
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![bearer]));
+        resolve_stack(&mut g);
+        assert!(
+            !g.has_flag(bearer, mtg_core::state::ObjFlags::TAPPED),
+            "the glove untapped its bearer"
+        );
+        assert!(
+            mtg_core::rules::derived_keywords(&g, bearer).has(Keywords::DOUBLE_STRIKE),
+            "and grants double strike"
+        );
+        assert_eq!(g.extra_combats, 1, "an additional combat phase is owed");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn balthier_and_fran_buy_another_round() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let bf = put(&mut g, &set, "Balthier and Fran", PlayerId::P0);
+        let regalia = put(&mut g, &set, "The Regalia", PlayerId::P0);
+        for _ in 0..2 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // parks blocks
+
+        // Their tuning: the Vehicle is +1/+1 with vigilance and reach.
+        let kw = mtg_core::rules::derived_keywords(&g, regalia);
+        assert!(kw.has(Keywords::VIGILANCE) && kw.has(Keywords::REACH));
+
+        // Crew with the pirates themselves: the ride is marked.
+        let c = ConstraintSet::new();
+        let crew = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::Crew { vehicle, crew }
+                if *vehicle == regalia && crew.as_slice() == [bf]))
+            .expect("Balthier and Fran can crew it themselves")
+            .clone();
+        apply_action(&mut g, &crew);
+        resolve_stack(&mut g);
+        assert!(g.has_flag(regalia, mtg_core::state::ObjFlags::CREW_MARKED));
+
+        g.set_step(mtg_core::ids::Step::BeginCombat);
+        mtg_core::rules::advance_to_decision(&mut g, &c);
+        g.set_combats_this_turn(1);
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![regalia]));
+        resolve_stack_until_choice(&mut g);
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(_), .. }))
+            .expect("paying {1}{R}{G} is offered")
+            .clone();
+        apply_action(&mut g, &pay);
+        resolve_stack(&mut g);
+        assert_eq!(g.extra_combats, 1, "the party bought another round");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn magitek_scythe_paints_a_target() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.clear_flag(toad, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        let scythe = enter(&mut g, &set, "Magitek Scythe", PlayerId::P0);
+        settle(&mut g);
+        let c = ConstraintSet::new();
+        let attach = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the reflex test offers the toad")
+            .clone();
+        apply_action(&mut g, &attach);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.attached_to[scythe.idx()], toad, "attached on the spot");
+        assert!(mtg_core::rules::derived_keywords(&g, toad).has(Keywords::FIRST_STRIKE));
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::MUST_BE_BLOCKED));
+
+        // The defender may not decline: every offered declaration blocks it.
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![toad]));
+        resolve_stack(&mut g);
+        g.set_step(mtg_core::ids::Step::DeclareBlockers);
+        g.set_priority(PlayerId::P1);
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::PassPriority)),
+            "declining to block is not legal: {actions:?}"
+        );
+        assert!(
+            actions.iter().all(|a| matches!(a, Action::DeclareBlockers(pairs)
+                if pairs.iter().any(|(_, a)| *a == toad))),
+            "every declaration blocks the marked attacker"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn masamune_demands_answers_and_rings_twice() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let rat = put(&mut g, &set, "Undercity Dire Rat", PlayerId::P0);
+        let sword = put(&mut g, &set, "The Masamune", PlayerId::P0);
+        g.set_attached_to(sword, rat);
+
+        // The statics wake only while attacking.
+        assert!(!mtg_core::rules::must_be_blocked(&g, rat));
+        g.add_flag(rat, mtg_core::state::ObjFlags::ATTACKING);
+        assert!(mtg_core::rules::must_be_blocked(&g, rat));
+        assert!(mtg_core::rules::derived_keywords(&g, rat).has(Keywords::FIRST_STRIKE));
+        g.clear_flag(rat, mtg_core::state::ObjFlags::ATTACKING);
+
+        // A death-fired trigger of the wielder rings an additional time.
+        mtg_core::rules::destroy_permanent(&mut g, rat);
+        resolve_stack(&mut g);
+        assert_eq!(
+            count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Treasure"),
+            2,
+            "the Rat Tail trigger fired twice"
+        );
+        g.assert_hash_consistent();
+    }
+
     #[test]
     fn absolute_virtue_shields_its_keeper() {
         let set = fin();
@@ -16443,6 +17048,7 @@ mod tests {
         resolve_stack(&mut g);
         assert_eq!(g.objects.damage[toad.idx()], 2, "the toad is not protected");
         let _ = lion;
+
 
         // Unblocked combat damage to the protected player is prevented.
         let raider = put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
