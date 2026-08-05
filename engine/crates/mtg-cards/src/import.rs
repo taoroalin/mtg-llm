@@ -84,6 +84,20 @@ pub fn import(text: &str, db: &mut CardDb) -> ImportReport {
     // Transform links resolve after every face exists; a dangling link is an
     // error, not a silently un-transformable card.
     for (front, back_name) in links {
+        // "ADV:<name>" links an Adventure spell face (CR 715) instead of a
+        // transform back.
+        if let Some(face_name) = back_name.strip_prefix("ADV:") {
+            match db.find_by_name(face_name) {
+                Some(face) => {
+                    db.get_mut(front).adventure_face = Some(face);
+                    db.get_mut(face).adventure_from = Some(front);
+                }
+                None => report
+                    .errors
+                    .push(format!("adventure face not found: {face_name}")),
+            }
+            continue;
+        }
         match db.find_by_name(&back_name) {
             Some(back) => {
                 db.get_mut(front).transforms_into = Some(back);

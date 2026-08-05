@@ -1762,6 +1762,8 @@ mod tests {
             cant_be_countered: false,
             transforms_into: None,
             transforms_from: None,
+            adventure_face: None,
+            adventure_from: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: true,

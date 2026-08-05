@@ -2551,6 +2551,27 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Ultimecia, Omnipotent",
         make: || Box::new(UltimeciaTimeSorceress),
     },
+    // Adventure faces of the five split Towns (CR 715).
+    NamedBehavior {
+        name: "Mage Siege",
+        make: || Box::new(MageSiege),
+    },
+    NamedBehavior {
+        name: "Reactor Raid",
+        make: || Box::new(ReactorRaid),
+    },
+    NamedBehavior {
+        name: "Faith & Grief",
+        make: || Box::new(FaithAndGrief),
+    },
+    NamedBehavior {
+        name: "Lasting Fayth",
+        make: || Box::new(LastingFayth),
+    },
+    NamedBehavior {
+        name: "Overture",
+        make: || Box::new(Overture),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -15817,6 +15838,122 @@ impl CardBehavior for UltimeciaTimeSorceress {
     }
 }
 
+// -------------------------------------------------------- adventure faces
+
+/// Mage Siege (Lindblum's Adventure): a pinging Wizard on retainer.
+struct MageSiege;
+
+impl CardBehavior for MageSiege {
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        apply_effect(
+            g,
+            ctx,
+            &Effect::CreateToken { card_name: "Wizard", count: 1, who: Scope::You },
+        );
+    }
+}
+
+/// Reactor Raid (Midgar's Adventure): feed the reactor, skim two cards.
+struct ReactorRaid;
+
+impl CardBehavior for ReactorRaid {
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let any = g
+            .permanents_of(ctx.controller)
+            .any(|o| g.card(o).types.has(TypeSet::ARTIFACT) || g.is_creature(o));
+        if !any {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .permanents_of(p)
+            .filter(|&o| g.card(o).types.has(TypeSet::ARTIFACT) || g.is_creature(o))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            if g.on_battlefield(o) {
+                mtg_core::rules::sacrifice_permanent(g, o);
+                mtg_core::rules::draw_card(g, ctx.controller);
+                mtg_core::rules::draw_card(g, ctx.controller);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Faith & Grief (Ishgard's Adventure): two relics back from the grave.
+struct FaithAndGrief;
+
+fn artifact_or_enchantment_card(g: &Game, o: ObjId) -> bool {
+    let ty = g.card(o).types;
+    ty.has(TypeSet::ARTIFACT) || ty.has(TypeSet::ENCHANTMENT)
+}
+
+impl CardBehavior for FaithAndGrief {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![
+            TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(),
+            TargetRequirement::new(TargetKind::CardInGraveyard).yours().optional(),
+        ]
+    }
+    fn target_legal(&self, g: &Game, _source: ObjId, _idx: usize, t: Target) -> bool {
+        t.object().is_none_or(|o| artifact_or_enchantment_card(g, o))
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        for t in &ctx.targets {
+            if let Some(o) = t.object() {
+                if g.zone_of(o) == ZoneKind::Graveyard {
+                    let owner = g.objects.owner[o.idx()];
+                    mtg_core::rules::leave_graveyard(
+                        g,
+                        o,
+                        mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lasting Fayth (Zanarkand's Adventure): a Hero sized to your lands.
+struct LastingFayth;
+
+impl CardBehavior for LastingFayth {
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(card) = g.db.find_by_name("Hero") else { return };
+        let hero = mtg_core::rules::token_copy(g, card, ctx.controller, false);
+        mtg_core::rules::on_permanent_entered(g, hero);
+        let lands = g
+            .permanents_of(ctx.controller)
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .count() as i16;
+        if lands > 0 && g.on_battlefield(hero) {
+            mtg_core::rules::put_plus_counters(g, hero, lands);
+        }
+    }
+}
+
+/// Overture (Jidoor's Adventure): half their library into the yard.
+struct Overture;
+
+impl CardBehavior for Overture {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Player).opponent()]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Target::Player(p) = ctx.target(0) else { return };
+        let half = (g.library(p).len() / 2) as u32;
+        mtg_core::rules::mill_cards(g, p, half);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -16086,8 +16223,9 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 fronts + 27 transform backs + 5 basics + 13 token cards.
-        assert_eq!(c.total, 352);
+        // 307 fronts + 27 transform backs + 5 Adventure spell faces +
+        // 5 basics + 13 token cards.
+        assert_eq!(c.total, 357);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -24665,6 +24803,67 @@ mod tests {
         assert_eq!(g.card(ult).name, "Ultimecia, Omnipotent");
         assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 0, "eight exiled");
         assert_eq!(g.extra_turns, 1, "Time Compression");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn jidoor_adventure_round_trip() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        g.create_object(
+            set.db.find_by_name("Forest").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        for _ in 0..4 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        for _ in 0..6 {
+            lib_card(&mut g, &set, "Forest", PlayerId::P1);
+        }
+        let jidoor = g.create_object(
+            set.db.find_by_name("Jidoor, Aristocratic Capital").unwrap(),
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Hand, PlayerId::P0),
+            false,
+        );
+        let c = ConstraintSet::new();
+        // The Adventure half casts while the land waits (CR 715.3a).
+        let overture = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, mode, .. }
+                if *card == jidoor && *mode == mtg_core::movegen::ADVENTURE_MODE))
+            .expect("Overture on offer")
+            .clone();
+        apply_action(&mut g, &overture);
+        assert_eq!(g.card(jidoor).name, "Overture", "the spell face on the stack");
+        resolve_stack(&mut g);
+        assert_eq!(
+            g.zone(ZoneKind::Library, PlayerId::P1).len(),
+            3,
+            "half their library, rounded down"
+        );
+        assert_eq!(g.zone_of(jidoor), ZoneKind::Exile);
+        assert_eq!(g.card(jidoor).name, "Jidoor, Aristocratic Capital", "reverted");
+
+        // And the land plays from exile, entering tapped.
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let play = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::PlayLand(o) if *o == jidoor))
+            .expect("playable from exile, indefinitely")
+            .clone();
+        apply_action(&mut g, &play);
+        assert!(g.on_battlefield(jidoor));
+        assert!(g.has_flag(jidoor, mtg_core::state::ObjFlags::TAPPED), "enters tapped");
         g.assert_hash_consistent();
     }
 

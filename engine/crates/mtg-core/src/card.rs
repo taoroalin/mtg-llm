@@ -229,6 +229,13 @@ pub struct CardData {
     /// back face exists only on the battlefield (CR 712.4a): leaving it
     /// reverts the object to this card.
     pub transforms_from: Option<CardId>,
+    /// The Adventure spell face of this card (CR 715), castable from the
+    /// hand while the card waits to be played as its main face.
+    pub adventure_face: Option<CardId>,
+    /// The main face this Adventure spell belongs to; set on the spell
+    /// face. After the Adventure resolves and exiles, the object reverts to
+    /// this card and may be played from exile.
+    pub adventure_from: Option<CardId>,
     /// Sacrificed as part of tapping for mana — Treasure and its relatives.
     /// Folding the sacrifice into the tap keeps these on the mana-solver fast
     /// path instead of forcing a stack round-trip for every cost payment.
@@ -495,6 +502,8 @@ impl CardData {
             cant_be_countered: false,
             transforms_into: None,
             transforms_from: None,
+            adventure_face: None,
+            adventure_from: None,
             sacrifice_on_tap: false,
             enters_tapped: false,
             verified: false,

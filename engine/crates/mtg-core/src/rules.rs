@@ -1135,6 +1135,10 @@ pub fn mark_playable_from_exile(g: &mut Game, card: ObjId, p: PlayerId) {
 pub const EXILE_GRANT_FREE: u16 = 1;
 /// Bit 1: "mana of any type can be spent to cast it".
 pub const EXILE_GRANT_ANY: u16 = 2;
+/// Bit 3: an Adventure's main face waiting in exile (CR 715.3f) — the
+/// play permission never expires, unlike the until-your-next-end-step
+/// grants that share the mark.
+pub const EXILE_ADVENTURE: u16 = 8;
 /// Bit 2: exiled "until <the linked permanent> leaves the battlefield"
 /// (White Auracite). The link lives in `attached_to`; the state-based scan
 /// returns the card to the battlefield once the link is broken (CR 610.3).
@@ -1352,12 +1356,19 @@ pub fn counter_stack_object(g: &mut Game, spell: ObjId) {
     let owner = g.objects.owner[spell.idx()];
     g.set_ability_kind(spell, 0);
     g.set_x_value(spell, 0);
-    let zone = if g.has_flag(spell, ObjFlags::FLASHBACK) {
+    // A countered Adventure goes to the graveyard as its main face
+    // (CR 715.3d) — only a *resolving* Adventure earns the exile.
+    let adventure_front = g.db.get(g.objects.card[spell.idx()]).adventure_from;
+    let zone = if adventure_front.is_none() && g.has_flag(spell, ObjFlags::FLASHBACK) {
         ZoneKind::Exile
     } else {
         ZoneKind::Graveyard
     };
     g.move_to_zone(spell, ZoneKey::new(zone, owner));
+    if let Some(front) = adventure_front {
+        g.set_card(spell, front);
+        g.clear_flag(spell, ObjFlags::FLASHBACK);
+    }
 }
 
 /// Rebuild the ResolveCtx a suspended or resolving stack object implies.
@@ -1397,7 +1408,19 @@ fn finish_resolution(g: &mut Game, obj: ObjId) {
             ZoneKind::Graveyard
         }
     };
+    let caster = g.objects.controller[obj.idx()];
     g.move_to_zone(obj, ZoneKey::new(zone, owner));
+    // A resolved Adventure reverts to its main face in exile and may be
+    // played from there indefinitely (CR 715.3f).
+    if zone == ZoneKind::Exile {
+        if let Some(front) = g.db.get(g.objects.card[obj.idx()]).adventure_from {
+            g.set_card(obj, front);
+            g.clear_flag(obj, ObjFlags::FLASHBACK);
+            mark_playable_from_exile(g, obj, caster);
+            let v = g.objects.x_value[obj.idx()];
+            g.set_x_value(obj, v | EXILE_ADVENTURE);
+        }
+    }
     g.set_passes(0);
     g.set_priority(g.active);
     state_based_actions(g);
@@ -2502,7 +2525,10 @@ fn begin_step(g: &mut Game) {
             for i in 0..g.objects.len() {
                 let o = ObjId(i as u16);
                 let m = g.objects.turn_marks[i];
-                if m & MARK_PLAYABLE_EXILE != 0 && g.objects.controller[i] == g.active {
+                if m & MARK_PLAYABLE_EXILE != 0
+                    && g.objects.controller[i] == g.active
+                    && g.objects.x_value[i] & EXILE_ADVENTURE == 0
+                {
                     g.set_turn_marks(o, m & !MARK_PLAYABLE_EXILE);
                 }
             }

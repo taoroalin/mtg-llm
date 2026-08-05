@@ -101,10 +101,10 @@ Bahamut, Warden of Light |  | Legendary Enchantment Creature — Saga Dragon | 5
 Fight On! | {2}{B} | Instant |  |  | Return up to two target creature cards from your graveyard to your hand. | 
 Bard's Bow | {2}{G} | Artifact — Equipment |  | Job select,Equip | Job select (When this Equipment enters, create a 1/1 colorless Hero creature token, then attach this to it.); Equipped creature gets +2/+2, has reach, and is a Bard in addition to its other types.; Perseus's Bow — Equip {6} ({6}: Attach to target creature you control. Equip only as a sorcery.) | 
 Thief's Knife | {2}{U} | Artifact — Equipment |  | Job select,Equip | Job select (When this Equipment enters, create a 1/1 colorless Hero creature token, then attach this to it.); Equipped creature gets +1/+1, has "Whenever this creature deals combat damage to a player, draw a card," and is a Rogue in addition to its other types.; Equip {4} | 
-Lindblum, Industrial Regency // Mage Siege | {2}{R} | Land — Town // Instant — Adventure |  |  |  | 
+Lindblum, Industrial Regency |  | Land — Town |  |  | This land enters tapped.; {T}: Add {R}. | ADV:Mage Siege
 Astrologian's Planisphere | {1}{U} | Artifact — Equipment |  | Job select,Diana,Equip | Job select (When this Equipment enters, create a 1/1 colorless Hero creature token, then attach this to it.); Equipped creature is a Wizard in addition to its other types and has "Whenever you cast a noncreature spell and whenever you draw your third card each turn, put a +1/+1 counter on this creature."; Diana — Equip {2} | 
-Midgar, City of Mako // Reactor Raid | {2}{B} | Land — Town // Sorcery — Adventure |  |  |  | 
-Ishgard, the Holy See // Faith & Grief | {3}{W}{W} | Land — Town // Sorcery — Adventure |  |  |  | 
+Midgar, City of Mako |  | Land — Town |  |  | This land enters tapped.; {T}: Add {B}. | ADV:Reactor Raid
+Ishgard, the Holy See |  | Land — Town |  |  | This land enters tapped.; {T}: Add {W}. | ADV:Faith & Grief
 Laughing Mad | {2}{R} | Instant |  | Flashback | As an additional cost to cast this spell, discard a card.; Draw two cards.; Flashback {3}{R} (You may cast this card from your graveyard for its flashback cost and any additional costs. Then exile it.) | 
 Qutrub Forayer | {2}{B} | Creature — Zombie Horror | 3/2 |  | When this creature enters, choose one —; • Destroy target creature that was dealt damage this turn.; • Exile up to two target cards from a single graveyard. | 
 Relentless X-ATM092 | {6} | Artifact Creature — Robot Spider | 6/5 |  | This creature can't be blocked except by three or more creatures.; {8}: Return this card from your graveyard to the battlefield tapped with a finality counter on it. (If a creature with a finality counter on it would die, exile it instead.) | 
@@ -129,7 +129,7 @@ Ultimecia, Temporal Threat | {4}{U}{U} | Legendary Creature — Human Warlock | 
 Buster Sword | {3} | Artifact — Equipment |  | Equip | Equipped creature gets +3/+2.; Whenever equipped creature deals combat damage to a player, draw a card, then you may cast a spell from your hand with mana value less than or equal to that damage without paying its mana cost.; Equip {2} | 
 Scorpion Sentinel | {1}{U} | Artifact Creature — Robot Scorpion | 1/4 |  | As long as you control seven or more lands, this creature gets +3/+0. | 
 The Earth Crystal | {2}{G}{G} | Legendary Artifact |  |  | Green spells you cast cost {1} less to cast.; If one or more +1/+1 counters would be put on a creature you control, twice that many +1/+1 counters are put on that creature instead.; {4}{G}{G}, {T}: Distribute two +1/+1 counters among one or two target creatures you control. | 
-Zanarkand, Ancient Metropolis // Lasting Fayth | {4}{G}{G} | Land — Town // Sorcery — Adventure |  |  |  | 
+Zanarkand, Ancient Metropolis |  | Land — Town |  |  | This land enters tapped.; {T}: Add {G}. | ADV:Lasting Fayth
 Delivery Moogle | {3}{W} | Creature — Moogle | 3/2 | Flying | Flying; When this creature enters, search your library and/or graveyard for an artifact card with mana value 2 or less, reveal it, and put it into your hand. If you search your library this way, shuffle. | 
 White Auracite | {2}{W}{W} | Artifact |  |  | When this artifact enters, exile target nonland permanent an opponent controls until this artifact leaves the battlefield.; {T}: Add {W}. | 
 Gogo, Master of Mimicry | {2}{U} | Legendary Creature — Wizard | 2/4 |  | {X}{X}, {T}: Copy target activated or triggered ability you control X times. You may choose new targets for the copies. This ability can't be copied and X can't be 0. (Mana abilities can't be targeted.) | 
@@ -260,7 +260,7 @@ Prishe's Wanderings | {2}{G} | Instant |  |  | Search your library for a basic l
 Weapons Vendor | {3}{W} | Creature — Human Artificer | 2/2 |  | When this creature enters, draw a card.; At the beginning of combat on your turn, if you control an Equipment, you may pay {1}. When you do, attach target Equipment you control to target creature you control. | 
 Rabanastre, Royal City |  | Land — Town |  |  | This land enters tapped.; {T}: Add {R} or {W}. | 
 Lion Heart | {4} | Artifact — Equipment |  | Equip | When this Equipment enters, it deals 2 damage to any target.; Equipped creature gets +2/+1.; Equip {2} | 
-Jidoor, Aristocratic Capital // Overture | {4}{U}{U} | Land — Town // Sorcery — Adventure |  | Mill |  | 
+Jidoor, Aristocratic Capital |  | Land — Town |  |  | This land enters tapped.; {T}: Add {U}. | ADV:Overture
 Sidequest: Catch a Fish | {2}{W} | Enchantment |  | Transform,Food | At the beginning of your upkeep, look at the top card of your library. If it's an artifact or creature card, you may reveal it and put it into your hand. If you put a card into your hand this way, create a Food token and transform this enchantment. | Cooking Campsite
 Cooking Campsite |  | Land |  | Transform,Food | {T}: Add {W}.; {3}, {T}, Sacrifice an artifact: Put a +1/+1 counter on each creature you control. Activate only as a sorcery. | 
 Locke Cole | {1}{U}{B} | Legendary Creature — Human Rogue | 2/3 | Lifelink,Deathtouch | Deathtouch, lifelink; Whenever Locke Cole deals combat damage to a player, draw a card, then discard a card. | 
@@ -333,3 +333,8 @@ Gigantoad | {3}{G} | Creature — Frog | 4/4 |  | As long as you control seven o
 Gladiolus Amicitia | {4}{R}{G} | Legendary Creature — Human Warrior | 6/6 | Landfall | When Gladiolus Amicitia enters, search your library for a land card, put it onto the battlefield tapped, then shuffle.; Landfall — Whenever a land you control enters, another target creature you control gets +2/+2 and gains trample until end of turn. | 
 A Realm Reborn | {4}{G}{G} | Enchantment |  |  | Other permanents you control have "{T}: Add one mana of any color." | 
 Summon: Bahamut | {9} | Enchantment Creature — Saga Dragon | 9/9 | Flying | (As this Saga enters and after your draw step, add a lore counter. Sacrifice after IV.); I, II — Destroy up to one target nonland permanent.; III — Draw two cards.; IV — Mega Flare — This creature deals damage equal to the total mana value of other permanents you control to each opponent.; Flying | 
+Mage Siege | {2}{R} | Instant — Adventure |  |  | Create a 0/1 black Wizard creature token with "Whenever you cast a noncreature spell, this token deals 1 damage to each opponent." | 
+Reactor Raid | {2}{B} | Sorcery — Adventure |  |  | You may sacrifice an artifact or creature. If you do, draw two cards. | 
+Faith & Grief | {3}{W}{W} | Sorcery — Adventure |  |  | Return up to two target artifact and/or enchantment cards from your graveyard to your hand. | 
+Lasting Fayth | {4}{G}{G} | Sorcery — Adventure |  |  | Create a 1/1 colorless Hero creature token. Put a +1/+1 counter on it for each land you control. | 
+Overture | {4}{U}{U} | Sorcery — Adventure |  |  | Target opponent mills half their library, rounded down. | 

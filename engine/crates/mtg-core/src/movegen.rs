@@ -16,6 +16,9 @@ use crate::constraint::ConstraintSet;
 use crate::effect::{Target, TargetKind, TargetRequirement};
 use crate::ids::*;
 use crate::mana::{ManaOption, ManaSolver, Payment};
+
+/// `mode` sentinel for casting a card's Adventure spell face (CR 715).
+pub const ADVENTURE_MODE: u8 = 99;
 use crate::rules;
 use crate::state::{Game, ObjFlags};
 
@@ -754,6 +757,48 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         let o = group[0];
         let card = g.card(o);
         if card.types.has(TypeSet::LAND) {
+            // An Adventure's spell face casts from the hand while the card
+            // waits to be played as a land (CR 715.3a).
+            if let Some(face_id) = card.adventure_face {
+                let face = g.db.get(face_id);
+                let face_speed = face.types.has(TypeSet::INSTANT);
+                if (face_speed || sorcery_speed) && c.allows_cast(g, o) {
+                    let cost = rules::effective_cast_cost(g, p, o, face.mana_cost);
+                    let opts: std::borrow::Cow<[ManaOption]> = if restricted.is_empty() {
+                        std::borrow::Cow::Borrowed(&options)
+                    } else {
+                        std::borrow::Cow::Owned(restricted_mana_extras(
+                            g,
+                            &options,
+                            &restricted,
+                            crate::effect::SpendPurpose::Cast(o),
+                        ))
+                    };
+                    if ManaSolver::can_pay(&opts, &cost, &pool) {
+                        let fb = g.behaviors.get(face.behavior);
+                        let reqs = fb.map_or(Vec::new(), |b| b.targets(g, o));
+                        let combos = target_combinations(
+                            g,
+                            &reqs,
+                            p,
+                            c.max_target_combos,
+                            fb.map(|b| (b, o)),
+                        );
+                        for payment in ManaSolver::payments(&opts, &cost, c.max_payments) {
+                            for targets in &combos {
+                                out.push(Action::CastSpell {
+                                    card: o,
+                                    payment: payment.clone(),
+                                    targets: targets.clone(),
+                                    mode: ADVENTURE_MODE,
+                                    x: 0,
+                                    cost_object: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
         let instant_speed =
@@ -2106,6 +2151,16 @@ pub fn perform_cast(
     let mut pool = g.players[p.idx()].pool;
     pay_taps(g, payment, &mut pool);
     let registry = g.behaviors.clone();
+    // An Adventure cast swaps the object to its spell face for the whole
+    // trip up the stack; resolution and countering revert it (CR 715.3).
+    let mut mode = mode;
+    if mode == ADVENTURE_MODE {
+        if let Some(face) = g.card(card).adventure_face {
+            g.set_card(card, face);
+            g.add_flag(card, ObjFlags::FLASHBACK); // exiles on the way out
+        }
+        mode = 0;
+    }
     let from_graveyard = g.zone_of(card) == ZoneKind::Graveyard;
     let fb = registry
         .get(g.card(card).behavior)
