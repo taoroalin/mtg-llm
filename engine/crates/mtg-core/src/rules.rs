@@ -537,6 +537,33 @@ pub fn gain_life(g: &mut Game, p: PlayerId, amount: i32) {
     }
 }
 
+/// "Its activated abilities can't be activated" — any battlefield watcher
+/// may lock a permanent's activations, mana abilities included
+/// (Stuck in Summoner's Sanctum).
+pub fn abilities_locked(g: &Game, o: ObjId) -> bool {
+    if !g.profile.has_custom_behavior {
+        return false;
+    }
+    g.battlefield().iter().any(|&w| {
+        g.behaviors
+            .get(g.card(w).behavior)
+            .is_some_and(|b| b.locks_abilities(g, w, o))
+    })
+}
+
+/// A battlefield object was dealt damage: tell the watchers (Sleep Magic's
+/// "when enchanted creature is dealt damage"). Both damage doors — combat
+/// and effects — call this after applying the damage.
+pub fn on_damage_dealt(g: &mut Game, victim: ObjId) {
+    if !g.profile.has_custom_behavior {
+        return;
+    }
+    let watchers: Vec<ObjId> = g.battlefield().to_vec();
+    for w in watchers {
+        queue_trigger(g, w, TriggerKind::TookDamage, Some(victim.0));
+    }
+}
+
 /// Fire everything that watches "you cast a noncreature spell" (CR 603.2).
 ///
 /// Called from the cast action itself. Prowess is implemented here generically —
@@ -1370,11 +1397,23 @@ pub fn state_based_actions(g: &mut Game) -> bool {
             .copied()
             .filter(|&o| {
                 let a = g.objects.attached_to[o.idx()];
-                // Gone, or no longer a creature (a Vehicle whose animation
-                // ended, CR 704.5q) — either way the attachment is illegal.
-                a.is_some()
-                    && !g.has_flag(o, ObjFlags::BLOCKING)
-                    && (!g.on_battlefield(a) || !g.is_creature(a))
+                if !a.is_some() || g.has_flag(o, ObjFlags::BLOCKING) {
+                    return false;
+                }
+                if !g.on_battlefield(a) {
+                    return true;
+                }
+                // Still there: is the attachment legal? Auras ask their
+                // behavior ("enchant artifact or creature" differs from
+                // "enchant creature"); Equipment needs a creature
+                // (a Vehicle whose animation ended orphans it, CR 704.5q).
+                if g.card(o).types.has(TypeSet::ENCHANTMENT) {
+                    !g.behaviors
+                        .get(g.card(o).behavior)
+                        .is_some_and(|b| b.enchant_legal(g, o, a))
+                } else {
+                    !g.is_creature(a)
+                }
             })
             .collect()
         };
@@ -1620,6 +1659,9 @@ pub fn combat_damage(g: &mut Game, first_strike_step: bool) {
                 if h.deathtouch {
                     g.add_flag(t, ObjFlags::DEALT_DEATHTOUCH);
                 }
+                if h.amount > 0 {
+                    on_damage_dealt(g, t);
+                }
             }
         }
         if let Some(p) = h.player {
@@ -1704,6 +1746,33 @@ pub fn resolve_top(g: &mut Game) {
     let registry = g.behaviors.clone();
     if is_permanent {
         let owner = g.objects.owner[top.idx()];
+        // An Aura resolves attached to its target (CR 303.4). If the target
+        // is gone or illegal by now, the Aura doesn't resolve: straight to
+        // its owner's graveyard (CR 608.3b... the fizzle rule for Auras).
+        let enchant_target = if registry.get(behavior).is_some_and(|b| b.enchants()) {
+            let t = ctx.targets.first().and_then(|t| t.object());
+            match t {
+                Some(a)
+                    if g.on_battlefield(a)
+                        && registry
+                            .get(behavior)
+                            .is_some_and(|b| b.enchant_legal(g, top, a)) =>
+                {
+                    Some(a)
+                }
+                _ => {
+                    g.set_ability_kind(top, 0);
+                    g.set_x_value(top, 0);
+                    g.move_to_zone(top, ZoneKey::new(ZoneKind::Graveyard, owner));
+                    g.set_passes(0);
+                    g.set_priority(g.active);
+                    state_based_actions(g);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         // Mode and X stamps do not survive the stack. Cleared before entry so
         // saga bookkeeping (which reuses x_value for lore) starts clean.
         g.set_ability_kind(top, 0);
@@ -1741,6 +1810,9 @@ pub fn resolve_top(g: &mut Game) {
         }
         let ts = g.next_timestamp();
         g.set_obj_timestamp(top, ts);
+        if let Some(a) = enchant_target {
+            g.set_attached_to(top, a);
+        }
         on_permanent_entered(g, top);
     } else {
         let r = match registry.get(behavior) {
@@ -1801,10 +1873,21 @@ fn begin_step(g: &mut Game) {
             g.set_creatures_died_this_turn(0);
             let ap = g.active;
             let objs: Vec<ObjId> = g.permanents_of(ap).collect();
+            let registry = g.behaviors.clone();
             for o in objs {
-                // Through the stun-aware path: a stunned permanent spends a
-                // counter instead of untapping (CR 703.4m).
-                untap(g, o);
+                // "Doesn't untap during its controller's untap step" — any
+                // battlefield watcher may veto (Sleep Magic).
+                let vetoed = g.profile.has_custom_behavior
+                    && g.battlefield().iter().any(|&w| {
+                        registry
+                            .get(g.card(w).behavior)
+                            .is_some_and(|b| b.prevents_untap(g, w, o))
+                    });
+                if !vetoed {
+                    // Through the stun-aware path: a stunned permanent spends
+                    // a counter instead of untapping (CR 703.4m).
+                    untap(g, o);
+                }
                 g.clear_flag(o, ObjFlags::SUMMONING_SICK);
                 g.clear_flag(o, ObjFlags::ATTACKED_THIS_TURN);
             }

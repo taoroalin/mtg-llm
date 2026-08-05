@@ -96,6 +96,10 @@ bitflags_lite! {
         /// "This Equipment's equip abilities cost {2} less to activate" —
         /// Firion's copy-token rider; honored inside Equipment::abilities.
         const EQUIP_DISCOUNT = 1 << 20;
+        /// "Becomes a creature in addition to its other types" with no
+        /// duration (Ride the Shoopuf) — the permanent sibling of ANIMATED.
+        /// Survives cleanup; stripped on leaving the battlefield.
+        const ANIMATED_PERM = 1 << 21;
     }
 }
 
@@ -1290,7 +1294,8 @@ impl Game {
     #[inline]
     pub fn is_creature(&self, o: ObjId) -> bool {
         self.card(o).types.has(TypeSet::CREATURE)
-            || (self.has_flag(o, ObjFlags::ANIMATED) && self.on_battlefield(o))
+            || ((self.has_flag(o, ObjFlags::ANIMATED) || self.has_flag(o, ObjFlags::ANIMATED_PERM))
+                && self.on_battlefield(o))
     }
 
     /// Derived power/toughness.

@@ -157,6 +157,9 @@ pub fn mana_options(g: &Game, p: PlayerId) -> Vec<ManaOption> {
         if !c.is_mana_source() {
             continue;
         }
+        if rules::abilities_locked(g, o) {
+            continue; // mana abilities are activated abilities too
+        }
         // A land that entered this turn can still tap for mana; summoning
         // sickness only restricts abilities with the tap symbol on creatures
         // (CR 302.6).
@@ -865,7 +868,7 @@ fn gen_crew(g: &Game, c: &ConstraintSet, p: PlayerId, out: &mut Vec<Action>) {
         let v = group[0];
         let Some(b) = g.behaviors.get(g.card(v).behavior) else { continue };
         let n = b.crew_cost() as i16;
-        if n == 0 || g.has_flag(v, ObjFlags::ANIMATED) {
+        if n == 0 || g.has_flag(v, ObjFlags::ANIMATED) || rules::abilities_locked(g, v) {
             continue;
         }
         // Untapped creatures — including other animated Vehicles.
@@ -1009,6 +1012,9 @@ fn gen_activated(
         let o = group[0];
         let behavior = g.behaviors.get(g.card(o).behavior);
         let Some(b) = behavior else { continue };
+        if rules::abilities_locked(g, o) {
+            continue; // "its activated abilities can't be activated"
+        }
         for (index, spec) in b.abilities(g, o).into_iter().enumerate() {
             if spec.sorcery_only && !sorcery_speed {
                 continue;

@@ -71,10 +71,15 @@ pub enum TriggerKind {
     /// change, including an until-end-of-turn effect expiring at cleanup
     /// (reverting is the *owner* gaining control from the thief).
     LosesControl = 16,
+    /// A battlefield object was dealt damage (combat or otherwise).
+    /// `ResolveCtx::x` carries the damaged object's id; the watcher decides
+    /// whether it cares (Sleep Magic's "when enchanted creature is dealt
+    /// damage").
+    TookDamage = 17,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 16] = [
+    pub const ALL: [TriggerKind; 17] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -91,6 +96,7 @@ impl TriggerKind {
         TriggerKind::YouAttack,
         TriggerKind::YourArtifactEnters,
         TriggerKind::LosesControl,
+        TriggerKind::TookDamage,
     ];
 
     #[inline(always)]
@@ -112,6 +118,7 @@ impl TriggerKind {
             14 => Some(TriggerKind::YouAttack),
             15 => Some(TriggerKind::YourArtifactEnters),
             16 => Some(TriggerKind::LosesControl),
+            17 => Some(TriggerKind::TookDamage),
             _ => None,
         }
     }
@@ -134,6 +141,7 @@ impl TriggerKind {
             TriggerKind::YouAttack => "you attacked",
             TriggerKind::YourArtifactEnters => "an artifact entered",
             TriggerKind::LosesControl => "an opponent gained control from you",
+            TriggerKind::TookDamage => "took damage",
         }
     }
 }
@@ -377,6 +385,9 @@ pub fn apply_effect(g: &mut Game, ctx: &ResolveCtx, effect: &Effect) {
             for o in resolve_scope(g, ctx, *to) {
                 if g.on_battlefield(o) {
                     g.add_damage(o, (*amount).max(0) as u16);
+                    if *amount > 0 {
+                        crate::rules::on_damage_dealt(g, o);
+                    }
                     if g.keywords(ctx.source).has(crate::card::Keywords::DEATHTOUCH) {
                         g.add_flag(o, ObjFlags::DEALT_DEATHTOUCH);
                     }
@@ -847,6 +858,32 @@ pub trait CardBehavior: Send + Sync {
 
     /// "Prevent all combat damage that would be dealt to this creature."
     fn combat_damage_immune(&self) -> bool {
+        false
+    }
+
+    /// This card is an Aura (CR 303.4): its spell targets what it will
+    /// enchant, it enters the battlefield attached, and it dies when its
+    /// subject becomes illegal instead of unattaching.
+    fn enchants(&self) -> bool {
+        false
+    }
+
+    /// What this Aura may legally be attached to ("enchant creature" is the
+    /// default; Stuck in Summoner's Sanctum widens it). Consulted by the
+    /// orphaned-attachment state-based action.
+    fn enchant_legal(&self, g: &Game, _self_obj: ObjId, target: ObjId) -> bool {
+        g.is_creature(target)
+    }
+
+    /// "Enchanted permanent doesn't untap during its controller's untap
+    /// step" — consulted for every battlefield permanent at untap.
+    fn prevents_untap(&self, _g: &Game, _self_obj: ObjId, _o: ObjId) -> bool {
+        false
+    }
+
+    /// "Its activated abilities can't be activated" — consulted before
+    /// offering activations (including mana abilities) of `o`.
+    fn locks_abilities(&self, _g: &Game, _self_obj: ObjId, _o: ObjId) -> bool {
         false
     }
 

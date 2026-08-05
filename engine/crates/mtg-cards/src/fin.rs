@@ -1894,6 +1894,28 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Firion, Wild Rose Warrior",
         make: || Box::new(FirionWildRoseWarrior),
     },
+    // "Enchant creature / When this Aura enters, tap enchanted creature. /
+    // Enchanted creature doesn't untap during its controller's untap step. /
+    // When enchanted creature is dealt damage, sacrifice this Aura."
+    NamedBehavior {
+        name: "Sleep Magic",
+        make: || Box::new(SleepMagic),
+    },
+    // "Flash / Enchant artifact or creature / When this Aura enters, tap
+    // enchanted permanent. / Enchanted permanent doesn't untap during its
+    // controller's untap step and its activated abilities can't be
+    // activated."
+    NamedBehavior {
+        name: "Stuck in Summoner's Sanctum",
+        make: || Box::new(StuckInSummonersSanctum),
+    },
+    // "Landfall — Whenever a land you control enters, put a +1/+1 counter on
+    // target creature you control. / {5}{G}{G}: This enchantment becomes a
+    // 7/7 Beast creature in addition to its other types."
+    NamedBehavior {
+        name: "Ride the Shoopuf",
+        make: || Box::new(RideTheShoopuf),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -10053,6 +10075,138 @@ impl CardBehavior for FirionWildRoseWarrior {
     }
 }
 
+// ------------------------------------------------------------------- auras
+
+/// Sleep Magic: enchant creature; it comes in tapped, stays tapped, and the
+/// spell breaks when the sleeper is disturbed.
+struct SleepMagic;
+
+impl CardBehavior for SleepMagic {
+    fn enchants(&self) -> bool {
+        true
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::TookDamage)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        match kind {
+            TriggerKind::TookDamage => {
+                let a = g.objects.attached_to[source.idx()];
+                a.is_some() && x == Some(a.0)
+            }
+            _ => true,
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                let a = g.objects.attached_to[source.idx()];
+                if a.is_some() && g.on_battlefield(a) {
+                    g.add_flag(a, mtg_core::state::ObjFlags::TAPPED);
+                }
+            }
+            TriggerKind::TookDamage => {
+                if g.on_battlefield(source) {
+                    mtg_core::rules::move_to_graveyard(g, source);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn prevents_untap(&self, g: &Game, self_obj: ObjId, o: ObjId) -> bool {
+        g.objects.attached_to[self_obj.idx()] == o
+    }
+}
+
+/// Stuck in Summoner's Sanctum: flash; enchant artifact or creature; the
+/// subject neither untaps nor activates.
+struct StuckInSummonersSanctum;
+
+impl CardBehavior for StuckInSummonersSanctum {
+    fn enchants(&self) -> bool {
+        true
+    }
+    fn enchant_legal(&self, g: &Game, _self_obj: ObjId, target: ObjId) -> bool {
+        g.is_creature(target) || g.card(target).types.has(TypeSet::ARTIFACT)
+    }
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::ArtifactOrCreature)]
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, _ctx: &ResolveCtx) {
+        if kind == TriggerKind::EntersBattlefield {
+            let a = g.objects.attached_to[source.idx()];
+            if a.is_some() && g.on_battlefield(a) {
+                g.add_flag(a, mtg_core::state::ObjFlags::TAPPED);
+            }
+        }
+    }
+    fn prevents_untap(&self, g: &Game, self_obj: ObjId, o: ObjId) -> bool {
+        g.objects.attached_to[self_obj.idx()] == o
+    }
+    fn locks_abilities(&self, g: &Game, self_obj: ObjId, o: ObjId) -> bool {
+        g.objects.attached_to[self_obj.idx()] == o
+    }
+}
+
+/// Ride the Shoopuf: landfall feeds a counter to one of your creatures, and
+/// seven mana turns the howdah itself into a 7/7 Beast — permanently.
+struct RideTheShoopuf;
+
+impl CardBehavior for RideTheShoopuf {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourLandEnters
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::YourLandEnters {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind == TriggerKind::YourLandEnters {
+            if let Some(o) = ctx.target(0).object() {
+                if g.on_battlefield(o) {
+                    mtg_core::rules::put_plus_counters(g, o, 1);
+                }
+            }
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{5}{G}{G}")]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, source: ObjId, _ctx: &ResolveCtx) {
+        if !g.on_battlefield(source) {
+            return;
+        }
+        // "Becomes a 7/7 Beast creature in addition to its other types" —
+        // no duration: base P/T set (layer 7b) plus a permanent animation
+        // flag and an in-addition type.
+        g.set_base_power(source, 7);
+        g.set_base_toughness(source, 7);
+        g.set_subtype_override(source, g.db.find_subtype("Beast"));
+        g.add_flag(source, mtg_core::state::ObjFlags::ANIMATED_PERM);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -15722,6 +15876,131 @@ mod tests {
         settle(&mut g);
         assert!(!g.on_battlefield(token), "sacrificed at the next upkeep");
         assert!(g.on_battlefield(real), "the original stays");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sleep_magic_tucks_a_creature_in() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        let id = set.db.find_by_name("Sleep Magic").unwrap();
+        let aura =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == aura && targets.as_slice() == [Target::Object(toad)]))
+            .expect("the Aura targets on cast")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(aura), "resolved onto the battlefield");
+        assert_eq!(g.objects.attached_to[aura.idx()], toad, "attached to its subject");
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "tucked in");
+
+        // The toad's controller's untap step comes and goes; it stays tapped.
+        pass_turn(&mut g);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "doesn't untap");
+
+        // Disturb the sleeper: the Aura breaks.
+        mtg_core::state::Game::add_damage(&mut g, toad, 1);
+        mtg_core::rules::on_damage_dealt(&mut g, toad);
+        resolve_stack(&mut g);
+        assert!(!g.on_battlefield(aura), "sacrificed when the sleeper took damage");
+        assert_eq!(g.zone_of(aura), ZoneKind::Graveyard);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sanctum_locks_an_artifact_down() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let treasure = put(&mut g, &set, "Treasure", PlayerId::P1);
+        for _ in 0..3 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let id = set.db.find_by_name("Stuck in Summoner's Sanctum").unwrap();
+        let aura =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == aura && targets.as_slice() == [Target::Object(treasure)]))
+            .expect("enchant artifact or creature covers a Treasure")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.attached_to[aura.idx()], treasure);
+        assert!(g.has_flag(treasure, mtg_core::state::ObjFlags::TAPPED), "tapped on arrival");
+        assert!(
+            mtg_core::rules::abilities_locked(&g, treasure),
+            "its activated abilities can't be activated"
+        );
+        // The orphan SBA respects the wider enchant clause: an artifact
+        // subject is legal, so the Aura stays.
+        mtg_core::rules::state_based_actions(&mut g);
+        assert!(g.on_battlefield(aura), "artifact subjects are legal for this Aura");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn shoopuf_becomes_a_beast_for_good() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        let shoopuf = put(&mut g, &set, "Ride the Shoopuf", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        enter(&mut g, &set, "Forest", PlayerId::P0);
+        resolve_stack(&mut g); // landfall: the only legal target auto-fills
+        assert_eq!(g.objects.plus_counters[toad.idx()], 1, "landfall fed the toad");
+
+        for _ in 0..7 {
+            put(&mut g, &set, "Forest", PlayerId::P0);
+        }
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        g.set_passes(0);
+        let c = ConstraintSet::new();
+        let ride = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, .. } if *source == shoopuf))
+            .unwrap_or_else(|| panic!("seven mana to ride; step={:?} active={:?} prio={:?} shoopuf_zone={:?} acts={:?}",
+                g.step, g.active, g.priority, g.zone_of(shoopuf), legal_actions(&g, &c).len()))
+            .clone();
+        apply_action(&mut g, &ride);
+        resolve_stack(&mut g);
+        assert!(g.is_creature(shoopuf), "the enchantment is a creature now");
+        assert_eq!(mtg_core::rules::derived_pt(&g, shoopuf), (7, 7));
+        assert!(has_subtype(&g, shoopuf, "Beast"), "and a Beast");
+
+        // No duration: it survives the turn ending.
+        pass_turn(&mut g);
+        assert!(g.is_creature(shoopuf), "still a Beast next turn");
         g.assert_hash_consistent();
     }
 }
