@@ -144,6 +144,16 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
     // own ability object; the instance number rides the high nibble of
     // `ability_kind` (kinds stay below 16, and 5 * 16 + 13 < ACTIVATED_BASE).
     let controller = g.objects.controller[source.idx()];
+    // "That ability triggers an additional time": battlefield watchers can
+    // add whole extra copies of each instance.
+    let mut extra = 0u8;
+    if g.profile.has_custom_behavior {
+        for w in g.battlefield() {
+            if let Some(wb) = registry.get(g.card(*w).behavior) {
+                extra = extra.saturating_add(wb.extra_trigger_copies(g, *w, source, kind));
+            }
+        }
+    }
     let mut out = Vec::new();
     for instance in 0..b.trigger_instances(kind) {
         debug_assert!(instance < 6, "trigger instance encoding overflows into ACTIVATED_BASE");
@@ -153,33 +163,36 @@ pub fn queue_trigger(g: &mut Game, source: ObjId, kind: TriggerKind, x: Option<u
         if !b.trigger_fires(g, kind, instance, x) {
             continue;
         }
-        let ability = g.create_object(
-            card,
-            controller,
-            ZoneKey::new(ZoneKind::PendingTrigger, controller),
-            true,
-        );
-        g.add_flag(ability, ObjFlags::IS_ABILITY);
-        g.set_ability_kind(ability, kind as u8 | (instance << 4));
-        g.set_ability_source(ability, source);
-        if let Some(v) = x {
-            g.set_x_value(ability, v);
-        }
-
-        // Targets are chosen as the ability goes on the stack (CR 603.3d).
-        // Only the single-target, single-option case is auto-chosen here;
-        // anything with a real choice surfaces through move generation
-        // instead. An *optional* target is never auto-filled: declining it is
-        // always a second option.
-        let reqs = b.trigger_targets_n(g, kind, instance, source);
-        if reqs.len() == 1 && !reqs[0].optional {
-            let opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
-            if opts.len() == 1 {
-                g.set_stack_targets(ability, &opts);
-                g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
+        for _copy in 0..=extra {
+            let ability = g.create_object(
+                card,
+                controller,
+                ZoneKey::new(ZoneKind::PendingTrigger, controller),
+                true,
+            );
+            g.add_flag(ability, ObjFlags::IS_ABILITY);
+            g.set_ability_kind(ability, kind as u8 | (instance << 4));
+            g.set_ability_source(ability, source);
+            if let Some(v) = x {
+                g.set_x_value(ability, v);
             }
+
+            // Targets are chosen as the ability goes on the stack (CR 603.3d).
+            // Only the single-target, single-option case is auto-chosen here;
+            // anything with a real choice surfaces through move generation
+            // instead. An *optional* target is never auto-filled: declining it
+            // is always a second option.
+            let reqs = b.trigger_targets_n(g, kind, instance, source);
+            if reqs.len() == 1 && !reqs[0].optional {
+                let mut opts = crate::movegen::legal_targets_for(g, &reqs[0], controller);
+                opts.retain(|t| b.trigger_target_legal(g, kind, source, 0, *t));
+                if opts.len() == 1 {
+                    g.set_stack_targets(ability, &opts);
+                    g.add_flag(ability, ObjFlags::TARGETS_CHOSEN);
+                }
+            }
+            out.push(ability);
         }
-        out.push(ability);
     }
     out
 }
@@ -220,7 +233,8 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
     let controller = g.objects.controller[o.idx()];
     let is_land = g.card(o).types.has(TypeSet::LAND);
     let is_creature = g.card(o).types.has(TypeSet::CREATURE);
-    if !is_land && !is_creature {
+    let is_artifact = g.card(o).types.has(TypeSet::ARTIFACT);
+    if !is_land && !is_creature && !is_artifact {
         return;
     }
     let watchers: Vec<ObjId> = g.permanents_of(controller).filter(|&w| w != o).collect();
@@ -230,6 +244,9 @@ pub fn on_permanent_entered(g: &mut Game, o: ObjId) {
         }
         if is_creature {
             queue_trigger(g, w, TriggerKind::OtherCreatureEnters, Some(o.0));
+        }
+        if is_artifact {
+            queue_trigger(g, w, TriggerKind::YourArtifactEnters, Some(o.0));
         }
     }
 }

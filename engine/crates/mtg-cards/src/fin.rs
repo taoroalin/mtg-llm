@@ -1095,6 +1095,45 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Fire Magic",
         make: || Box::new(FireMagic),
     },
+    // "Equipped creature has base power and toughness X/X, where X is your
+    // life total. / Equip {5}"
+    NamedBehavior {
+        name: "Aettir and Priwen",
+        make: || Box::new(AettirAndPriwen),
+    },
+    // "When Cloud enters, search your library for an Equipment card ... /
+    // As long as Cloud is equipped, if a triggered ability of Cloud or an
+    // Equipment attached to it triggers, that ability triggers an
+    // additional time."
+    NamedBehavior {
+        name: "Cloud, Midgar Mercenary",
+        make: || Box::new(CloudMidgar),
+    },
+    // "Whenever you attack, target attacking equipped creature gains menace
+    // until end of turn."
+    NamedBehavior {
+        name: "Item Shopkeep",
+        make: || Box::new(ItemShopkeep),
+    },
+    // "Light of Judgment deals 6 damage to target creature. Destroy up to
+    // one Equipment attached to that creature."
+    NamedBehavior {
+        name: "Light of Judgment",
+        make: || Box::new(LightOfJudgment),
+    },
+    // "Double strike / Whenever Giott or another Dwarf you control enters
+    // and whenever an Equipment you control enters, you may discard a card.
+    // If you do, draw a card."
+    NamedBehavior {
+        name: "Giott, King of the Dwarves",
+        make: || Box::new(Giott),
+    },
+    // "Vigilance / At the beginning of combat on your turn, you may attach
+    // any number of Equipment you control to target creature you control."
+    NamedBehavior {
+        name: "Beatrix, Loyal General",
+        make: || Box::new(Beatrix),
+    },
     // "Create a 2/2 green Bird ... / Flashback {6}{G}"
     NamedBehavior {
         name: "Gysahl Greens",
@@ -3467,6 +3506,336 @@ impl CardBehavior for ThunderMagic {
     }
 }
 
+// ---------------------------------------------------- equipment family, two
+
+/// Aettir and Priwen: equipped creature has base P/T X/X, X = your life.
+/// Base-setting commutes with counters here (final = X + counters), so the
+/// static bonus is the difference against the printed base.
+struct AettirAndPriwen;
+
+impl CardBehavior for AettirAndPriwen {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        vec![AbilitySpec::new("{5}")
+            .sorcery()
+            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+    }
+    fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
+        if index != 0 || !g.on_battlefield(source) {
+            return;
+        }
+        if let Some(t) = ctx.target(0).object() {
+            if g.on_battlefield(t) {
+                g.set_attached_to(source, t);
+            }
+        }
+    }
+    fn static_pt_bonus(&self, g: &Game, self_obj: ObjId, other: ObjId) -> (i16, i16) {
+        if g.objects.attached_to[self_obj.idx()] != other || !g.on_battlefield(other) {
+            return (0, 0);
+        }
+        let x = g.players[g.controller(self_obj).idx()].life.clamp(0, i16::MAX as i32) as i16;
+        (
+            x - g.objects.base_power[other.idx()],
+            x - g.objects.base_toughness[other.idx()],
+        )
+    }
+}
+
+/// Cloud, Midgar Mercenary: an Equipment tutor on entry, and — while
+/// equipped — his own and his gear's triggers fire an additional time.
+struct CloudMidgar;
+
+impl CloudMidgar {
+    fn equipped(g: &Game, cloud: ObjId) -> bool {
+        g.battlefield().iter().any(|&e| {
+            g.objects.attached_to[e.idx()] == cloud && has_subtype(g, e, "Equipment")
+        })
+    }
+}
+
+impl CardBehavior for CloudMidgar {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::EntersBattlefield {
+            return Resolution::Done;
+        }
+        let any = g
+            .library(ctx.controller)
+            .iter()
+            .any(|&o| has_subtype(g, o, "Equipment"));
+        if !any {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| has_subtype(g, o, "Equipment"))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let owner = g.objects.owner[o.idx()];
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, owner));
+        }
+        mtg_core::rules::shuffle_library(g, ctx.controller);
+        Resolution::Done
+    }
+    fn extra_trigger_copies(
+        &self,
+        g: &Game,
+        self_obj: ObjId,
+        source: ObjId,
+        _kind: TriggerKind,
+    ) -> u8 {
+        // "If a triggered ability of Cloud or an Equipment attached to it
+        // triggers, that ability triggers an additional time" — only while
+        // he is equipped.
+        if !g.on_battlefield(self_obj) || !Self::equipped(g, self_obj) {
+            return 0;
+        }
+        let of_cloud = source == self_obj;
+        let of_his_gear = g.objects.attached_to[source.idx()] == self_obj
+            && has_subtype(g, source, "Equipment");
+        (of_cloud || of_his_gear) as u8
+    }
+}
+
+/// Item Shopkeep: whenever you attack, a target attacking equipped creature
+/// gains menace.
+struct ItemShopkeep;
+
+impl CardBehavior for ItemShopkeep {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YouAttack
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::YouAttack {
+            vec![TargetRequirement::new(TargetKind::Creature)]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::YouAttack {
+            return true;
+        }
+        match t.object() {
+            Some(o) => {
+                g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING)
+                    && g.battlefield().iter().any(|&e| {
+                        g.objects.attached_to[e.idx()] == o && has_subtype(g, e, "Equipment")
+                    })
+            }
+            None => true,
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::YouAttack {
+            return;
+        }
+        if let Some(o) = ctx.target(0).object() {
+            if g.on_battlefield(o) {
+                g.grant_keywords_until_eot(o, Keywords::MENACE);
+            }
+        }
+    }
+}
+
+/// Light of Judgment: 6 damage, then optionally smash up to one piece of the
+/// victim's gear — a resolution pick, made after the burn.
+struct LightOfJudgment;
+
+impl CardBehavior for LightOfJudgment {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        vec![TargetRequirement::new(TargetKind::Creature)]
+    }
+    fn resolve_staged(&self, g: &mut Game, ctx: &ResolveCtx) -> Resolution {
+        let Some(o) = ctx.target(0).object() else { return Resolution::Done };
+        if !g.on_battlefield(o) {
+            return Resolution::Done;
+        }
+        apply_effect(g, ctx, &Effect::DealDamage { amount: 6, to: Scope::Target(0) });
+        let any_gear = g
+            .battlefield()
+            .iter()
+            .any(|&e| g.objects.attached_to[e.idx()] == o && has_subtype(g, e, "Equipment"));
+        if !any_gear {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let Some(victim) = g.stack_targets(source).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        let mut picks: Vec<Pick> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&e| g.objects.attached_to[e.idx()] == victim && has_subtype(g, e, "Equipment"))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline); // "up to one"
+        picks
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(e) = pick {
+            if g.on_battlefield(e) {
+                mtg_core::rules::destroy_permanent(g, e);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Giott, King of the Dwarves: any Dwarf or Equipment arriving offers a loot
+/// (may discard, then draw).
+struct Giott;
+
+impl Giott {
+    fn offer_loot(g: &Game, p: PlayerId) -> bool {
+        !g.hand(p).is_empty()
+    }
+}
+
+impl CardBehavior for Giott {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(
+            kind,
+            TriggerKind::EntersBattlefield
+                | TriggerKind::OtherCreatureEnters
+                | TriggerKind::YourArtifactEnters
+        )
+    }
+    fn trigger_fires(&self, g: &Game, kind: TriggerKind, _instance: u8, x: Option<u16>) -> bool {
+        // The watched thing must actually be a Dwarf (creatures) or an
+        // Equipment (artifacts); Giott's own arrival always counts.
+        match kind {
+            TriggerKind::OtherCreatureEnters => x
+                .map(|v| has_subtype(g, ObjId(v), "Dwarf"))
+                .unwrap_or(false),
+            TriggerKind::YourArtifactEnters => x
+                .map(|v| has_subtype(g, ObjId(v), "Equipment"))
+                .unwrap_or(false),
+            _ => true,
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if !Self::offer_loot(g, ctx.controller) {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let mut picks = hand_picks(g, g.controller(source));
+        picks.push(Pick::Decline); // "you may"
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+        Resolution::Done
+    }
+}
+
+/// Beatrix, Loyal General: at the beginning of combat, march any number of
+/// Equipment onto one creature — one attach pick at a time.
+struct Beatrix;
+
+impl Beatrix {
+    fn movable_gear(g: &Game, p: PlayerId, target: ObjId) -> Vec<ObjId> {
+        g.permanents_of(p)
+            .filter(|&e| has_subtype(g, e, "Equipment") && g.objects.attached_to[e.idx()] != target)
+            .collect()
+    }
+}
+
+impl CardBehavior for Beatrix {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::BeginCombat
+    }
+    fn trigger_targets(&self, _g: &Game, kind: TriggerKind, _source: ObjId) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if kind != TriggerKind::BeginCombat {
+            return Resolution::Done;
+        }
+        let Some(t) = ctx.target(0).object() else { return Resolution::Done };
+        if !g.on_battlefield(t) || Self::movable_gear(g, ctx.controller, t).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let Some(t) = g.stack_targets(source).first().and_then(|x| x.object()) else {
+            return vec![Pick::Decline];
+        };
+        let mut picks: Vec<Pick> =
+            Self::movable_gear(g, p, t).into_iter().map(Pick::Object).collect();
+        picks.push(Pick::Decline); // stop attaching
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        let Some(t) = ctx.target(0).object() else { return Resolution::Done };
+        match pick {
+            Pick::Object(e) if g.on_battlefield(e) && g.on_battlefield(t) => {
+                g.set_attached_to(e, t);
+                if Self::movable_gear(g, ctx.controller, t).is_empty() {
+                    Resolution::Done
+                } else {
+                    // "Any number": keep offering until a decline.
+                    Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+                }
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- flashback
 
 /// A flashback card whose front side is plain script: targets + effects,
@@ -5671,11 +6040,15 @@ mod tests {
                 return;
             }
             let actions = legal_actions(g, &c);
+            // Forced decisions (trigger ordering, owed targets, suspended
+            // picks) take their first offering; otherwise pass. Never apply a
+            // pass that was not actually offered.
             let choice = actions
                 .iter()
                 .find(|a| matches!(a, Action::OrderTriggers(_)))
+                .or_else(|| actions.iter().find(|a| matches!(a, Action::PassPriority)))
                 .cloned()
-                .unwrap_or(Action::PassPriority);
+                .unwrap_or_else(|| actions[0].clone());
             apply_action(g, &choice);
         }
         {
@@ -8911,6 +9284,171 @@ mod tests {
         for &t in &troops {
             assert_eq!(g.zone_of(t), ZoneKind::Hand, "reported back at end step");
         }
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn aettir_sets_base_pt_to_life_total() {
+        let set = fin();
+        let mut g = game(&set);
+        let sword = put(&mut g, &set, "Aettir and Priwen", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0); // 4/4
+        g.set_attached_to(sword, toad);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (20, 20), "life total");
+        g.lose_life(PlayerId::P0, 5);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (15, 15), "tracks life");
+        mtg_core::rules::put_plus_counters(&mut g, toad, 1);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (16, 16), "counters on top");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn cloud_midgar_doubles_his_own_gear_triggers() {
+        let set = fin();
+        let mut g = game(&set);
+        let cloud = put(&mut g, &set, "Cloud, Midgar Mercenary", PlayerId::P0);
+        // Ultima Weapon has an attack trigger; attach it to Cloud.
+        let weapon = put(&mut g, &set, "Ultima Weapon", PlayerId::P0);
+        g.set_attached_to(weapon, cloud);
+
+        // Equipped: the weapon's attack trigger queues twice.
+        let queued = mtg_core::rules::queue_trigger(&mut g, weapon, TriggerKind::Attacks, None);
+        assert_eq!(queued.len(), 2, "triggers an additional time");
+
+        // Unequipped: once.
+        g.set_attached_to(weapon, mtg_core::ids::ObjId::NONE);
+        let queued = mtg_core::rules::queue_trigger(&mut g, weapon, TriggerKind::Attacks, None);
+        assert_eq!(queued.len(), 1, "no doubling while unarmed");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn item_shopkeep_targets_only_attacking_equipped() {
+        let set = fin();
+        let mut g = game(&set);
+        put(&mut g, &set, "Item Shopkeep", PlayerId::P0);
+        let armed = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let sword = put(&mut g, &set, "Aettir and Priwen", PlayerId::P0);
+        g.set_attached_to(sword, armed);
+        let bare = put(&mut g, &set, "Qutrub Forayer", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let attack = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::DeclareAttackers(v)
+                if v.contains(&armed) && v.contains(&bare) && v.len() == 2))
+            .expect("attack with the armed and bare creatures")
+            .clone();
+        apply_action(&mut g, &attack);
+        settle(&mut g);
+
+        // The shopkeep's trigger auto-picked the only legal target: the
+        // armed attacker (the bare one is not equipped).
+        resolve_stack(&mut g);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, armed).has(Keywords::MENACE),
+            "the armed attacker gained menace"
+        );
+        assert!(!mtg_core::rules::derived_keywords(&g, bare).has(Keywords::MENACE));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn light_of_judgment_burns_then_smashes_gear() {
+        let set = fin();
+        let mut g = game(&set);
+        for _ in 0..5 {
+            put(&mut g, &set, "Mountain", PlayerId::P0);
+        }
+        let victim = put(&mut g, &set, "Iron Giant", PlayerId::P1); // 6/6
+        let sword = put(&mut g, &set, "Aettir and Priwen", PlayerId::P1);
+        g.set_attached_to(sword, victim);
+        let id = set.db.find_by_name("Light of Judgment").unwrap();
+        let spell = g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_priority(PlayerId::P0);
+
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell && targets.as_slice() == [Target::Object(victim)]))
+            .unwrap()
+            .clone();
+        apply_action(&mut g, &cast);
+        mtg_core::rules::resolve_top(&mut g);
+
+        // Damage applied; now the optional gear-smash pick.
+        let smash = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Object(o), .. } if *o == sword))
+            .expect("the attached sword is smashable")
+            .clone();
+        apply_action(&mut g, &smash);
+        assert_eq!(g.zone_of(sword), ZoneKind::Graveyard);
+        // 20-life Aettir made the giant 20/20; 6 damage did not kill it, and
+        // losing the sword afterwards drops it back to 6/6 with 6 damage —
+        // dead to state-based actions the moment they run.
+        mtg_core::rules::state_based_actions(&mut g);
+        assert_eq!(g.zone_of(victim), ZoneKind::Graveyard, "gear gone, wounds fatal");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn giott_loots_off_dwarves_and_equipment() {
+        let set = fin();
+        let mut g = game(&set);
+        let giott = put(&mut g, &set, "Giott, King of the Dwarves", PlayerId::P0);
+        let m = set.db.find_by_name("Mountain").unwrap();
+        g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        for _ in 0..2 {
+            g.create_object(m, PlayerId::P0, ZoneKey::new(ZoneKind::Library, PlayerId::P0), false);
+        }
+
+        // An Equipment entering offers the loot...
+        let sword = put(&mut g, &set, "Aettir and Priwen", PlayerId::P0);
+        let queued =
+            mtg_core::rules::queue_trigger(&mut g, giott, TriggerKind::YourArtifactEnters, Some(sword.0));
+        assert_eq!(queued.len(), 1);
+        // ...a non-Equipment artifact does not.
+        let ramen = put(&mut g, &set, "Instant Ramen", PlayerId::P0);
+        assert!(
+            mtg_core::rules::queue_trigger(&mut g, giott, TriggerKind::YourArtifactEnters, Some(ramen.0))
+                .is_empty(),
+            "Instant Ramen is not an Equipment"
+        );
+        resolve_stack(&mut g);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn beatrix_marches_all_the_gear_onto_one_creature() {
+        let set = fin();
+        let mut g = game(&set);
+        let beatrix = put(&mut g, &set, "Beatrix, Loyal General", PlayerId::P0);
+        let s1 = put(&mut g, &set, "Aettir and Priwen", PlayerId::P0);
+        let s2 = put(&mut g, &set, "Phoenix Down", PlayerId::P0); // artifact, not Equipment
+        let _ = s2;
+        let sword2 = put(&mut g, &set, "Ultima Weapon", PlayerId::P0);
+        let id = set.db.find_by_name("Beatrix, Loyal General").unwrap();
+        let b = set.behaviors.get(set.db.get(id).behavior).unwrap();
+        let ctx = ResolveCtx {
+            source: beatrix,
+            controller: PlayerId::P0,
+            targets: vec![Target::Object(beatrix)],
+            x: 0,
+        };
+        let r = b.resolve_trigger_staged(&mut g, TriggerKind::BeginCombat, beatrix, &ctx);
+        assert!(matches!(r, Resolution::NeedsChoice { .. }));
+        // Attach both swords through successive picks.
+        let r = b.resume(&mut g, &ctx, 0, Pick::Object(s1));
+        assert!(matches!(r, Resolution::NeedsChoice { .. }), "more gear remains");
+        let r = b.resume(&mut g, &ctx, 0, Pick::Object(sword2));
+        assert!(matches!(r, Resolution::Done), "nothing left to move");
+        assert_eq!(g.objects.attached_to[s1.idx()], beatrix);
+        assert_eq!(g.objects.attached_to[sword2.idx()], beatrix);
         g.assert_hash_consistent();
     }
 

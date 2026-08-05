@@ -56,10 +56,17 @@ pub enum TriggerKind {
     Chapter = 12,
     /// Beginning of combat on the watcher's controller's turn (CR 507.1).
     BeginCombat = 13,
+    /// The watcher's controller attacked with one or more creatures — fired
+    /// once per combat, not per attacker ("whenever you attack", CR 508.1).
+    YouAttack = 14,
+    /// An artifact entered under the watcher's controller.
+    /// `ResolveCtx::x` carries the entering object's id. Kind 15 is the last
+    /// value the kind nibble can hold; a 16th kind needs a wider encoding.
+    YourArtifactEnters = 15,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 13] = [
+    pub const ALL: [TriggerKind; 15] = [
         TriggerKind::EntersBattlefield,
         TriggerKind::Dies,
         TriggerKind::Upkeep,
@@ -73,6 +80,8 @@ impl TriggerKind {
         TriggerKind::CombatDamageToPlayer,
         TriggerKind::Chapter,
         TriggerKind::BeginCombat,
+        TriggerKind::YouAttack,
+        TriggerKind::YourArtifactEnters,
     ];
 
     #[inline(always)]
@@ -91,6 +100,8 @@ impl TriggerKind {
             11 => Some(TriggerKind::CombatDamageToPlayer),
             12 => Some(TriggerKind::Chapter),
             13 => Some(TriggerKind::BeginCombat),
+            14 => Some(TriggerKind::YouAttack),
+            15 => Some(TriggerKind::YourArtifactEnters),
             _ => None,
         }
     }
@@ -110,6 +121,8 @@ impl TriggerKind {
             TriggerKind::CombatDamageToPlayer => "dealt combat damage to a player",
             TriggerKind::Chapter => "chapter",
             TriggerKind::BeginCombat => "at the beginning of combat",
+            TriggerKind::YouAttack => "you attacked",
+            TriggerKind::YourArtifactEnters => "an artifact entered",
         }
     }
 }
@@ -810,6 +823,33 @@ pub trait CardBehavior: Send + Sync {
         _source: ObjId,
     ) -> Vec<TargetRequirement> {
         Vec::new()
+    }
+
+    /// Per-target veto for a triggered ability's targets, beyond the
+    /// `TargetKind` grid ("target attacking equipped creature"). Consulted
+    /// both by the auto-fill in `queue_trigger` and by move generation.
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        _t: Target,
+    ) -> bool {
+        true
+    }
+
+    /// "That ability triggers an additional time" (CR 603.14 territory):
+    /// extra copies of `source`'s `kind` trigger granted by the watching
+    /// permanent `self_obj`. Each copy is its own ability object.
+    fn extra_trigger_copies(
+        &self,
+        _g: &Game,
+        _self_obj: ObjId,
+        _source: ObjId,
+        _kind: TriggerKind,
+    ) -> u8 {
+        0
     }
 
     /// Instance-aware variant of [`Self::trigger_targets`]. The default gives

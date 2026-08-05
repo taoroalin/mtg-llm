@@ -436,7 +436,9 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
         ) {
             let reqs = b.trigger_targets_n(g, kind, raw >> 4, source);
             for targets in
-                target_combinations_filtered(g, &reqs, controller, c.max_target_combos, |_, _, _| true)
+                target_combinations_filtered(g, &reqs, controller, c.max_target_combos, |g2, idx, t| {
+                    b.trigger_target_legal(g2, kind, source, idx, t)
+                })
             {
                 out.push(Action::ChooseTriggerTargets { ability, targets });
             }
@@ -1436,6 +1438,14 @@ pub fn apply_action(g: &mut Game, a: &Action) {
                     .collect();
                 for e in attached {
                     rules::queue_trigger(g, e, crate::effect::TriggerKind::Attacks, None);
+                }
+            }
+            // "Whenever you attack" fires once per combat, only when at
+            // least one creature attacked (CR 508.1).
+            if !atk.is_empty() && g.profile.has_custom_behavior {
+                let watchers: Vec<ObjId> = g.permanents_of(g.active).collect();
+                for w in watchers {
+                    rules::queue_trigger(g, w, crate::effect::TriggerKind::YouAttack, None);
                 }
             }
             // Declaring attackers is not a priority action; the active player
