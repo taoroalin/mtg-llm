@@ -122,8 +122,9 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
 
         // No printed FIN card carries the Ninja subtype — it only exists as
         // Ninja's Blades' grant — so intern it here or the grant resolves to
-        // nothing.
+        // nothing. Demon likewise backs Ardyn's copy exception.
         db.intern_subtype("Ninja");
+        db.intern_subtype("Demon");
 
         // Angelo: Rinoa's legendary 1/1 green-white Dog token.
         let mut angelo = mtg_core::card::CardData::creature("Angelo", "", 1, 1);
@@ -1823,6 +1824,21 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Choco, Seeker of Paradise",
         make: || Box::new(ChocoSeekerOfParadise),
+    },
+    // "Flying / Whenever Sin enters or attacks, exile a permanent card from
+    // your graveyard at random, then create a tapped token that's a copy of
+    // that card. If the exiled card is a land card, repeat this process."
+    NamedBehavior {
+        name: "Sin, Spira's Punishment",
+        make: || Box::new(SinSpirasPunishment),
+    },
+    // "Demons you control have menace, lifelink, and haste. / Starscourge —
+    // At the beginning of combat on your turn, exile up to one target
+    // creature card from a graveyard. If you exiled a card this way, create
+    // a token that's a copy of that card, except it's a 5/5 black Demon."
+    NamedBehavior {
+        name: "Ardyn, the Usurper",
+        make: || Box::new(ArdynTheUsurper),
     },
 ];
 
@@ -9233,6 +9249,117 @@ impl CardBehavior for ChocoSeekerOfParadise {
     }
 }
 
+// ----------------------------------------------------------- copy effects
+
+/// Sin, Spira's Punishment: entering or attacking dredges a random
+/// permanent card out of your graveyard as a tapped token copy — and keeps
+/// going while it hits lands.
+struct SinSpirasPunishment;
+
+impl CardBehavior for SinSpirasPunishment {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn resolve_trigger(&self, g: &mut Game, _kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        loop {
+            let cands: Vec<ObjId> = g
+                .zone(ZoneKind::Graveyard, ctx.controller)
+                .iter()
+                .copied()
+                .filter(|&o| g.card(o).types.is_permanent())
+                .collect();
+            if cands.is_empty() {
+                return;
+            }
+            // "At random" on the deterministic hash-keyed convention; each
+            // exile-and-copy changes the state, so repeats draw fresh.
+            let mut seed = g.hash | 1;
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let picked = cands[((seed >> 24) % cands.len() as u64) as usize];
+            let card = g.objects.card[picked.idx()];
+            let was_land = g.card(picked).types.has(TypeSet::LAND);
+            let owner = g.objects.owner[picked.idx()];
+            g.move_to_zone(picked, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+            let t = mtg_core::rules::token_copy(g, card, ctx.controller, true);
+            mtg_core::rules::on_permanent_entered(g, t);
+            if !was_land {
+                return;
+            }
+        }
+    }
+}
+
+/// Ardyn, the Usurper: a Demon lord whose Starscourge raises graveyard
+/// creatures as 5/5 black Demon token copies.
+struct ArdynTheUsurper;
+
+impl CardBehavior for ArdynTheUsurper {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        if g.is_creature(other)
+            && g.controller(other) == g.controller(self_obj)
+            && has_subtype(g, other, "Demon")
+        {
+            Keywords::MENACE.union(Keywords::LIFELINK).union(Keywords::HASTE)
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::BeginCombat
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::BeginCombat {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).optional()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::BeginCombat {
+            return true;
+        }
+        let Target::Object(o) = t else { return false };
+        g.card(o).types.has(TypeSet::CREATURE)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::BeginCombat {
+            return;
+        }
+        let Some(o) = ctx.target(0).object() else { return };
+        if g.zone_of(o) != ZoneKind::Graveyard {
+            return;
+        }
+        let card = g.objects.card[o.idx()];
+        let owner = g.objects.owner[o.idx()];
+        g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Exile, owner));
+        // "...except it's a 5/5 black Demon" (CR 707.2a): base P/T and the
+        // creature type replaced on the token. (Color is not tracked
+        // per-object — nothing in this pool observes a battlefield object's
+        // color, so the black-ness has no observer to disagree with.)
+        let t = mtg_core::rules::token_copy(g, card, ctx.controller, false);
+        g.set_base_power(t, 5);
+        g.set_base_toughness(t, 5);
+        let demon = g.db.find_subtype("Demon");
+        g.set_subtype_override(t, demon);
+        g.add_flag(t, mtg_core::state::ObjFlags::SUBTYPE_REPLACES);
+        mtg_core::rules::on_permanent_entered(g, t);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -14488,6 +14615,98 @@ mod tests {
             before + 1,
             "his own landfall pumped the raid"
         );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn sin_dredges_until_it_hits_a_nonland() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        // Graveyard: a land and a creature. Whichever the random pick takes
+        // first, the repeat clause guarantees the creature comes out — a
+        // land hit keeps the process going.
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let dead_toad = g.create_object(
+            toad_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let forest_id = set.db.find_by_name("Forest").unwrap();
+        g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0), false);
+        // Park a decision so the driver stays in this turn.
+        g.create_object(forest_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+
+        enter(&mut g, &set, "Sin, Spira's Punishment", PlayerId::P0);
+        resolve_stack(&mut g);
+
+        assert_eq!(g.zone_of(dead_toad), ZoneKind::Exile, "the creature card is exiled");
+        let toad_tokens: Vec<ObjId> = g
+            .battlefield()
+            .iter()
+            .copied()
+            .filter(|&o| {
+                g.card(o).name == "Gigantoad" && g.has_flag(o, mtg_core::state::ObjFlags::TOKEN)
+            })
+            .collect();
+        assert_eq!(toad_tokens.len(), 1, "and copied as a token");
+        assert!(
+            g.has_flag(toad_tokens[0], mtg_core::state::ObjFlags::TAPPED),
+            "the copy enters tapped"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn ardyn_raises_five_five_demons_and_lords_them() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let ardyn = put(&mut g, &set, "Ardyn, the Usurper", PlayerId::P0);
+        let bystander = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let corpse = g.create_object(
+            toad_id,
+            PlayerId::P1,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1),
+            false,
+        );
+        mtg_core::rules::queue_trigger(&mut g, ardyn, TriggerKind::BeginCombat, None);
+        settle(&mut g);
+        // "Up to one target": the corpse or nothing — take the corpse.
+        let c = ConstraintSet::new();
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(corpse)]))
+            .expect("the corpse is a target option")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack(&mut g);
+
+        assert_eq!(g.zone_of(corpse), ZoneKind::Exile);
+        let demon = g
+            .battlefield()
+            .iter()
+            .copied()
+            .find(|&o| g.has_flag(o, mtg_core::state::ObjFlags::TOKEN))
+            .expect("the token copy exists");
+        assert_eq!(g.card(demon).name, "Gigantoad", "same card identity");
+        assert_eq!(mtg_core::rules::derived_pt(&g, demon), (5, 5), "except 5/5");
+        assert!(has_subtype(&g, demon, "Demon"), "and a Demon");
+        assert!(!has_subtype(&g, demon, "Toad"), "its printed types are replaced");
+        let kw = mtg_core::rules::derived_keywords(&g, demon);
+        assert!(
+            kw.has(Keywords::MENACE) && kw.has(Keywords::LIFELINK) && kw.has(Keywords::HASTE),
+            "Ardyn lords his Demons"
+        );
+        let bkw = mtg_core::rules::derived_keywords(&g, bystander);
+        assert!(!bkw.has(Keywords::MENACE), "non-Demons get nothing");
         g.assert_hash_consistent();
     }
 }

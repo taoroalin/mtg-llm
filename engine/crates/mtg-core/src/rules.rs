@@ -332,6 +332,25 @@ pub fn shuffle_library(g: &mut Game, p: PlayerId) {
     }
 }
 
+/// Create a token that's a copy of `card` under `controller`'s control
+/// (CR 111.5, 707.2): same card identity, so name, cost, printed abilities,
+/// and behavior all come along. Exceptions (a copy that is "a 5/5 black
+/// Demon") are applied by the caller through the base-P/T and
+/// subtype-override columns before the enter triggers fire.
+pub fn token_copy(
+    g: &mut Game,
+    card: crate::ids::CardId,
+    controller: PlayerId,
+    tapped: bool,
+) -> ObjId {
+    let t = g.create_object(card, controller, ZoneKey::new(ZoneKind::Battlefield, controller), true);
+    g.add_flag(t, ObjFlags::SUMMONING_SICK);
+    if tapped {
+        g.add_flag(t, ObjFlags::TAPPED);
+    }
+    t
+}
+
 /// Put the top `count` cards of `p`'s library on the bottom of that library
 /// "in a random order" — the ubiquitous tail of look-at-the-top effects.
 ///
@@ -1073,7 +1092,15 @@ pub fn has_subtype_derived(g: &Game, o: ObjId, name: &str) -> bool {
     let Some(id) = g.db.find_subtype(name) else {
         return false;
     };
-    if g.card(o).subtypes.contains(&id) {
+    // Object-level type modification (copy exceptions, "becomes a Mutant in
+    // addition to its other types") sits between printed and granted.
+    let ov = g.objects.subtype_override[o.idx()];
+    if ov != 0 && ov - 1 == id.0 {
+        return true;
+    }
+    let printed_replaced =
+        ov != 0 && g.has_flag(o, ObjFlags::SUBTYPE_REPLACES);
+    if !printed_replaced && g.card(o).subtypes.contains(&id) {
         return true;
     }
     if g.profile.has_custom_behavior {

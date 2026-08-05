@@ -86,6 +86,10 @@ bitflags_lite! {
         /// "Unattach it at the beginning of the next end step" — the
         /// Equipment sibling of SAC_AT_END_STEP (CR 603.7).
         const UNATTACH_AT_END_STEP = 1 << 17;
+        /// The `subtype_override` column *replaces* the printed creature
+        /// types ("except it's a 5/5 black Demon") rather than adding to
+        /// them (Jenova's "in addition to its other types").
+        const SUBTYPE_REPLACES = 1 << 18;
     }
 }
 
@@ -119,6 +123,7 @@ pub enum ObjField {
     CounterKeywords,
     Target2,
     TurnMarks,
+    SubtypeOverride,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,6 +337,12 @@ pub struct Objects {
     /// Per-turn bookkeeping bits ("activate only once each turn"), cleared
     /// for every object at each turn's start.
     pub turn_marks: Vec<u8>,
+    /// Object-level creature-type modification: 0 = none, otherwise
+    /// `SubtypeId + 1`. With SUBTYPE_REPLACES it replaces the printed
+    /// subtypes; without, it is "a <type> in addition to its other types".
+    /// Copy-with-exceptions tokens (Ardyn) and type-adders (Jenova) use it;
+    /// `has_subtype_derived` consults it.
+    pub subtype_override: Vec<u16>,
 }
 
 /// Packed `Target` encoding for the arena columns.
@@ -420,7 +431,8 @@ impl Objects {
         }
         let f = (self.stun_counters[i] as u64)
             | ((self.counter_keywords[i] as u64) << 8)
-            | ((self.turn_marks[i] as u64) << 40);
+            | ((self.turn_marks[i] as u64) << 40)
+            | ((self.subtype_override[i] as u64) << 48);
         if f != 0 {
             // Counters are rare; most objects pay nothing for this word.
             h ^= mix64(f ^ 0x7C3A_9D42_E1B5_66F7);
@@ -562,6 +574,7 @@ impl Game {
                     ObjField::CounterKeywords => self.objects.counter_keywords[i] = old,
                     ObjField::Target2 => self.objects.target2[i] = old,
                     ObjField::TurnMarks => self.objects.turn_marks[i] = old as u8,
+                    ObjField::SubtypeOverride => self.objects.subtype_override[i] = old as u16,
                 }
             }
             TrailOp::Player { field, player, old } => {
@@ -645,6 +658,7 @@ impl Game {
                 self.objects.counter_keywords.truncate(n);
                 self.objects.target2.truncate(n);
                 self.objects.turn_marks.truncate(n);
+                self.objects.subtype_override.truncate(n);
             }
         }
     }
@@ -683,6 +697,7 @@ impl Game {
             ObjField::CounterKeywords => self.objects.counter_keywords[i],
             ObjField::Target2 => self.objects.target2[i],
             ObjField::TurnMarks => self.objects.turn_marks[i] as u32,
+            ObjField::SubtypeOverride => self.objects.subtype_override[i] as u32,
         };
         if old == new {
             return; // No-op writes must not grow the trail or perturb the hash.
@@ -719,6 +734,7 @@ impl Game {
             ObjField::CounterKeywords => o.counter_keywords[i] = new,
             ObjField::Target2 => o.target2[i] = new,
             ObjField::TurnMarks => o.turn_marks[i] = new as u8,
+            ObjField::SubtypeOverride => o.subtype_override[i] = new as u16,
         }
         self.hash = self.hash.wrapping_add(self.objects.signature(obj));
     }
@@ -851,6 +867,19 @@ impl Game {
     #[inline]
     pub fn set_turn_marks(&mut self, obj: ObjId, m: u8) {
         self.set_obj(obj, ObjField::TurnMarks, m as u32);
+    }
+    /// Set the object-level type modification: `Some(id)` stores `id + 1`.
+    #[inline]
+    pub fn set_subtype_override(&mut self, obj: ObjId, id: Option<crate::card::SubtypeId>) {
+        self.set_obj(obj, ObjField::SubtypeOverride, id.map_or(0, |s| s.0 as u32 + 1));
+    }
+    #[inline]
+    pub fn set_base_power(&mut self, obj: ObjId, p: i16) {
+        self.set_obj(obj, ObjField::BasePower, p as i32 as u32);
+    }
+    #[inline]
+    pub fn set_base_toughness(&mut self, obj: ObjId, t: i16) {
+        self.set_obj(obj, ObjField::BaseToughness, t as i32 as u32);
     }
     /// "Once each turn" consumed?
     #[inline]
@@ -1053,6 +1082,7 @@ impl Game {
         o.counter_keywords.push(0);
         o.target2.push(TARGET_NONE);
         o.turn_marks.push(0);
+        o.subtype_override.push(0);
         self.trail.ops.push(TrailOp::ObjCreate);
 
         self.zones[slot].push(id);
@@ -1106,6 +1136,13 @@ impl Game {
         self.set_obj(obj, ObjField::XValue, 0);
         self.set_obj(obj, ObjField::CombatOrder, 0);
         self.set_obj(obj, ObjField::AttachedTo, ObjId::NONE.0 as u32);
+        self.set_obj(obj, ObjField::SubtypeOverride, 0);
+        // Copy exceptions and layer-7b base-setting end with the object's
+        // battlefield existence: back to the printed card.
+        let printed = self.db.get(self.objects.card[obj.idx()]);
+        let (pp, pt) = (printed.power, printed.toughness);
+        self.set_obj(obj, ObjField::BasePower, pp as i32 as u32);
+        self.set_obj(obj, ObjField::BaseToughness, pt as i32 as u32);
         let keep = ObjFlags::TOKEN.0 | ObjFlags::IS_ABILITY.0 | ObjFlags::TARGETS_CHOSEN.0;
         let cur = self.objects.flags[obj.idx()].0;
         self.set_flags(obj, ObjFlags(cur & keep));
