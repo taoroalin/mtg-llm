@@ -90,6 +90,12 @@ bitflags_lite! {
         /// types ("except it's a 5/5 black Demon") rather than adding to
         /// them (Jenova's "in addition to its other types").
         const SUBTYPE_REPLACES = 1 << 18;
+        /// "Sacrifice it at the beginning of the next upkeep" — the upkeep
+        /// sibling of SAC_AT_END_STEP (Firion's loaner Equipment).
+        const SAC_AT_UPKEEP = 1 << 19;
+        /// "This Equipment's equip abilities cost {2} less to activate" —
+        /// Firion's copy-token rider; honored inside Equipment::abilities.
+        const EQUIP_DISCOUNT = 1 << 20;
     }
 }
 

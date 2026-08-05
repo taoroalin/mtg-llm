@@ -77,6 +77,8 @@ pub enum Action {
         payment: Payment,
         sacrifice: Vec<ObjId>,
         targets: Vec<Target>,
+        /// Chosen X for an {X}-costed ability (CR 602.2a); zero otherwise.
+        x: u8,
     },
 }
 
@@ -413,10 +415,20 @@ pub fn legal_actions(g: &Game, c: &ConstraintSet) -> Vec<Action> {
             let mut picks = b.choice_options(g, source, stage);
             // Object picks collapse over equivalence classes like everything
             // else: discarding either of two identical cards is one action.
-            let mut seen: Vec<ClassKey> = Vec::new();
+            // One extra split: whether anything on the stack already targets
+            // the object. Two otherwise-identical cards are *not*
+            // interchangeable as retarget picks when one is about to be hit
+            // by the original — spreading copies differs from stacking them.
+            let stack_targeted: Vec<ObjId> = g
+                .stack()
+                .iter()
+                .flat_map(|&s| g.stack_targets(s))
+                .filter_map(|t| t.object())
+                .collect();
+            let mut seen: Vec<(ClassKey, bool)> = Vec::new();
             picks.retain(|p| match p {
                 crate::effect::Pick::Object(o) => {
-                    let k = class_key(g, *o);
+                    let k = (class_key(g, *o), stack_targeted.contains(o));
                     if seen.contains(&k) {
                         false
                     } else {
@@ -1065,7 +1077,6 @@ fn gen_activated(
                 }
             };
 
-            let payments = ManaSolver::payments(&usable, &spec.mana, c.max_payments);
             let reqs = spec.targets.clone();
             let filters = spec.target_filters.clone();
             let combos = target_combinations_filtered(
@@ -1081,16 +1092,32 @@ fn gen_activated(
             if combos.is_empty() {
                 continue;
             }
-            for payment in &payments {
-                for sac in &sac_choices {
-                    for targets in &combos {
-                        out.push(Action::ActivateAbility {
-                            source: o,
-                            index: index as u8,
-                            payment: payment.clone(),
-                            sacrifice: sac.clone(),
-                            targets: targets.clone(),
-                        });
+            // {X} in the activation cost: one enumeration per affordable X
+            // (CR 602.2a), mirroring X spells. Weight 0 is the plain case.
+            let x_values: Vec<u8> = if spec.x_weight == 0 {
+                vec![0]
+            } else {
+                (spec.x_min..=12).collect()
+            };
+            for x in x_values {
+                let mut cost = spec.mana;
+                cost.generic = cost.generic.saturating_add(x.saturating_mul(spec.x_weight));
+                if !ManaSolver::can_pay(&usable, &cost, pool) {
+                    continue;
+                }
+                let payments = ManaSolver::payments(&usable, &cost, c.max_payments);
+                for payment in &payments {
+                    for sac in &sac_choices {
+                        for targets in &combos {
+                            out.push(Action::ActivateAbility {
+                                source: o,
+                                index: index as u8,
+                                payment: payment.clone(),
+                                sacrifice: sac.clone(),
+                                targets: targets.clone(),
+                                x,
+                            });
+                        }
                     }
                 }
             }
@@ -1494,6 +1521,7 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             payment,
             sacrifice,
             targets,
+            x,
         } => {
             let behavior_id = g.card(*source).behavior;
             let spec = g
@@ -1513,7 +1541,9 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             // Costs are paid on activation (CR 602.2b), before resolution.
             let mut pool = g.players[p.idx()].pool;
             pay_taps(g, payment, &mut pool);
-            let paid = pool.try_spend(&spec.mana);
+            let mut cost = spec.mana;
+            cost.generic = cost.generic.saturating_add(x.saturating_mul(spec.x_weight));
+            let paid = pool.try_spend(&cost);
             debug_assert!(paid, "move generator produced an unpayable activation");
             g.set_pool(p, pool);
             if spec.life > 0 {
@@ -1566,7 +1596,14 @@ pub fn apply_action(g: &mut Game, a: &Action) {
             g.set_ability_kind(ability, rules::ACTIVATED_BASE + *index);
             g.set_ability_source(ability, *source);
             g.set_stack_targets(ability, targets);
-            g.set_x_value(ability, last_power.max(0) as u16);
+            // x_value carries the chosen X for {X} abilities; otherwise the
+            // last-known-power snapshot (CR 608.2h) for sacrifice-powered
+            // ones. No ability needs both.
+            if spec.x_weight > 0 {
+                g.set_x_value(ability, *x as u16);
+            } else {
+                g.set_x_value(ability, last_power.max(0) as u16);
+            }
             rules::fire_ward_triggers(g, ability, p);
             g.set_passes(0);
             g.set_priority(p);

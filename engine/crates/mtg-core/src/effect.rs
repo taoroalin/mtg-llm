@@ -580,6 +580,11 @@ pub struct AbilitySpec {
     /// checked at activation time (Blitzball's "only if an opponent was
     /// dealt combat damage by a legendary creature this turn").
     pub available: Option<fn(&Game, ObjId) -> bool>,
+    /// X in the activation cost: each point of X costs `x_weight` generic
+    /// mana ({X}{X} is weight 2). Zero means no X in the cost.
+    pub x_weight: u8,
+    /// The smallest X the activation may choose ("X can't be 0" is 1).
+    pub x_min: u8,
 }
 
 impl AbilitySpec {
@@ -601,6 +606,8 @@ impl AbilitySpec {
             once_per_turn: false,
             your_turn_only: false,
             available: None,
+            x_weight: 0,
+            x_min: 0,
         }
     }
     pub fn tap(mut self) -> Self {
@@ -626,6 +633,11 @@ impl AbilitySpec {
     }
     pub fn only_if(mut self, f: fn(&Game, ObjId) -> bool) -> Self {
         self.available = Some(f);
+        self
+    }
+    pub fn x_cost(mut self, weight: u8, min: u8) -> Self {
+        self.x_weight = weight;
+        self.x_min = min;
         self
     }
     pub fn pay_life(mut self, n: i32) -> Self {

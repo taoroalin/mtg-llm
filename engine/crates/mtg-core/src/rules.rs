@@ -390,6 +390,24 @@ pub fn copy_spell(g: &mut Game, spell: ObjId, controller: PlayerId) -> ObjId {
     c
 }
 
+/// Copy an activated or triggered ability on the stack (CR 707.10b): same
+/// card identity, kind, source, payload, and targets, marked TOKEN so it
+/// ceases off the stack like every ability.
+pub fn copy_ability(g: &mut Game, ability: ObjId, controller: PlayerId) -> ObjId {
+    let card = g.objects.card[ability.idx()];
+    let c = g.create_object(card, controller, ZoneKey::new(ZoneKind::Stack, controller), true);
+    g.add_flag(c, ObjFlags::IS_ABILITY);
+    g.set_ability_kind(c, g.objects.ability_kind[ability.idx()]);
+    g.set_ability_source(c, g.objects.ability_source[ability.idx()]);
+    g.set_x_value(c, g.objects.x_value[ability.idx()]);
+    let t = g.stack_targets(ability);
+    g.set_stack_targets(c, &t);
+    if g.has_flag(ability, ObjFlags::TARGETS_CHOSEN) {
+        g.add_flag(c, ObjFlags::TARGETS_CHOSEN);
+    }
+    c
+}
+
 /// Create a token that's a copy of `card` under `controller`'s control
 /// (CR 111.5, 707.2): same card identity, so name, cost, printed abilities,
 /// and behavior all come along. Exceptions (a copy that is "a 5/5 black
@@ -1089,6 +1107,7 @@ fn resolve_ability(g: &mut Game, ability: ObjId) {
     } else if raw_kind == DELAYED_SAC_KIND {
         if g.on_battlefield(source) {
             g.clear_flag(source, ObjFlags::SAC_AT_END_STEP);
+            g.clear_flag(source, ObjFlags::SAC_AT_UPKEEP);
             move_to_graveyard(g, source);
         }
         crate::effect::Resolution::Done
@@ -1798,6 +1817,27 @@ fn begin_step(g: &mut Game) {
             let objs: Vec<ObjId> = g.permanents_of(g.active).collect();
             for o in objs {
                 queue_trigger(g, o, TriggerKind::Upkeep, None);
+            }
+            // "Sacrifice it at the beginning of the next upkeep" — whoever's
+            // upkeep comes first (CR 603.7a), as a real stack trigger.
+            let doomed: Vec<ObjId> = g
+                .battlefield()
+                .iter()
+                .copied()
+                .filter(|&o| g.has_flag(o, ObjFlags::SAC_AT_UPKEEP))
+                .collect();
+            for o in doomed {
+                let controller = g.objects.controller[o.idx()];
+                let card = g.objects.card[o.idx()];
+                let ability = g.create_object(
+                    card,
+                    controller,
+                    ZoneKey::new(ZoneKind::PendingTrigger, controller),
+                    true,
+                );
+                g.add_flag(ability, ObjFlags::IS_ABILITY);
+                g.set_ability_kind(ability, DELAYED_SAC_KIND);
+                g.set_ability_source(ability, o);
             }
         }
         Step::Draw => {

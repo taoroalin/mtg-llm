@@ -1879,6 +1879,21 @@ const BEHAVIORS: &[NamedBehavior] = &[
         name: "Shambling Cie'th",
         make: || Box::new(ShamblingCieth),
     },
+    // "{X}{X}, {T}: Copy target activated or triggered ability you control
+    // X times. You may choose new targets for the copies. This ability
+    // can't be copied and X can't be 0."
+    NamedBehavior {
+        name: "Gogo, Master of Mimicry",
+        make: || Box::new(GogoMasterOfMimicry),
+    },
+    // "Equipped creatures you control have haste. / Whenever a nontoken
+    // Equipment you control enters, create a token that's a copy of it,
+    // except it has 'This Equipment's equip abilities cost {2} less to
+    // activate.' Sacrifice that token at the beginning of the next upkeep."
+    NamedBehavior {
+        name: "Firion, Wild Rose Warrior",
+        make: || Box::new(FirionWildRoseWarrior),
+    },
 ];
 
 /// "artifact, enchantment, or creature with flying" — Airship Crash.
@@ -6609,10 +6624,16 @@ impl Equipment {
 }
 
 impl CardBehavior for Equipment {
-    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
-        vec![AbilitySpec::new(self.equip)
+    fn abilities(&self, g: &Game, source: ObjId) -> Vec<AbilitySpec> {
+        let mut spec = AbilitySpec::new(self.equip)
             .sorcery()
-            .target(TargetRequirement::new(TargetKind::Creature).yours())]
+            .target(TargetRequirement::new(TargetKind::Creature).yours());
+        // Firion's loaner rider: "This Equipment's equip abilities cost {2}
+        // less to activate" — carried on the object, honored at the source.
+        if g.has_flag(source, mtg_core::state::ObjFlags::EQUIP_DISCOUNT) {
+            spec.mana.generic = spec.mana.generic.saturating_sub(2);
+        }
+        vec![spec]
     }
     fn resolve_activated(&self, g: &mut Game, index: usize, source: ObjId, ctx: &ResolveCtx) {
         if index != 0 || !g.on_battlefield(source) {
@@ -9829,6 +9850,209 @@ impl CardBehavior for ShamblingCieth {
     }
 }
 
+/// The target requirements of an activated or triggered ability object on
+/// the stack, for retargeting its copies.
+fn ability_target_reqs(g: &Game, ability: ObjId) -> Vec<TargetRequirement> {
+    let src = g.objects.ability_source[ability.idx()];
+    let Some(b) = g.behaviors.get(g.card(ability).behavior) else {
+        return Vec::new();
+    };
+    let raw = g.objects.ability_kind[ability.idx()];
+    if raw >= mtg_core::rules::HAND_ACTIVATED_BASE {
+        b.hand_abilities(g, src)
+            .get((raw - mtg_core::rules::HAND_ACTIVATED_BASE) as usize)
+            .map_or(Vec::new(), |s| s.targets.clone())
+    } else if raw >= mtg_core::rules::ACTIVATED_BASE {
+        b.abilities(g, src)
+            .get((raw - mtg_core::rules::ACTIVATED_BASE) as usize)
+            .map_or(Vec::new(), |s| s.targets.clone())
+    } else if raw >= mtg_core::rules::TRIGGER_ENCODING_LIMIT {
+        Vec::new() // the special kinds carry no re-choosable targets
+    } else {
+        match TriggerKind::from_u8(raw & 0x1F) {
+            Some(kind) => b.trigger_targets_n(g, kind, raw >> 5, src),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Gogo, Master of Mimicry: {X}{X}, {T} — mimic one of your abilities on
+/// the stack X times. Stage encoding: 1000 * copy_number + slot; the
+/// current copy rides in Gogo's own target slot 1 (X can be far more
+/// copies than target slots, so only the one being retargeted is held).
+struct GogoMasterOfMimicry;
+
+fn copyable_own_ability(g: &Game, gogo: ObjId, t: ObjId) -> bool {
+    g.has_flag(t, mtg_core::state::ObjFlags::IS_ABILITY)
+        && g.controller(t) == g.controller(gogo)
+        // "This ability can't be copied" — no Gogo feedback loops.
+        && g.card(t).name != "Gogo, Master of Mimicry"
+}
+
+impl GogoMasterOfMimicry {
+    fn make_copy(g: &mut Game, ctx: &ResolveCtx, copy_no: usize) -> Resolution {
+        let Some(orig) = ctx.target(0).object() else {
+            return Resolution::Done;
+        };
+        let c = mtg_core::rules::copy_ability(g, orig, ctx.controller);
+        let t = g.stack_targets(ctx.source);
+        g.set_stack_targets(ctx.source, &[t[0], Target::Object(c)]);
+        Self::walk(g, ctx, copy_no, 0)
+    }
+    fn walk(g: &mut Game, ctx: &ResolveCtx, copy_no: usize, slot: usize) -> Resolution {
+        let orig = ctx.target(0).object().expect("checked on entry");
+        let n = ability_target_reqs(g, orig).len();
+        let copy = g.stack_targets(ctx.source)[1].object().expect("copy in slot 1");
+        for s in slot..n {
+            if g.stack_targets(copy).get(s).copied().unwrap_or(Target::None) == Target::None {
+                continue;
+            }
+            if ability_retarget_options(g, orig, s, ctx.controller).len() > 1 {
+                return Resolution::NeedsChoice {
+                    player: ctx.controller,
+                    stage: (1000 * copy_no + s) as u16,
+                };
+            }
+        }
+        if copy_no < (ctx.x as usize).max(1) {
+            return Self::make_copy(g, ctx, copy_no + 1);
+        }
+        Resolution::Done
+    }
+}
+
+/// Retarget options for one slot of a copied ability: objects as picks,
+/// players as indices, Decline keeps the copied target.
+fn ability_retarget_options(g: &Game, ability: ObjId, slot: usize, chooser: PlayerId) -> Vec<Pick> {
+    let reqs = ability_target_reqs(g, ability);
+    let Some(req) = reqs.get(slot) else { return vec![Pick::Decline] };
+    let src = g.objects.ability_source[ability.idx()];
+    let b = g.behaviors.get(g.card(ability).behavior);
+    let raw = g.objects.ability_kind[ability.idx()];
+    let mut picks: Vec<Pick> = mtg_core::movegen::legal_targets_for(g, req, chooser)
+        .into_iter()
+        .filter(|t| {
+            if raw < mtg_core::rules::TRIGGER_ENCODING_LIMIT {
+                let kind = TriggerKind::from_u8(raw & 0x1F);
+                b.zip(kind).is_none_or(|(b, k)| b.trigger_target_legal(g, k, src, slot, *t))
+            } else {
+                true
+            }
+        })
+        .map(|t| match t {
+            Target::Object(o) => Pick::Object(o),
+            Target::Player(p) => Pick::Index(p.0),
+            _ => Pick::Decline,
+        })
+        .collect();
+    picks.push(Pick::Decline);
+    picks
+}
+
+impl CardBehavior for GogoMasterOfMimicry {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        let mut s = AbilitySpec::new("").tap().x_cost(2, 1);
+        s.targets = vec![TargetRequirement::new(TargetKind::SpellOnStack)];
+        s.target_filters = vec![Some(copyable_own_ability)];
+        vec![s]
+    }
+    fn resolve_activated_staged(
+        &self,
+        g: &mut Game,
+        _index: usize,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let Some(orig) = ctx.target(0).object() else {
+            return Resolution::Done;
+        };
+        if g.zone_of(orig) != ZoneKind::Stack {
+            return Resolution::Done; // it resolved or was countered first
+        }
+        GogoMasterOfMimicry::make_copy(g, ctx, 1)
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        // `source` here is Gogo's ability object's source — Gogo himself —
+        // so read the suspended ability off the stack for its targets.
+        let Some((watcher, _, _)) = mtg_core::rules::pending_choice(g) else {
+            return vec![Pick::Decline];
+        };
+        let Some(orig) = g.stack_targets(watcher).first().and_then(|t| t.object()) else {
+            return vec![Pick::Decline];
+        };
+        let slot = (stage as usize) % 1000;
+        ability_retarget_options(g, orig, slot, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        let copy_no = (stage as usize) / 1000;
+        let slot = (stage as usize) % 1000;
+        let copy = g.stack_targets(ctx.source)[1].object().expect("copy in slot 1");
+        match pick {
+            Pick::Object(o) => {
+                let mut t = g.stack_targets(copy);
+                t[slot] = Target::Object(o);
+                g.set_stack_targets(copy, &t);
+            }
+            Pick::Index(p) => {
+                let mut t = g.stack_targets(copy);
+                t[slot] = Target::Player(PlayerId(p));
+                g.set_stack_targets(copy, &t);
+            }
+            Pick::Decline => {}
+        }
+        GogoMasterOfMimicry::walk(g, ctx, copy_no, slot + 1)
+    }
+}
+
+/// Firion, Wild Rose Warrior: equipped creatures rush, and every real
+/// Equipment arrival is met with a discounted loaner copy that the next
+/// upkeep repossesses.
+struct FirionWildRoseWarrior;
+
+impl CardBehavior for FirionWildRoseWarrior {
+    fn static_keyword_grant(&self, g: &Game, self_obj: ObjId, other: ObjId) -> Keywords {
+        let equipped = g
+            .battlefield()
+            .iter()
+            .any(|&e| g.objects.attached_to[e.idx()] == other && has_subtype(g, e, "Equipment"));
+        if g.is_creature(other) && g.controller(other) == g.controller(self_obj) && equipped {
+            Keywords::HASTE
+        } else {
+            Keywords::EMPTY
+        }
+    }
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourArtifactEnters
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        _source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        // "Whenever a nontoken Equipment you control enters."
+        let Some(v) = x else { return false };
+        let o = ObjId(v);
+        has_subtype(g, o, "Equipment") && !g.has_flag(o, mtg_core::state::ObjFlags::TOKEN)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        if kind != TriggerKind::YourArtifactEnters {
+            return;
+        }
+        let entered = ObjId(ctx.x as u16);
+        if !g.on_battlefield(entered) {
+            return;
+        }
+        let card = g.objects.card[entered.idx()];
+        let t = mtg_core::rules::token_copy(g, card, ctx.controller, false);
+        g.add_flag(t, mtg_core::state::ObjFlags::EQUIP_DISCOUNT);
+        g.add_flag(t, mtg_core::state::ObjFlags::SAC_AT_UPKEEP);
+        mtg_core::rules::on_permanent_entered(g, t);
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -11515,7 +11739,7 @@ mod tests {
             assert_eq!(deck.len(), 60, "deck {name} should be 60 cards");
         }
         // The gate itself: an unimplemented FIN card must refuse.
-        let err = crate::build_deck(&set.db, &[("Gogo, Master of Mimicry", 4)]).unwrap_err();
+        let err = crate::build_deck(&set.db, &[("Y'shtola Rhul", 4)]).unwrap_err();
         assert!(err.contains("not verified"), "{err}");
     }
 
@@ -15392,6 +15616,112 @@ mod tests {
         resolve_stack(&mut g);
         assert!(g.hand(PlayerId::P0).contains(&cieth), "clawed back to hand");
         assert!(g.has_flag(swamp, mtg_core::state::ObjFlags::TAPPED), "the Swamp paid for it");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn gogo_mimics_an_ability_twice_with_new_targets() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let gogo = put(&mut g, &set, "Gogo, Master of Mimicry", PlayerId::P0);
+        let pot = put(&mut g, &set, "Magic Pot", PlayerId::P0);
+        for _ in 0..6 {
+            put(&mut g, &set, "Island", PlayerId::P0);
+        }
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap();
+        let c1 = g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1), false);
+        let c2 = g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1), false);
+        let c3 = g.create_object(toad_id, PlayerId::P1, ZoneKey::new(ZoneKind::Graveyard, PlayerId::P1), false);
+
+        // Aim the Pot at the first corpse.
+        let c = ConstraintSet::new();
+        let dig = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == pot && targets.as_slice() == [Target::Object(c1)]))
+            .expect("Magic Pot activation offered")
+            .clone();
+        apply_action(&mut g, &dig);
+
+        // Mimic it twice; X can't be 0.
+        let actions = legal_actions(&g, &c);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::ActivateAbility { source, x: 0, .. }
+                if *source == gogo)),
+            "X can't be 0"
+        );
+        let mimic = actions
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, x: 2, .. } if *source == gogo))
+            .expect("X = 2 affordable with four open Islands")
+            .clone();
+        apply_action(&mut g, &mimic);
+        resolve_stack_until_choice(&mut g);
+        // The three corpses are identical cards, but the one the original
+        // targets is its own equivalence class: spreading is distinct from
+        // stacking. The untargeted pair collapses to one representative.
+        choose(&mut g, c2); // first copy retargeted to an untargeted corpse
+        choose(&mut g, c3); // c3 is now the remaining untargeted class
+        resolve_stack(&mut g);
+
+        assert_eq!(g.zone_of(c1), ZoneKind::Exile, "the original ate its corpse");
+        assert_eq!(g.zone_of(c2), ZoneKind::Exile, "copy one ate its own");
+        assert_eq!(g.zone_of(c3), ZoneKind::Exile, "copy two as well");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn firion_loans_a_discounted_copy_until_upkeep() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        // Libraries so the upkeep crossing does not deck anyone.
+        let forest = set.db.find_by_name("Forest").unwrap();
+        for p in [PlayerId::P0, PlayerId::P1] {
+            for _ in 0..8 {
+                g.create_object(forest, p, ZoneKey::new(ZoneKind::Library, p), false);
+            }
+        }
+        put(&mut g, &set, "Firion, Wild Rose Warrior", PlayerId::P0);
+        // Nonlegendary, so the copy dodges the legend rule. Its Job select
+        // ETB fires too — the copy is a full copy.
+        let real = enter(&mut g, &set, "Monk's Fist", PlayerId::P0);
+        resolve_stack(&mut g);
+
+        let token = g
+            .battlefield()
+            .iter()
+            .copied()
+            .find(|&o| {
+                g.card(o).name == "Monk's Fist" && g.has_flag(o, mtg_core::state::ObjFlags::TOKEN)
+            })
+            .expect("Firion made a loaner copy");
+        let b = set.behaviors.get(g.card(token).behavior).unwrap();
+        assert_eq!(
+            b.abilities(&g, token)[0].mana.generic,
+            0,
+            "equip {{2}} discounted to {{0}} on the loaner"
+        );
+        assert_eq!(b.abilities(&g, real)[0].mana.generic, 2, "the real one unchanged");
+
+        // The bearer rushes while equipped (Firion's static).
+        let bearer = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        g.set_attached_to(token, bearer);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, bearer).has(Keywords::HASTE),
+            "equipped creatures you control have haste"
+        );
+
+        // Next upkeep repossesses the loaner.
+        pass_turn(&mut g);
+        settle(&mut g);
+        assert!(!g.on_battlefield(token), "sacrificed at the next upkeep");
+        assert!(g.on_battlefield(real), "the original stays");
         g.assert_hash_consistent();
     }
 }
