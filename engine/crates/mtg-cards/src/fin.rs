@@ -120,6 +120,15 @@ pub fn load(card_data: Option<&str>) -> crate::CardSet {
         treasure.verified = true;
         db.add(treasure);
 
+        // Angelo: Rinoa's legendary 1/1 green-white Dog token.
+        let mut angelo = mtg_core::card::CardData::creature("Angelo", "", 1, 1);
+        angelo.supertypes = mtg_core::card::SuperTypes::LEGENDARY;
+        angelo.colors = mtg_core::mana::ColorSet::of(Color::Green)
+            .union(mtg_core::mana::ColorSet::of(Color::White));
+        angelo.subtypes = vec![dog_subtype];
+        angelo.verified = true;
+        db.add(angelo);
+
         // Food: "{2}, {T}, Sacrifice this token: You gain 3 life." The
         // ability is a real activation (behavior attached below by name).
         let food_subtype = db.intern_subtype("Food");
@@ -1666,6 +1675,101 @@ const BEHAVIORS: &[NamedBehavior] = &[
     NamedBehavior {
         name: "Memories Returning",
         make: || Box::new(MemoriesReturning),
+    },
+    // "Whenever an artifact you control enters, put a +1/+1 counter on
+    // Tidus. / Whenever Tidus attacks, tap target creature an opponent
+    // controls."
+    NamedBehavior {
+        name: "Tidus, Blitzball Star",
+        make: || Box::new(TidusBlitzballStar),
+    },
+    // "Deathtouch, lifelink / Whenever Locke Cole deals combat damage to a
+    // player, draw a card, then discard a card."
+    NamedBehavior {
+        name: "Locke Cole",
+        make: || Box::new(LockeCole),
+    },
+    // "At the beginning of your upkeep, you may pay 1 life. If you do, draw
+    // a card and put a +1/+1 counter on Seymour Flux."
+    NamedBehavior {
+        name: "Seymour Flux",
+        make: || Box::new(SeymourFlux),
+    },
+    // "This land enters tapped unless it's your first, second, or third turn
+    // of the game. / {T}: Add {C}. / {T}, Pay 1 life: Add one mana of any
+    // color." (the {C} half is data)
+    NamedBehavior {
+        name: "Starting Town",
+        make: || Box::new(StartingTown),
+    },
+    // "When this creature enters, mill four cards. You may put a land card
+    // from among them into your hand. If you put a Town card into your hand
+    // this way, you gain 2 life."
+    NamedBehavior {
+        name: "Town Greeter",
+        make: || Box::new(TownGreeter),
+    },
+    // "Target creature you control deals X damage to any other target and
+    // X damage to itself, where X is its power."
+    NamedBehavior {
+        name: "Self-Destruct",
+        make: || Box::new(SelfDestruct),
+    },
+    // "Flying / Whenever another artifact you control enters, you may draw a
+    // card. If you do, discard a card."
+    NamedBehavior {
+        name: "Rook Turret",
+        make: || Box::new(RookTurret),
+    },
+    // "Lifelink / Whenever you gain life, put a +1/+1 counter on Aerith. /
+    // When Aerith dies, put X +1/+1 counters on each legendary creature you
+    // control, where X is the number of +1/+1 counters on Aerith."
+    NamedBehavior {
+        name: "Aerith Gainsborough",
+        make: || Box::new(AerithGainsborough),
+    },
+    // "When Rinoa Heartilly enters, create Angelo, a legendary 1/1 green and
+    // white Dog creature token. / Angelo Cannon — Whenever Rinoa attacks,
+    // another target creature you control gets +1/+1 until end of turn for
+    // each creature you control."
+    NamedBehavior {
+        name: "Rinoa Heartilly",
+        make: || Box::new(RinoaHeartilly),
+    },
+    // "Landfall — Whenever a land you control enters, create a 2/2 green
+    // Bird creature token with 'Whenever a land you control enters, this
+    // token gets +1/+0 until end of turn.'"
+    NamedBehavior {
+        name: "Chocobo Racetrack",
+        make: || {
+            Triggered::on(
+                TriggerKind::YourLandEnters,
+                vec![Effect::CreateToken { card_name: "Bird", count: 1, who: Scope::You }],
+            )
+        },
+    },
+    // "When Gladiolus enters, search your library for a land card, put it
+    // onto the battlefield tapped, then shuffle. / Landfall — Whenever a
+    // land you control enters, another target creature you control gets
+    // +2/+2 and gains trample until end of turn."
+    NamedBehavior {
+        name: "Gladiolus Amicitia",
+        make: || Box::new(GladiolusAmicitia),
+    },
+    // "Lifelink / {2}, {T}: Target opponent gains control of another target
+    // permanent you control. If they do, you draw a card." (two players:
+    // the opponent target is the only legal choice, so it is implicit)
+    NamedBehavior {
+        name: "Stiltzkin, Moogle Merchant",
+        make: || Box::new(StiltzkinMoogleMerchant),
+    },
+    // "Rough Divide — Whenever a creature you control attacks alone, it
+    // gains double strike until end of turn. / Whenever Squall deals combat
+    // damage to a player, return target permanent card with mana value 3 or
+    // less from your graveyard to the battlefield."
+    NamedBehavior {
+        name: "Squall, SeeD Mercenary",
+        make: || Box::new(SquallSeedMercenary),
     },
 ];
 
@@ -8142,6 +8246,570 @@ impl CardBehavior for MemoriesReturning {
     }
 }
 
+// ----------------------------------------------------- straggler sweep no. 1
+
+/// Tidus, Blitzball Star: artifacts feed his counters; attacking taps a
+/// defender.
+struct TidusBlitzballStar;
+
+impl CardBehavior for TidusBlitzballStar {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YourArtifactEnters | TriggerKind::Attacks)
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Attacks {
+            vec![TargetRequirement::new(TargetKind::Creature).opponent()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::YourArtifactEnters => {
+                if g.on_battlefield(source) {
+                    mtg_core::rules::put_plus_counters(g, source, 1);
+                }
+            }
+            TriggerKind::Attacks => {
+                apply_effect(g, ctx, &Effect::Tap { what: Scope::Target(0) });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Locke Cole: connecting loots.
+struct LockeCole;
+
+impl CardBehavior for LockeCole {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::CombatDamageToPlayer
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x == Some(source.0) // Locke himself dealt the damage.
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        mtg_core::rules::draw_card(g, ctx.controller);
+        if g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        hand_picks(g, g.controller(source))
+    }
+    fn resume(&self, g: &mut Game, _ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            discard(g, o);
+        }
+        Resolution::Done
+    }
+}
+
+/// Seymour Flux: an upkeep tithe of 1 life for a card and a counter.
+struct SeymourFlux;
+
+impl CardBehavior for SeymourFlux {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::Upkeep
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if g.players[ctx.controller.idx()].life < 1 {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, _g: &Game, _source: ObjId, _stage: u16) -> Vec<Pick> {
+        vec![Pick::Index(0), Pick::Decline]
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if matches!(pick, Pick::Index(0)) {
+            g.lose_life(ctx.controller, 1);
+            mtg_core::rules::draw_card(g, ctx.controller);
+            let src = g.objects.ability_source[ctx.source.idx()];
+            if g.on_battlefield(src) {
+                mtg_core::rules::put_plus_counters(g, src, 1);
+            }
+            mtg_core::rules::state_based_actions(g);
+        }
+        Resolution::Done
+    }
+}
+
+/// Starting Town: unhurried early, tapped late; pays life for color.
+struct StartingTown;
+
+impl CardBehavior for StartingTown {
+    fn enters_adjust(&self, g: &mut Game, obj: ObjId) {
+        let c = g.controller(obj);
+        // Whose turn is it, and which of their turns is it? P0 acts on the
+        // odd global turns, P1 on the even ones.
+        let own_turn_running = if g.turn % 2 == 1 {
+            (g.active == PlayerId::P0).then_some((g.turn + 1) / 2)
+        } else {
+            (g.active == PlayerId::P1).then_some(g.turn / 2)
+        };
+        let untapped = g.active == c && own_turn_running.is_some_and(|n| n <= 3);
+        if !untapped {
+            g.add_flag(obj, mtg_core::state::ObjFlags::TAPPED);
+        }
+    }
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        // "{T}, Pay 1 life: Add one mana of any color" — five costed mana
+        // abilities (CR 605.1a). The plain {T}: Add {C} half is data.
+        [Color::White, Color::Blue, Color::Black, Color::Red, Color::Green]
+            .into_iter()
+            .map(|c| {
+                let mut s = AbilitySpec::new("").tap().pay_life(1);
+                s.adds_mana = Some(c);
+                s
+            })
+            .collect()
+    }
+}
+
+/// Town Greeter: ETB mill four, shop for a land among them (stage = how
+/// many actually went in, so the window survives replacement effects).
+struct TownGreeter;
+
+impl CardBehavior for TownGreeter {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::EntersBattlefield
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        let p = ctx.controller;
+        let before = g.zone(ZoneKind::Graveyard, p).len();
+        mtg_core::rules::mill_cards(g, p, 4);
+        let milled = g.zone(ZoneKind::Graveyard, p).len() - before;
+        let any_land = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .rev()
+            .take(milled)
+            .any(|&o| g.card(o).types.has(TypeSet::LAND));
+        if milled == 0 || !any_land {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: p, stage: milled as u16 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .zone(ZoneKind::Graveyard, p)
+            .iter()
+            .rev()
+            .take(stage as usize)
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            let town = has_subtype(g, o, "Town");
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Hand, ctx.controller));
+            if town {
+                mtg_core::rules::gain_life(g, ctx.controller, 2);
+            }
+        }
+        Resolution::Done
+    }
+}
+
+/// Self-Destruct: one of your creatures blows its power at any other target
+/// and at itself.
+struct SelfDestruct;
+
+impl CardBehavior for SelfDestruct {
+    fn targets(&self, _g: &Game, _source: ObjId) -> Vec<TargetRequirement> {
+        // CR 601.4d keeps the two slots distinct, which is exactly "any
+        // *other* target".
+        vec![
+            TargetRequirement::new(TargetKind::Creature).yours(),
+            TargetRequirement::new(TargetKind::AnyTarget),
+        ]
+    }
+    fn resolve(&self, g: &mut Game, ctx: &ResolveCtx) {
+        let Some(c) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(c) {
+            return;
+        }
+        let x = mtg_core::rules::derived_pt(g, c).0.max(0) as i32;
+        apply_effect(g, ctx, &Effect::DealDamage { amount: x, to: Scope::Target(1) });
+        apply_effect(g, ctx, &Effect::DealDamage { amount: x, to: Scope::Target(0) });
+    }
+}
+
+/// Rook Turret: other arriving artifacts let it loot.
+struct RookTurret;
+
+impl CardBehavior for RookTurret {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        kind == TriggerKind::YourArtifactEnters
+    }
+    fn trigger_fires(
+        &self,
+        _g: &Game,
+        _kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        x != Some(source.0) // "another artifact"
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        _kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        if g.library(ctx.controller).is_empty() && g.hand(ctx.controller).is_empty() {
+            return Resolution::Done;
+        }
+        Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, stage: u16) -> Vec<Pick> {
+        match stage {
+            0 => vec![Pick::Index(0), Pick::Decline], // draw, or don't
+            _ => hand_picks(g, g.controller(source)),
+        }
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, stage: u16, pick: Pick) -> Resolution {
+        match (stage, pick) {
+            (0, Pick::Index(0)) => {
+                mtg_core::rules::draw_card(g, ctx.controller);
+                if g.hand(ctx.controller).is_empty() {
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 1 }
+            }
+            (1, Pick::Object(o)) => {
+                discard(g, o);
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+}
+
+/// Aerith Gainsborough: life gain feeds her; her death passes it on, at the
+/// size she died with (the dies trigger carries last-known counters in x).
+struct AerithGainsborough;
+
+impl CardBehavior for AerithGainsborough {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YouGainLife | TriggerKind::Dies)
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::YouGainLife => {
+                if g.on_battlefield(source) {
+                    mtg_core::rules::put_plus_counters(g, source, 1);
+                }
+            }
+            TriggerKind::Dies => {
+                let x = ctx.x as i16;
+                if x == 0 {
+                    return;
+                }
+                let legends: Vec<ObjId> = g
+                    .permanents_of(ctx.controller)
+                    .filter(|&o| {
+                        g.is_creature(o)
+                            && g.card(o).supertypes.has(mtg_core::card::SuperTypes::LEGENDARY)
+                    })
+                    .collect();
+                for o in legends {
+                    mtg_core::rules::put_plus_counters(g, o, x);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rinoa Heartilly: Angelo arrives with her; attacking swells another of
+/// your creatures by your headcount.
+struct RinoaHeartilly;
+
+impl CardBehavior for RinoaHeartilly {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::Attacks)
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::Attacks {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::Attacks || t != Target::Object(source) // "another"
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                apply_effect(
+                    g,
+                    ctx,
+                    &Effect::CreateToken { card_name: "Angelo", count: 1, who: Scope::You },
+                );
+            }
+            TriggerKind::Attacks => {
+                let n = g.creatures_of(ctx.controller).count() as i16;
+                if let Some(o) = ctx.target(0).object() {
+                    if g.on_battlefield(o) {
+                        g.pump_until_eot(o, n, n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gladiolus Amicitia: ETB fetches a land to the battlefield tapped;
+/// landfall pumps another of your creatures.
+struct GladiolusAmicitia;
+
+impl CardBehavior for GladiolusAmicitia {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::EntersBattlefield | TriggerKind::YourLandEnters)
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::YourLandEnters {
+            vec![TargetRequirement::new(TargetKind::Creature).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        kind != TriggerKind::YourLandEnters || t != Target::Object(source) // "another"
+    }
+    fn resolve_trigger_staged(
+        &self,
+        g: &mut Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        ctx: &ResolveCtx,
+    ) -> Resolution {
+        match kind {
+            TriggerKind::EntersBattlefield => {
+                let any =
+                    g.library(ctx.controller).iter().any(|&o| g.card(o).types.has(TypeSet::LAND));
+                if !any {
+                    mtg_core::rules::shuffle_library(g, ctx.controller);
+                    return Resolution::Done;
+                }
+                Resolution::NeedsChoice { player: ctx.controller, stage: 0 }
+            }
+            TriggerKind::YourLandEnters => {
+                if let Some(o) = ctx.target(0).object() {
+                    if g.on_battlefield(o) {
+                        g.pump_until_eot(o, 2, 2);
+                        g.grant_keywords_until_eot(o, Keywords::TRAMPLE);
+                    }
+                }
+                Resolution::Done
+            }
+            _ => Resolution::Done,
+        }
+    }
+    fn choice_options(&self, g: &Game, source: ObjId, _stage: u16) -> Vec<Pick> {
+        let p = g.controller(source);
+        let mut picks: Vec<Pick> = g
+            .library(p)
+            .iter()
+            .copied()
+            .filter(|&o| g.card(o).types.has(TypeSet::LAND))
+            .map(Pick::Object)
+            .collect();
+        picks.push(Pick::Decline);
+        picks
+    }
+    fn resume(&self, g: &mut Game, ctx: &ResolveCtx, _stage: u16, pick: Pick) -> Resolution {
+        if let Pick::Object(o) = pick {
+            g.move_to_zone(o, mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller));
+            g.add_flag(o, mtg_core::state::ObjFlags::TAPPED);
+            g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+            mtg_core::rules::on_permanent_entered(g, o);
+        } else {
+            mtg_core::rules::shuffle_library(g, ctx.controller);
+        }
+        Resolution::Done
+    }
+}
+
+/// Stiltzkin, Moogle Merchant: gives a permanent away for a card. Two
+/// players means "target opponent" has exactly one legal choice, so the
+/// player target is implicit; the donation runs through the gain_control
+/// funnel and so feeds "opponent gains control" watchers.
+struct StiltzkinMoogleMerchant;
+
+impl CardBehavior for StiltzkinMoogleMerchant {
+    fn abilities(&self, _g: &Game, _source: ObjId) -> Vec<AbilitySpec> {
+        let mut s = AbilitySpec::new("{2}").tap();
+        s.targets = vec![TargetRequirement::new(TargetKind::Permanent).yours()];
+        s.target_filters = vec![Some(|_g: &Game, source: ObjId, t: ObjId| t != source)];
+        vec![s]
+    }
+    fn resolve_activated(&self, g: &mut Game, _index: usize, _source: ObjId, ctx: &ResolveCtx) {
+        let Some(t) = ctx.target(0).object() else { return };
+        if !g.on_battlefield(t) || g.controller(t) != ctx.controller {
+            return;
+        }
+        let opp = ctx.controller.opponent();
+        mtg_core::rules::gain_control(g, t, opp, false);
+        if g.controller(t) == opp {
+            mtg_core::rules::draw_card(g, ctx.controller);
+        }
+    }
+}
+
+/// Squall, SeeD Mercenary: lone attackers cut twice; connecting reanimates
+/// something cheap.
+struct SquallSeedMercenary;
+
+impl CardBehavior for SquallSeedMercenary {
+    fn triggers_on(&self, kind: TriggerKind) -> bool {
+        matches!(kind, TriggerKind::YouAttack | TriggerKind::CombatDamageToPlayer)
+    }
+    fn trigger_fires(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _instance: u8,
+        source: ObjId,
+        x: Option<u16>,
+    ) -> bool {
+        match kind {
+            // "Whenever a creature you control attacks alone."
+            TriggerKind::YouAttack => {
+                g.battlefield()
+                    .iter()
+                    .filter(|&&o| g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING))
+                    .count()
+                    == 1
+            }
+            TriggerKind::CombatDamageToPlayer => x == Some(source.0),
+            _ => true,
+        }
+    }
+    fn trigger_targets(
+        &self,
+        _g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+    ) -> Vec<TargetRequirement> {
+        if kind == TriggerKind::CombatDamageToPlayer {
+            vec![TargetRequirement::new(TargetKind::CardInGraveyard).yours()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn trigger_target_legal(
+        &self,
+        g: &Game,
+        kind: TriggerKind,
+        _source: ObjId,
+        _idx: usize,
+        t: Target,
+    ) -> bool {
+        if kind != TriggerKind::CombatDamageToPlayer {
+            return true;
+        }
+        let Target::Object(o) = t else { return false };
+        g.card(o).types.is_permanent() && g.card(o).mana_cost.mana_value() <= 3
+    }
+    fn resolve_trigger(&self, g: &mut Game, kind: TriggerKind, _source: ObjId, ctx: &ResolveCtx) {
+        match kind {
+            TriggerKind::YouAttack => {
+                let attackers: Vec<ObjId> = g
+                    .battlefield()
+                    .iter()
+                    .copied()
+                    .filter(|&o| g.has_flag(o, mtg_core::state::ObjFlags::ATTACKING))
+                    .collect();
+                // Re-checked on resolution (CR 603.4).
+                if let [lone] = attackers.as_slice() {
+                    g.grant_keywords_until_eot(*lone, Keywords::DOUBLE_STRIKE);
+                }
+            }
+            TriggerKind::CombatDamageToPlayer => {
+                if let Some(o) = ctx.target(0).object() {
+                    if g.zone_of(o) == ZoneKind::Graveyard {
+                        g.move_to_zone(
+                            o,
+                            mtg_core::ids::ZoneKey::new(ZoneKind::Battlefield, ctx.controller),
+                        );
+                        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+                        mtg_core::rules::on_permanent_entered(g, o);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ------------------------------------------------- control changes and coins
 
 /// Zidane, Tantalus Thief: ETB threatens an opponent's creature (untap,
@@ -8411,8 +9079,8 @@ mod tests {
     fn set_loads_and_reports_honest_coverage() {
         let set = fin();
         let c = crate::SetCoverage::of(&set.db);
-        // 307 fronts + 27 transform backs + 5 basics + 10 token cards.
-        assert_eq!(c.total, 349);
+        // 307 fronts + 27 transform backs + 5 basics + 11 token cards.
+        assert_eq!(c.total, 350);
         // Every behavior entry marks its card verified; the data-only tier
         // brings the towns, Iron Giant, Goobbue Gardener and the basics.
         assert!(
@@ -12869,6 +13537,363 @@ mod tests {
         let lib = g.library(PlayerId::P0).to_vec();
         // Each bottomed card goes under the previous one.
         assert_eq!(lib, vec![c2, c1], "the opponent's discards sit on the bottom");
+        g.assert_hash_consistent();
+    }
+
+    /// Enter a permanent through the real door at a main phase.
+    fn enter(g: &mut Game, set: &crate::CardSet, name: &str, p: PlayerId) -> ObjId {
+        let id = set.db.find_by_name(name).unwrap_or_else(|| panic!("no card {name}"));
+        let o = g.create_object(id, p, ZoneKey::new(ZoneKind::Battlefield, p), false);
+        g.add_flag(o, mtg_core::state::ObjFlags::SUMMONING_SICK);
+        mtg_core::rules::on_permanent_entered(g, o);
+        o
+    }
+
+    #[test]
+    fn tidus_counts_artifacts_and_taps_defenders() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let tidus = put(&mut g, &set, "Tidus, Blitzball Star", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P1);
+        // A second untapped defender keeps a real blocks decision on the
+        // table, so the turn machine stops inside the turn for the asserts.
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        enter(&mut g, &set, "Food", PlayerId::P0);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[tidus.idx()], 1, "an artifact entered");
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![tidus]));
+        settle(&mut g);
+        // Two possible victims: the tap trigger targets on stacking.
+        let c = ConstraintSet::new();
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the toad is a target option")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack(&mut g);
+        assert!(g.has_flag(toad, mtg_core::state::ObjFlags::TAPPED), "attack trigger taps");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn locke_loots_on_connecting() {
+        let set = fin();
+        let mut g = game(&set);
+        let locke = put(&mut g, &set, "Locke Cole", PlayerId::P0);
+        let a = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            locke,
+            TriggerKind::CombatDamageToPlayer,
+            Some(locke.0),
+        );
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, a); // drew the Forest, discard it back
+        resolve_stack(&mut g);
+        assert!(g.hand(PlayerId::P0).is_empty());
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 1);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn seymour_flux_tithes_at_upkeep() {
+        let set = fin();
+        let mut g = game(&set);
+        let seymour = put(&mut g, &set, "Seymour Flux", PlayerId::P0);
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        mtg_core::rules::queue_trigger(&mut g, seymour, TriggerKind::Upkeep, None);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let pay = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("paying is offered")
+            .clone();
+        apply_action(&mut g, &pay);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 19, "paid 1 life");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "drew");
+        assert_eq!(g.objects.plus_counters[seymour.idx()], 1, "and grew");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn starting_town_is_only_hasty_early() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_active(PlayerId::P0);
+        g.set_turn(3); // P0's second turn
+        let early = enter(&mut g, &set, "Starting Town", PlayerId::P0);
+        assert!(!g.has_flag(early, mtg_core::state::ObjFlags::TAPPED), "turn two: untapped");
+        g.set_turn(7); // P0's fourth turn
+        let late = enter(&mut g, &set, "Starting Town", PlayerId::P0);
+        assert!(g.has_flag(late, mtg_core::state::ObjFlags::TAPPED), "turn four: tapped");
+        g.set_turn(4); // P1's turn: not yours at all
+        g.set_active(PlayerId::P1);
+        let offturn = enter(&mut g, &set, "Starting Town", PlayerId::P0);
+        assert!(g.has_flag(offturn, mtg_core::state::ObjFlags::TAPPED), "opponent's turn: tapped");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn town_greeter_shops_the_mill() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let town = lib_card(&mut g, &set, "Gohn, Town of Ruin", PlayerId::P0);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0); // top
+        enter(&mut g, &set, "Town Greeter", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, town);
+        resolve_stack(&mut g);
+        assert!(g.hand(PlayerId::P0).contains(&town), "the Town came to hand");
+        assert_eq!(g.players[PlayerId::P0.idx()].life, 22, "and paid out 2 life");
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 3);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn self_destruct_blows_both_ways() {
+        let set = fin();
+        let mut g = game(&set);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        put(&mut g, &set, "Mountain", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        let id = set.db.find_by_name("Self-Destruct").unwrap();
+        let spell =
+            g.create_object(id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let c = ConstraintSet::new();
+        let cast = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::CastSpell { card, targets, .. }
+                if *card == spell
+                    && targets.as_slice() == [Target::Object(toad), Target::Player(PlayerId::P1)]))
+            .expect("castable at my toad and their face")
+            .clone();
+        apply_action(&mut g, &cast);
+        resolve_stack(&mut g);
+        assert_eq!(g.players[PlayerId::P1.idx()].life, 16, "4 power to the face");
+        assert!(!g.on_battlefield(toad), "and 4 to its own 4 toughness");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn rook_turret_loots_on_other_artifacts() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "Rook Turret", PlayerId::P0);
+        let a = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        enter(&mut g, &set, "Food", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        let c = ConstraintSet::new();
+        let draw = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::MakeChoice { pick: Pick::Index(0), .. }))
+            .expect("drawing is optional but offered")
+            .clone();
+        apply_action(&mut g, &draw);
+        choose(&mut g, a); // and the loot discards it
+        resolve_stack(&mut g);
+        assert!(g.hand(PlayerId::P0).is_empty());
+        assert_eq!(g.zone(ZoneKind::Graveyard, PlayerId::P0).len(), 1);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn aerith_grows_then_bequeaths_her_counters() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let aerith = put(&mut g, &set, "Aerith Gainsborough", PlayerId::P0);
+        let zidane = put(&mut g, &set, "Zidane, Tantalus Thief", PlayerId::P0);
+        mtg_core::rules::gain_life(&mut g, PlayerId::P0, 2);
+        resolve_stack(&mut g);
+        assert_eq!(g.objects.plus_counters[aerith.idx()], 1, "life gain fed her");
+
+        mtg_core::rules::put_plus_counters(&mut g, aerith, 2); // 3 total
+        mtg_core::rules::destroy_permanent(&mut g, aerith);
+        resolve_stack(&mut g);
+        assert_eq!(
+            g.objects.plus_counters[zidane.idx()],
+            3,
+            "her dies trigger carries the last-known count"
+        );
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn rinoa_summons_angelo_and_fires_the_cannon() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        // An opposing untapped creature keeps a blocks decision pending so
+        // the machine stops before cleanup wipes the pump.
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1);
+        let rinoa = enter(&mut g, &set, "Rinoa Heartilly", PlayerId::P0);
+        resolve_stack(&mut g);
+        let angelo = count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Angelo");
+        assert_eq!(angelo, 1, "Angelo arrives with her");
+
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![rinoa]));
+        settle(&mut g);
+        // Target choice as the trigger stacks: the toad or Angelo — pick the
+        // toad. Three creatures on her side make it +3/+3.
+        let c = ConstraintSet::new();
+        let pick = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ChooseTriggerTargets { targets, .. }
+                if targets.as_slice() == [Target::Object(toad)]))
+            .expect("the toad is a target option")
+            .clone();
+        apply_action(&mut g, &pick);
+        resolve_stack(&mut g);
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (7, 7), "+3/+3 from three creatures");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn chocobo_racetrack_hatches_on_landfall() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        put(&mut g, &set, "Chocobo Racetrack", PlayerId::P0);
+        enter(&mut g, &set, "Forest", PlayerId::P0);
+        resolve_stack(&mut g);
+        assert_eq!(count_of(&g, PlayerId::P0, |g, o| g.card(o).name == "Bird"), 1);
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn gladiolus_fetches_and_pumps() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        let deep = lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        lib_card(&mut g, &set, "Gigantoad", PlayerId::P0);
+        // A playable land in hand parks a main-phase decision, stopping the
+        // machine inside the turn while the until-EOT pump is checkable.
+        let hand_id = set.db.find_by_name("Forest").unwrap();
+        g.create_object(hand_id, PlayerId::P0, ZoneKey::new(ZoneKind::Hand, PlayerId::P0), false);
+        enter(&mut g, &set, "Gladiolus Amicitia", PlayerId::P0);
+        resolve_stack_until_choice(&mut g);
+        choose(&mut g, deep); // fetch the buried Forest
+        // Its arrival is landfall: Gladiolus targets another creature — the
+        // toad is the only legal one, so the trigger auto-fills and resolves.
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(deep), "fetched to the battlefield");
+        assert!(g.has_flag(deep, mtg_core::state::ObjFlags::TAPPED));
+        assert_eq!(mtg_core::rules::derived_pt(&g, toad), (6, 6), "landfall +2/+2");
+        assert!(mtg_core::rules::derived_keywords(&g, toad).has(Keywords::TRAMPLE));
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn stiltzkin_donates_for_a_card() {
+        let set = fin();
+        let mut g = game(&set);
+        g.set_step(mtg_core::ids::Step::PreCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        let stiltzkin = put(&mut g, &set, "Stiltzkin, Moogle Merchant", PlayerId::P0);
+        let toad = put(&mut g, &set, "Gigantoad", PlayerId::P0);
+        put(&mut g, &set, "Forest", PlayerId::P0);
+        put(&mut g, &set, "Island", PlayerId::P0);
+        lib_card(&mut g, &set, "Forest", PlayerId::P0);
+        let c = ConstraintSet::new();
+        let donate = legal_actions(&g, &c)
+            .iter()
+            .find(|a| matches!(a, Action::ActivateAbility { source, targets, .. }
+                if *source == stiltzkin && targets.as_slice() == [Target::Object(toad)]))
+            .expect("the donation is offered")
+            .clone();
+        apply_action(&mut g, &donate);
+        resolve_stack(&mut g);
+        assert_eq!(g.controller(toad), PlayerId::P1, "the toad changed hands for good");
+        assert_eq!(g.hand(PlayerId::P0).len(), 1, "and the merchant profited");
+        g.assert_hash_consistent();
+    }
+
+    #[test]
+    fn squall_rewards_lone_attacks_and_reanimates() {
+        let set = fin();
+        let mut g = game(&set);
+        let squall = put(&mut g, &set, "Squall, SeeD Mercenary", PlayerId::P0);
+        put(&mut g, &set, "Gigantoad", PlayerId::P0); // stays home
+        put(&mut g, &set, "Dwarven Castle Guard", PlayerId::P1); // may block: parks a decision
+        g.set_step(mtg_core::ids::Step::DeclareAttackers);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        apply_action(&mut g, &Action::DeclareAttackers(vec![squall]));
+        resolve_stack(&mut g);
+        assert!(
+            mtg_core::rules::derived_keywords(&g, squall).has(Keywords::DOUBLE_STRIKE),
+            "attacking alone grants double strike"
+        );
+
+        // Connecting brings back something cheap — but not something at
+        // four mana: the filter is "mana value 3 or less".
+        let mut g = game(&set);
+        let squall = put(&mut g, &set, "Squall, SeeD Mercenary", PlayerId::P0);
+        let guard_id = set.db.find_by_name("Dwarven Castle Guard").unwrap(); // {1}{W}: mv 2
+        let corpse = g.create_object(
+            guard_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        let toad_id = set.db.find_by_name("Gigantoad").unwrap(); // {3}{G}: mv 4
+        let too_big = g.create_object(
+            toad_id,
+            PlayerId::P0,
+            ZoneKey::new(ZoneKind::Graveyard, PlayerId::P0),
+            false,
+        );
+        g.set_step(mtg_core::ids::Step::PostCombatMain);
+        g.set_active(PlayerId::P0);
+        g.set_priority(PlayerId::P0);
+        mtg_core::rules::queue_trigger(
+            &mut g,
+            squall,
+            TriggerKind::CombatDamageToPlayer,
+            Some(squall.0),
+        );
+        resolve_stack(&mut g);
+        assert!(g.on_battlefield(corpse), "reanimated");
+        assert_eq!(g.zone_of(too_big), ZoneKind::Graveyard, "mana value four stays put");
         g.assert_hash_consistent();
     }
 }

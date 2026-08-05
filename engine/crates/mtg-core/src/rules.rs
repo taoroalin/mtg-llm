@@ -122,6 +122,11 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
         g.set_creatures_died_this_turn(n.saturating_add(1));
     }
 
+    // Last-known information (CR 608.2h): the zone change strips counters,
+    // so the dies trigger carries the count it died with in `x` (Aerith's
+    // "where X is the number of +1/+1 counters on ~").
+    let last_counters = g.objects.plus_counters[o.idx()].max(0) as u16;
+
     if g.has_flag(o, ObjFlags::TOKEN) {
         g.move_to_zone(o, ZoneKey::new(ZoneKind::Exile, owner));
     } else {
@@ -129,7 +134,7 @@ pub fn move_to_graveyard(g: &mut Game, o: ObjId) {
     }
 
     let _ = behavior;
-    queue_trigger(g, o, TriggerKind::Dies, None);
+    queue_trigger(g, o, TriggerKind::Dies, Some(last_counters));
 
     // Death watchers, everywhere. The dead object itself is offered the
     // trigger too ("when this or another creature you control dies").
