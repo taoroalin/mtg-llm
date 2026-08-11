@@ -11,6 +11,8 @@ lands on two attack directions that "both seem real": **replays** and
 Fable 5, plus the tampering and structure probes the post used to characterize
 the blobs in the first place.
 
+**Already ran it — see [`RESULTS.md`](RESULTS.md) for the empirical findings.**
+
 > This runs entirely under your own API key against the provider's own
 > infrastructure, and the only "secret" involved (in the side-channel demo) is
 > one the harness plants in its own system prompt. It reproduces published,
